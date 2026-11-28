@@ -1,0 +1,265 @@
+using Kite.Core;
+using Kite.Core.Geo;
+using Kite.Core.Math;
+using Kite.Core.Vehicle;
+
+namespace Kite.Simulation;
+
+public enum ObstacleKind { Building, Tree }
+
+/// <summary>Static obstacle. Buildings are boxes (footprint Size, rotated by YawRad); trees are vertical cylinders (Radius).</summary>
+public sealed record Obstacle(string Name, ObstacleKind Kind, Vec2 CentreNE, Vec2 Size, double Radius, double Height, double YawRad = 0)
+{
+    /// <summary>Horizontal clearance of a sphere of radius r at position p (negative = intersecting), considering height.</summary>
+    public bool Intersects(Vec3 p, double r)
+    {
+        double alt = -p.Z;
+        if (alt - r > Height) return false;
+        var d = p.Horizontal - CentreNE;
+        if (Kind == ObstacleKind.Tree) return d.Length < Radius + r;
+        double c = System.Math.Cos(-YawRad), s = System.Math.Sin(-YawRad);
+        var local = new Vec2(c * d.X - s * d.Y, s * d.X + c * d.Y);
+        double dx = System.Math.Max(System.Math.Abs(local.X) - Size.X / 2, 0);
+        double dy = System.Math.Max(System.Math.Abs(local.Y) - Size.Y / 2, 0);
+        return dx * dx + dy * dy < r * r;
+    }
+}
+
+/// <summary>Road or path drawn on the ground.</summary>
+public sealed record Road(Vec2[] Points, double WidthM, bool Closed);
+
+/// <summary>
+/// The synthetic world: ground, obstacles, roads, moving subjects and the suggested site configuration
+/// (geofence, no-fly zones, pilot position) to use with it.
+/// </summary>
+public sealed class WorldScene
+{
+    public List<Obstacle> Obstacles { get; } = new();
+    public List<Road> Roads { get; } = new();
+    public List<SimSubject> Subjects { get; } = new();
+    public SiteConfig SuggestedSite { get; set; } = new();
+    public Vec2 HomePad { get; set; } = Vec2.Zero;
+    public double GroundSizeM { get; set; } = 1000;
+
+    public bool CheckCollision(Vec3 position, double radius, out string obstacle)
+    {
+        foreach (var o in Obstacles)
+        {
+            if (o.Intersects(position, radius)) { obstacle = o.Name; return true; }
+        }
+        obstacle = "";
+        return false;
+    }
+
+    /// <summary>
+    /// Default test site (about 800 m x 800 m of flat countryside):
+    /// home pad at the origin, a road loop to the north-east driven by "red-car", a footpath walked by "hiker"
+    /// (involved actor), a "walker" (uninvolved person) on a lane east of the loop, a farmhouse with a keep-out zone,
+    /// and a village to the south-east protected by a no-fly zone that includes the EASA A3 150 m buffer.
+    /// </summary>
+    public static WorldScene CreateDefault()
+    {
+        var scene = new WorldScene();
+
+        // --- road loop (rounded rectangle) N 0..200, E 20..140 -----------------------------------------------
+        var loop = RoundedRectangle(new Vec2(100, 80), 100, 60, 30, 8);
+        scene.Roads.Add(new Road(loop, 6, true));
+        // access road from home
+        scene.Roads.Add(new Road([new Vec2(-30, 0), new Vec2(0, 0), new Vec2(0, 50)], 4, false));
+
+        // --- footpath (hiker) south-west of home -------------------------------------------------------------
+        var footpath = RoundedRectangle(new Vec2(-80, -80), 40, 40, 10, 4);
+        scene.Roads.Add(new Road(footpath, 2, true));
+
+        // --- lane east of the loop (uninvolved walker) -----------------------------------------------------------
+        var lane = new[] { new Vec2(20, 200), new Vec2(200, 200) };
+        scene.Roads.Add(new Road(lane, 3, false));
+
+        // --- farmhouse with keep-out zone south of the loop ---------------------------------------------------
+        scene.Obstacles.Add(new Obstacle("farmhouse", ObstacleKind.Building, new Vec2(150, -90), new Vec2(16, 10), 0, 8, 0.3));
+        scene.Obstacles.Add(new Obstacle("barn", ObstacleKind.Building, new Vec2(170, -105), new Vec2(20, 12), 0, 10, 0.3));
+
+        // --- village to the south-east ---------------------------------------------------------------------------
+        var villageCentre = new Vec2(-220, 260);
+        var rng = new Random(42);
+        for (int i = 0; i < 14; i++)
+        {
+            double a = i * 2.4, r = 12 + 4 * i;
+            var c = villageCentre + new Vec2(System.Math.Cos(a) * r * 0.9, System.Math.Sin(a) * r);
+            scene.Obstacles.Add(new Obstacle($"house-{i + 1}", ObstacleKind.Building, c,
+                new Vec2(8 + rng.Next(6), 8 + rng.Next(8)), 0, 6 + rng.Next(8), rng.NextDouble()));
+        }
+        scene.Obstacles.Add(new Obstacle("church", ObstacleKind.Building, villageCentre + new Vec2(5, -5), new Vec2(12, 24), 0, 22, 0));
+
+        // --- tree rows -------------------------------------------------------------------------------------------
+        for (int i = 0; i < 12; i++)
+            scene.Obstacles.Add(new Obstacle($"tree-w{i}", ObstacleKind.Tree, new Vec2(-20 + i * 18, -175), Vec2.Zero, 3.5, 9 + (i % 3)));
+        for (int i = 0; i < 10; i++)
+            scene.Obstacles.Add(new Obstacle($"tree-n{i}", ObstacleKind.Tree, new Vec2(250, -60 + i * 22), Vec2.Zero, 4, 11 + (i % 4)));
+        for (int i = 0; i < 6; i++)
+            scene.Obstacles.Add(new Obstacle($"tree-c{i}", ObstacleKind.Tree, new Vec2(70 + (i % 3) * 30, 70 + (i / 3) * 25), Vec2.Zero, 4, 10));
+
+        // --- subjects --------------------------------------------------------------------------------------------
+        scene.Subjects.Add(new PathFollowerSubject("red-car", SubjectKind.Car, new Vec3(4.5, 1.8, 1.5), loop, closed: true,
+            cruiseSpeed: 11, cornerSpeed: 6.5, accel: 2.0, startDistance: 0, involved: true));
+        scene.Subjects.Add(new PathFollowerSubject("hiker", SubjectKind.Person, new Vec3(0.5, 0.5, 1.8), footpath, closed: true,
+            cruiseSpeed: 1.4, cornerSpeed: 1.0, accel: 0.5, startDistance: 0, involved: true));
+        scene.Subjects.Add(new PathFollowerSubject("walker", SubjectKind.Person, new Vec3(0.5, 0.5, 1.75), lane, closed: false,
+            cruiseSpeed: 1.2, cornerSpeed: 1.2, accel: 0.5, startDistance: 0, involved: false));
+
+        // --- site: geofence, no-fly zones, pilot -----------------------------------------------------------------
+        scene.SuggestedSite = new SiteConfig
+        {
+            Name = "Kite default test field",
+            PilotPosition = new Vec3(-5, -5, 0),
+            Origin = new GeoReference(new GeoPoint(45.0, 9.0, 120)),
+            Geofence = new Geofence
+            {
+                KeepIn = Polygon2.Rectangle(-150, -200, 320, 280),
+                MaxAltitudeAgl = 120,
+                NoFlyZones =
+                [
+                    new NoFlyZone { Name = "Village + 150 m buffer (EASA A3)", Centre = villageCentre, Radius = 60 + 150 },
+                    new NoFlyZone { Name = "Farmhouse", Polygon = Polygon2.Circle(new Vec2(158, -96), 40, 16) },
+                ],
+            },
+        };
+        return scene;
+    }
+
+    /// <summary>Closed polyline of a rounded rectangle (counter-clockwise seen from above in N/E coordinates).</summary>
+    public static Vec2[] RoundedRectangle(Vec2 centre, double halfNorth, double halfEast, double cornerRadius, int cornerSegments)
+    {
+        var pts = new List<Vec2>();
+        double r = System.Math.Min(cornerRadius, System.Math.Min(halfNorth, halfEast));
+        var corners = new (Vec2 c, double a0)[]
+        {
+            (centre + new Vec2(halfNorth - r, halfEast - r), 0),
+            (centre + new Vec2(-halfNorth + r, halfEast - r), System.Math.PI / 2),
+            (centre + new Vec2(-halfNorth + r, -halfEast + r), System.Math.PI),
+            (centre + new Vec2(halfNorth - r, -halfEast + r), 3 * System.Math.PI / 2),
+        };
+        foreach (var (c, a0) in corners)
+        {
+            for (int i = 0; i <= cornerSegments; i++)
+            {
+                double a = a0 + System.Math.PI / 2 * i / cornerSegments;
+                pts.Add(c + new Vec2(System.Math.Cos(a), System.Math.Sin(a)) * r);
+            }
+        }
+        return pts.ToArray();
+    }
+}
+
+public enum SubjectKind { Car, Person, Other }
+
+/// <summary>Something moving on the ground that the camera may film. Position is the base point on the ground (Down = 0).</summary>
+public abstract class SimSubject
+{
+    protected SimSubject(string id, SubjectKind kind, Vec3 size, bool involved)
+    {
+        Id = id; Kind = kind; Size = size; Involved = involved;
+    }
+
+    public string Id { get; }
+    public SubjectKind Kind { get; }
+    /// <summary>Length, width, height (m).</summary>
+    public Vec3 Size { get; }
+    /// <summary>True for briefed, consenting participants (actors, crew); false for uninvolved persons (EASA distance rules apply).</summary>
+    public bool Involved { get; }
+    public Vec3 Position { get; protected set; }
+    public Vec3 Velocity { get; protected set; }
+    public double Heading { get; protected set; }
+    public bool Paused { get; set; }
+    /// <summary>Geometric centre (half height above the base).</summary>
+    public Vec3 Centre => Position + new Vec3(0, 0, -Size.Z / 2);
+
+    public abstract void Step(double time, double dt);
+
+    /// <summary>Moves the subject instantly (scenario setup).</summary>
+    public virtual void Teleport(Vec3 position, double heading)
+    {
+        Position = position;
+        Heading = heading;
+        Velocity = Vec3.Zero;
+    }
+}
+
+/// <summary>Follows a polyline with a speed profile: cruise speed on straights, slower where the path turns.</summary>
+public sealed class PathFollowerSubject : SimSubject
+{
+    private readonly Vec2[] _pts;
+    private readonly double[] _cum;
+    private readonly double _length;
+    private readonly bool _closed;
+    private readonly double _cruise, _corner, _accel;
+    private double _s, _speed;
+    private int _direction = 1;
+
+    public PathFollowerSubject(string id, SubjectKind kind, Vec3 size, Vec2[] points, bool closed,
+        double cruiseSpeed, double cornerSpeed, double accel, double startDistance, bool involved)
+        : base(id, kind, size, involved)
+    {
+        _closed = closed;
+        _pts = closed ? [.. points, points[0]] : points;
+        _cum = new double[_pts.Length];
+        for (int i = 1; i < _pts.Length; i++) _cum[i] = _cum[i - 1] + (_pts[i] - _pts[i - 1]).Length;
+        _length = _cum[^1];
+        _cruise = cruiseSpeed; _corner = cornerSpeed; _accel = accel;
+        _s = startDistance;
+        Place();
+    }
+
+    public double PathLength => _length;
+    /// <summary>Speed multiplier (scenarios can make the subject stop or speed up).</summary>
+    public double SpeedScale { get; set; } = 1.0;
+
+    public override void Step(double time, double dt)
+    {
+        if (Paused) { _speed = 0; Velocity = Vec3.Zero; return; }
+        double target = TurnAhead(_s, 15) > 0.35 ? _corner : _cruise;
+        target *= SpeedScale;
+        _speed = MathUtil.MoveTowards(_speed, target, _accel * dt);
+        _s += _direction * _speed * dt;
+        if (_closed)
+        {
+            _s %= _length;
+            if (_s < 0) _s += _length;
+        }
+        else if (_s >= _length) { _s = _length; _direction = -1; }
+        else if (_s <= 0) { _s = 0; _direction = 1; }
+        Place();
+    }
+
+    private void Place()
+    {
+        var (p, dir) = Sample(_s);
+        if (_direction < 0) dir = -dir;
+        Position = p.ToVec3(0);
+        Heading = System.Math.Atan2(dir.Y, dir.X);
+        Velocity = (dir * _speed).ToVec3(0);
+    }
+
+    private (Vec2 p, Vec2 dir) Sample(double s)
+    {
+        s = MathUtil.Clamp(s, 0, _length);
+        int i = Array.BinarySearch(_cum, s);
+        if (i < 0) i = ~i;
+        i = System.Math.Clamp(i, 1, _pts.Length - 1);
+        double segLen = _cum[i] - _cum[i - 1];
+        double t = segLen > 1e-9 ? (s - _cum[i - 1]) / segLen : 0;
+        var a = _pts[i - 1];
+        var b = _pts[i];
+        return (a + (b - a) * t, (b - a).Normalized());
+    }
+
+    /// <summary>Heading change (rad) over the next <paramref name="lookahead"/> metres.</summary>
+    private double TurnAhead(double s, double lookahead)
+    {
+        double s2 = s + _direction * lookahead;
+        if (_closed) { s2 %= _length; if (s2 < 0) s2 += _length; }
+        var d1 = Sample(s).dir;
+        var d2 = Sample(s2).dir;
+        return System.Math.Abs(MathUtil.WrapPi(System.Math.Atan2(d2.Y, d2.X) - System.Math.Atan2(d1.Y, d1.X)));
+    }
+}

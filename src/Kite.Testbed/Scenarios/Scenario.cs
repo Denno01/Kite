@@ -42,6 +42,9 @@ public sealed record CheckResult(string Name, bool Passed, string Measured, stri
 /// <summary>Timeline builder handed to <see cref="Scenario.Script"/>.</summary>
 public sealed class ScenarioScript
 {
+    /// <summary>Metrics of the current run (probes write here; checks read <see cref="ScenarioRun.Metrics"/>).</summary>
+    public Dictionary<string, double> Metrics { get; internal set; } = new();
+
     internal readonly List<TimelineAction> Actions = new();
     internal readonly List<TriggerAction> Triggers = new();
     internal readonly List<PeriodicAction> Periodics = new();

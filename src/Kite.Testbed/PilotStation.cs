@@ -19,6 +19,8 @@ public sealed class PilotStation
     public bool ArmSwitch { get; set; }
     public bool ReturnSwitch { get; set; }
     public bool KillSwitch { get; set; }
+    /// <summary>Low-speed mode switch (ground speed capped to OperationalLimits.LowSpeedLimit).</summary>
+    public bool LowSpeed { get; set; }
 
     /// <summary>Fault injection: when true no RC packets reach the drone.</summary>
     public bool LinkCut { get; set; }
@@ -41,5 +43,5 @@ public sealed class PilotStation
 
     /// <summary>Builds the frame transmitted at <paramref name="time"/>.</summary>
     public RcInput Frame(double time) =>
-        new(time, true, Roll, Pitch, Yaw, Throttle, ModeSwitch, ArmSwitch, ReturnSwitch, KillSwitch);
+        new(time, true, Roll, Pitch, Yaw, Throttle, ModeSwitch, ArmSwitch, ReturnSwitch, KillSwitch, LowSpeed);
 }

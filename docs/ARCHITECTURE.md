@@ -131,7 +131,14 @@ stateDiagram-v2
 | GNSS lost | no 3D fix for 1 s | with RC: altitude-assist manual; without RC: emergency land | yes |
 | Tracking lost | > 15 m from reference for 3 s | Shot to Hold | yes |
 | Attitude upset | tilt > 60 deg for 0.5 s | critical event; crash on the ground disarms | - |
+| Manned traffic | operator or AI `trafficAvoid` | leave the shot, descend to 10 m, hold | yes |
+| Uninvolved person | `bystanders` in objectives | target and velocity kept max(30 m, height, 2 s x vmax) away | - |
+| Pilot low-speed switch | RC switch | ground speed capped (3 m/s default) in every mode | - |
 | Pilot kill switch | RC switch | motors off immediately | - |
+
+Every automatic path (Hold, Shot, Manual position-assist, Return home) goes through the same envelope. Return home
+climbs to 30 m, then flies a route planned around no-fly zones (visibility graph). The braking-distance limiter
+keeps the vehicle from running into any boundary.
 
 ## 7. Objective processing pipeline
 
@@ -159,10 +166,27 @@ not changing the FBW. Recommended staging:
 **Real-time caveat.** .NET has a garbage collector and is not a hard real-time runtime. The 500 Hz attitude/rate
 loop needs bounded jitter. Two options:
 
-* **Recommended for first flights:** keep a proven flight controller (PX4 or ArduPilot on an STM32 flight
-  controller) for the inner loops, sensors and ESC output, and run the Kite FBW on a companion computer as the
-  supervision and guidance layer: validator, envelope, modes, failsafes, shaper. It sends position/velocity setpoints
-  through MAVLink offboard mode. The flight controller's own failsafes remain an independent safety net.
-* **Later:** run the full Kite cascade on the companion computer (Linux with PREEMPT_RT, a pinned isolated CPU core,
-  `GCSettings.LatencyMode = SustainedLowLatency`, no allocations in the loop, measured jitter), with the PX4/ArduPilot
-  board demoted to I/O. Validate the jitter in hardware-in-the-loop before flying.
+* **Recommended for first flights:** keep a proven flight controller (PX4 v1.18 or ArduPilot 4.7 on an STM32
+  board) for estimation, the attitude and rate loops (400 Hz), ESC output and the RC receiver. Run the Kite FBW on a
+  companion computer (Raspberry Pi 5 / CM5 class) as the supervision and guidance layer: validator, envelope, modes,
+  failsafes, shaper. It streams `SET_POSITION_TARGET_LOCAL_NED` (position, velocity, acceleration feed-forward, yaw)
+  at 20-50 Hz in PX4 Offboard or ArduPilot Guided mode. A maintained .NET MAVLink library is Asv.Mavlink (MIT,
+  targets .NET 10). The flight controller stays an independent safety net:
+  * its offboard-loss timeout (`COM_OF_LOSS_T` 1 s) catches a crashed .NET process;
+  * the RC receiver is wired to it, so pilot override works even if the companion computer hangs.
+
+  Several PX4 defaults must be changed for this use:
+  * `COM_LOW_BAT_ACT` is warning-only;
+  * the geofence is off; set `GF_MAX_VER_DIST` <= 120 m and a horizontal limit;
+  * `NAV_DLL_ACT` is disabled.
+
+  In this layout `PositionController`, `AttitudeController`, `RateController`, `ControlAllocator` and `StateEstimator`
+  run only in the simulator. The guidance output (`PositionReference`) maps directly to the MAVLink setpoint.
+* **Later:** run the full Kite cascade on the companion computer, with the PX4/ArduPilot board demoted to I/O.
+  Use Linux with PREEMPT_RT (mainline since 6.12), `SCHED_FIFO` on an isolated core, `mlockall`, and no allocations
+  in the loop. Published Raspberry Pi 5 measurements with PREEMPT_RT show worst-case wake-up latency of about
+  0.16-0.23 ms under stress: fine for 250 Hz, marginal for 1 kHz. No .NET-specific figures exist, so measure GC and
+  jitter histograms in hardware-in-the-loop for hours before flying. Use workstation GC, not server GC, and consider
+  NativeAOT.
+* **Flight termination** must not depend on the .NET process. Use a separate receiver channel to an independent
+  motor cut-off (and a parachute for Specific-category work).

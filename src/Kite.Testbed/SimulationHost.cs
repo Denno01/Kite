@@ -48,7 +48,7 @@ public sealed class SimulationHost
         };
         World = new SimWorld(simConfig, Scene);
 
-        FlightControlConfig = Config.FlightControl ?? new FlightControlConfig { Site = Scene.SuggestedSite };
+        FlightControlConfig = Config.FlightControl ?? DefaultFlightControl(Scene);
         Fbw = new FlightComputer(FlightControlConfig);
 
         _physicsDt = 1.0 / simConfig.PhysicsRateHz;
@@ -64,6 +64,17 @@ public sealed class SimulationHost
         Recorder = new FlightRecorder();
         _lastRcFrame = RcInput.Lost(0);
     }
+
+    /// <summary>Demo operator registration used by the sandbox (valid checksum, not a real registration).</summary>
+    public static readonly string DemoOperatorRegistration = Core.Compliance.OperatorRegistration.Create("ITA", "kite0demo001", "abc").ToString();
+
+    /// <summary>Default FBW configuration for a scene: its suggested site, and the registration interlock enabled.</summary>
+    public static FlightControlConfig DefaultFlightControl(WorldScene scene) => new()
+    {
+        Site = scene.SuggestedSite,
+        OperatorRegistration = DemoOperatorRegistration,
+        RequireOperatorRegistration = true,
+    };
 
     public HostConfig Config { get; }
     public WorldScene Scene { get; }

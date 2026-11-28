@@ -58,6 +58,25 @@ public sealed class LaptopStation
     /// <summary>Raised for every message the laptop receives from the drone (used by the UDP bridge).</summary>
     public event Action<object>? DownlinkReceived;
 
+    /// <summary>
+    /// True after <see cref="StartShot"/> until the drone reports Shot mode. Like a real dashboard, the laptop keeps
+    /// asking (once per second) while the drone is holding in flight, and streams nothing until the shot has started.
+    /// </summary>
+    public bool StartPending { get; private set; }
+    private double _nextStartRetry;
+
+    /// <summary>Human-readable state of the laptop side (for the HUD).</summary>
+    public string ShotStatus => Shot is null ? "no shot"
+        : StartPending ? (LastTelemetry?.Mode == FlightMode.Hold ? "starting the shot..." : $"waiting: the drone must be holding in flight (now {LastTelemetry?.Mode})")
+        : Shot.Status;
+
+    private void DesignateSubject()
+    {
+        var id = ActivePlan?.SubjectId;
+        var subject = id is null ? null : _host.World.Subjects.FirstOrDefault(s => s.Id == id);
+        if (subject is not null) Tracker.Designate(_host.Time, subject);
+    }
+
     public uint NextSequence(MessageSource source) => source == MessageSource.Ai ? ++_aiSeq : ++_operatorSeq;
 
     private MessageHeader Header(MessageSource source, double ttl) => new(source, NextSequence(source), _host.Time, ttl);
@@ -82,6 +101,9 @@ public sealed class LaptopStation
         ActivePlan = plan;
         Shot = new ShotExecutor(plan, _host.FlightControlConfig.Limits, _host.FlightControlConfig.Camera);
         Shot.Start(_host.Time);
+        DesignateSubject();
+        StartPending = sendStartCommand;
+        _nextStartRetry = _host.Time + 1.0;
         if (sendStartCommand) SendCommand(CommandType.StartShot);
     }
 
@@ -90,6 +112,7 @@ public sealed class LaptopStation
     {
         Shot = null;
         ActivePlan = null;
+        StartPending = false;
         if (sendStopCommand) SendCommand(CommandType.StopShot);
     }
 
@@ -124,6 +147,26 @@ public sealed class LaptopStation
         }
 
         if (Shot is null) return;
+
+        if (StartPending)
+        {
+            if (LastTelemetry?.Mode == FlightMode.Shot)
+            {
+                // the drone accepted the shot: (re)acquire the subject and start the plan's clock now
+                StartPending = false;
+                DesignateSubject();
+                Shot.Start(time);
+            }
+            else
+            {
+                if (LastTelemetry?.Mode == FlightMode.Hold && LastTelemetry.RcLinkOk && time >= _nextStartRetry)
+                {
+                    _nextStartRetry = time + 1.0;
+                    SendCommand(CommandType.StartShot);
+                }
+                return;
+            }
+        }
 
         // Emulated AI tracker: what the camera + detector would report about the subject.
         SubjectTrack? track = null;

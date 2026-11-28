@@ -1,0 +1,20 @@
+{
+  "name": "Reveal the valley",
+  "subjectId": "hiker",
+  "segments": [
+    {
+      "preset": "reveal",
+      "parameters": {
+        "distanceM": 12,
+        "revealStartHeightM": 6,
+        "revealEndHeightM": 45,
+        "revealPullbackM": 40,
+        "revealStartPitchDeg": -40,
+        "revealEndPitchDeg": -5,
+        "maxSpeedMps": 6
+      },
+      "durationS": 25,
+      "transitionS": 3
+    }
+  ]
+}

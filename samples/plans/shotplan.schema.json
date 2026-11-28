@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kite.local/shotplan.schema.json",
+  "title": "Kite ShotPlan",
+  "description": "Shot plan produced by the server's large model from a preset or a free-text prompt. Executed on the laptop by the shot executor, which streams motion objectives to the drone. Distances in metres, angles in degrees, speeds in m/s.",
+  "type": "object",
+  "required": [
+    "segments"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "type": "string"
+    },
+    "prompt": {
+      "type": "string",
+      "description": "original free-text request"
+    },
+    "subjectId": {
+      "type": "string",
+      "description": "tracker id of the subject (required unless every segment is 'hold')"
+    },
+    "segments": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "preset"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "preset": {
+            "enum": [
+              "follow",
+              "orbit",
+              "dolly",
+              "reveal",
+              "hold"
+            ]
+          },
+          "durationS": {
+            "type": "number",
+            "minimum": 0,
+            "description": "0 = until stopped"
+          },
+          "transitionS": {
+            "type": "number",
+            "minimum": 0
+          },
+          "description": {
+            "type": "string"
+          },
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "distanceM": {
+                "type": "number",
+                "minimum": 0
+              },
+              "heightM": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 115
+              },
+              "angleDeg": {
+                "type": "number",
+                "minimum": -360,
+                "maximum": 360,
+                "description": "azimuth relative to subject heading: 180 behind, 90 right, 0 front"
+              },
+              "frameOffsetX": {
+                "type": "number",
+                "minimum": -1,
+                "maximum": 1,
+                "description": "subject image position, -1 left .. +1 right"
+              },
+              "frameOffsetY": {
+                "type": "number",
+                "minimum": -1,
+                "maximum": 1,
+                "description": "-1 top .. +1 bottom"
+              },
+              "orbitRadiusM": {
+                "type": "number",
+                "minimum": 3
+              },
+              "orbitSpeedDegPerSec": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 90
+              },
+              "clockwise": {
+                "type": "boolean"
+              },
+              "dollyStartDistanceM": {
+                "type": "number",
+                "minimum": 0
+              },
+              "dollyEndDistanceM": {
+                "type": "number",
+                "minimum": 0
+              },
+              "dollySpeedMps": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 19
+              },
+              "revealStartHeightM": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 115
+              },
+              "revealEndHeightM": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 115
+              },
+              "revealStartPitchDeg": {
+                "type": "number",
+                "minimum": -90,
+                "maximum": 20
+              },
+              "revealEndPitchDeg": {
+                "type": "number",
+                "minimum": -90,
+                "maximum": 20
+              },
+              "revealPullbackM": {
+                "type": "number",
+                "minimum": 0
+              },
+              "maxSpeedMps": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 19,
+                "description": "requested cap; the drone may impose a lower one"
+              },
+              "leadTimeS": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 2
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

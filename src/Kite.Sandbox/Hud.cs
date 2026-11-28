@@ -1,0 +1,164 @@
+using System.Numerics;
+using Kite.Core.Hal;
+using Kite.Core.Math;
+using Kite.Core.Messages;
+using Raylib_cs;
+
+namespace Kite.Sandbox;
+
+/// <summary>2D overlay: flight status, RC panel, AI panel, event log, picture-in-picture camera, help.</summary>
+internal static class Hud
+{
+    private static readonly Color Panel = new(15, 18, 24, 200);
+    private static readonly Color Text = new(235, 235, 235, 255);
+    private static readonly Color Dim = new(160, 165, 175, 255);
+    private static readonly Color Good = new(90, 220, 120, 255);
+    private static readonly Color Bad = new(255, 80, 70, 255);
+    private static readonly Color Warn = new(255, 200, 60, 255);
+
+    private static void T(string s, int x, int y, int size = 16, Color? c = null) => Raylib.DrawText(s, x, y, size, c ?? Text);
+
+    public static void Draw(SandboxApp app, int w, int h)
+    {
+        var host = app.Host;
+        var fbw = host.Fbw;
+        var tel = fbw.Telemetry;
+        var truth = host.World.Truth;
+
+        // ---- top bar ---------------------------------------------------------------------------------------------
+        Raylib.DrawRectangle(0, 0, w, 30, Panel);
+        string sim = $"KITE SANDBOX   t = {host.Time:F1} s   x{app.TimeScale:0.###}{(app.Paused ? "   PAUSED" : "")}   camera: {app.Cam}   (F1 help)";
+        if (app.Scenario is { } sc) sim += $"   scenario {sc.Run.Scenario.Id}: {sc.LastActionLabel}";
+        if (app.Bridge is { } br) sim += $"   external AI: rx {br.Received} rej {br.Rejected} tx {br.Sent}";
+        T(sim, 10, 7, 16);
+
+        // ---- flight panel ------------------------------------------------------------------------------------------
+        int x = 10, y = 40, pw = 330;
+        Raylib.DrawRectangle(x, y, pw, 330, Panel);
+        T("FLY-BY-WIRE", x + 10, y + 8, 18, Dim);
+        T(fbw.Mode.ToString().ToUpperInvariant(), x + 10, y + 32, 28, SandboxApp.ModeColor(fbw.Mode));
+        T(fbw.Armed ? "ARMED" : "DISARMED", x + pw - 100, y + 8, 18, fbw.Armed ? Warn : Dim);
+        int ly = y + 70;
+        void Line(string k, string v, Color? c = null) { T(k, x + 10, ly, 16, Dim); T(v, x + 150, ly, 16, c); ly += 20; }
+        Line("altitude AGL", $"{truth.AltitudeAgl:F1} m  (est {tel.AltitudeAgl:F1})");
+        Line("ground speed", $"{truth.Velocity.HorizontalLength:F1} m/s  limit {tel.SpeedLimit:F0}{(tel.LowSpeedMode ? " LOW" : "")}", tel.LowSpeedMode ? Warn : null);
+        Line("home / pilot", $"{tel.DistanceFromHome:F0} m / {tel.DistanceFromPilot:F0} m");
+        Line("battery", $"{tel.BatteryRemaining * 100:F0} %  {tel.BatteryVoltage:F1} V", tel.BatteryRemaining < 0.25 ? Bad : null);
+        Line("RC link", tel.RcLinkOk ? "OK" : "LOST", tel.RcLinkOk ? Good : Bad);
+        Line("laptop link", tel.LaptopLinkOk ? "OK" : "LOST", tel.LaptopLinkOk ? Good : Bad);
+        Line("GNSS / estimator", tel.Estimator.HorizontalPositionValid ? $"OK  err {(fbw.EstimatedState.Position - truth.Position).Length:F1} m" : "NO POSITION", tel.Estimator.HorizontalPositionValid ? Good : Bad);
+        Line("tilt / heading", $"{truth.Attitude.TiltAngle * MathUtil.Rad2Deg:F0} deg / {MathUtil.Wrap2Pi(truth.Yaw) * MathUtil.Rad2Deg:F0} deg");
+        Line("wind", $"{host.World.WindAtVehicle.HorizontalLength:F1} m/s");
+        Line("failsafes", tel.Failsafes == FailsafeFlags.None ? "none" : tel.Failsafes.ToString(), tel.Failsafes == FailsafeFlags.None ? Good : Warn);
+        if (host.World.Crashed) Line("CRASH", host.World.CrashReason ?? "", Bad);
+        if (tel.PreArmFailures.Length > 0 && !fbw.Armed) Line("pre-arm", tel.PreArmFailures[0], Warn);
+        int viol = host.Safety.UnexpectedViolations.Count();
+        Line("safety monitor", viol == 0 ? "no violation" : $"{viol} VIOLATION(S)", viol == 0 ? Good : Bad);
+
+        // ---- RC panel ---------------------------------------------------------------------------------------------------
+        y += 340;
+        Raylib.DrawRectangle(x, y, pw, 140, Panel);
+        var p = host.Pilot;
+        T("PILOT RC", x + 10, y + 8, 18, Dim);
+        string[] modes = ["1 MANUAL", "2 HOLD", "3 SHOT"];
+        for (int i = 0; i < 3; i++)
+        {
+            bool on = (int)p.ModeSwitch == i;
+            Raylib.DrawRectangle(x + 10 + i * 105, y + 32, 98, 22, on ? (i == 2 ? new Color(40, 140, 60, 255) : new Color(70, 90, 140, 255)) : new Color(50, 50, 55, 255));
+            T(modes[i], x + 16 + i * 105, y + 36, 14);
+        }
+        T($"Enter arm:{(p.ArmSwitch ? "ON" : "off")}  R rtn:{(p.ReturnSwitch ? "ON" : "off")}  L low:{(p.LowSpeed ? "ON" : "off")}", x + 10, y + 62, 14, Text);
+        T($"Shift+K KILL:{(p.KillSwitch ? "ON" : "off")}   link:{(p.LinkCut ? "CUT" : "ok")}", x + 10, y + 80, 14, p.KillSwitch || p.LinkCut ? Bad : Text);
+        Stick(x + 60, y + 118, p.Yaw, p.Throttle, "W/S A/D");
+        Stick(x + 200, y + 118, p.Roll, p.Pitch, "arrows");
+
+        // ---- AI / laptop panel (right) --------------------------------------------------------------------------
+        int rx = w - 500, ry = 40;
+        if (app.ShowPip)
+        {
+            var tex = app.PipTexture.Texture;
+            Raylib.DrawRectangle(rx - 4, ry - 4, tex.Width + 8, tex.Height + 26, Panel);
+            Raylib.DrawTextureRec(tex, new Rectangle(0, 0, tex.Width, -tex.Height), new Vector2(rx, ry), Color.White);
+            T($"gimbal camera  pitch {host.World.Gimbal.PitchRad * MathUtil.Rad2Deg:F0} deg  pan {host.World.Gimbal.YawRelRad * MathUtil.Rad2Deg:F0} deg  (C hide)", rx, ry + tex.Height + 4, 14, Dim);
+            ry += tex.Height + 32;
+        }
+        Raylib.DrawRectangle(rx - 4, ry, 488, 150, Panel);
+        T("LAPTOP / AI", rx + 6, ry + 8, 18, Dim);
+        var laptop = host.Laptop;
+        string plan = laptop.ActivePlan is { } ap ? $"{ap.Name} [{laptop.Shot?.SegmentIndex + 1}/{ap.Segments.Length}] {laptop.ShotStatus}" : (app.Bridge is null ? "no shot (F5-F9)" : "external AI");
+        T("shot: " + plan, rx + 6, ry + 32, 16);
+        string track = laptop.LastTrack is { } tr ? $"{tr.SubjectId} {(host.Laptop.Tracker.Detecting ? "DETECTED" : "predicted")} conf {tr.Confidence:F2}" : "-";
+        T("tracker: " + track, rx + 6, ry + 54, 16, host.Laptop.Tracker.Detecting ? Good : Dim);
+        if (tel.LastVerdict is { } v)
+        {
+            var c = v.Kind switch { VerdictKind.Accepted => Good, VerdictKind.Modified => Warn, _ => Bad };
+            string detail = v.Kind == VerdictKind.Rejected ? $"{v.Reject} {v.Detail}" : v.Constraints == ConstraintFlags.None ? "executed as requested" : "clipped: " + v.Constraints;
+            T($"last verdict: {v.Source} #{v.Sequence} {v.Kind}", rx + 6, ry + 76, 16, c);
+            T(Clip(detail, 60), rx + 6, ry + 96, 14, c);
+        }
+        T(Clip(tel.StatusText ?? "", 64), rx + 6, ry + 122, 14, Dim);
+
+        // ---- event log ---------------------------------------------------------------------------------------------
+        var log = app.Log;
+        int n = System.Math.Min(9, log.Count);
+        int ey = h - 20 - n * 18;
+        Raylib.DrawRectangle(x, ey - 8, 760, n * 18 + 14, Panel);
+        for (int i = 0; i < n; i++)
+        {
+            var e = log[log.Count - n + i];
+            var c = e.Severity switch { EventSeverity.Critical => Bad, EventSeverity.Warning => Warn, EventSeverity.Notice => Text, _ => Dim };
+            T($"{e.Time,7:F1}  {e.Category,-9} {Clip(e.Message, 80)}", x + 8, ey + i * 18, 14, c);
+        }
+
+        // ---- scenario results / banner -------------------------------------------------------------------------
+        if (app.ScenarioChecks is { } checks)
+        {
+            int cy = 190, cx = w / 2 - 330;
+            Raylib.DrawRectangle(cx, cy, 660, 30 + checks.Count * 20, Panel);
+            T("SCENARIO CHECKS", cx + 10, cy + 6, 16, Dim);
+            for (int i = 0; i < checks.Count; i++)
+                T($"{(checks[i].Passed ? "PASS" : "FAIL")}  {Clip(checks[i].Name, 40)}: {Clip(checks[i].Measured, 30)}", cx + 10, cy + 28 + i * 20, 14, checks[i].Passed ? Good : Bad);
+        }
+        if (app.BannerText is { Length: > 0 } b)
+        {
+            int bw = Raylib.MeasureText(b, 20) + 30;
+            Raylib.DrawRectangle(w / 2 - bw / 2, 44, bw, 34, new Color(0, 0, 0, 170));
+            T(b, w / 2 - bw / 2 + 15, 51, 20, Warn);
+        }
+        if (app.ShowHelp) Help(w, h);
+    }
+
+    private static void Stick(int cx, int cy, double x, double y, string label)
+    {
+        Raylib.DrawRectangleLines(cx - 22, cy - 22, 44, 44, Dim);
+        Raylib.DrawCircle(cx + (int)(x * 20), cy - (int)(y * 20), 5, Warn);
+        T(label, cx + 28, cy - 6, 12, Dim);
+    }
+
+    private static string Clip(string s, int n) => s.Length <= n ? s : s[..(n - 1)] + "...";
+
+    private static void Help(int w, int h)
+    {
+        string[] lines =
+        [
+            "PILOT (RC, Mode 2)            W/S throttle  A/D yaw  arrows pitch/roll (gamepad sticks also work)",
+            "  1 / 2 / 3  mode switch MANUAL / HOLD / SHOT (SHOT = AI authority enabled)",
+            "  Enter      arm switch (arm only on the ground; disarm only when landed)",
+            "  R          return-home switch     L   low-speed switch (3 m/s)     Shift+K   KILL switch",
+            "  Moving any stick in an automatic mode gives control to the pilot.",
+            "OPERATOR (dashboard)          T take off   G land   H return home   Space hold   Y manned traffic",
+            "  F5 follow car   F6 orbit hiker   F7 dolly   F8 reveal   F9 brief example   F10 stop shot",
+            "FAULTS (Ctrl+)  1 laptop link  2 RC link  3 GNSS  4 gust  5 battery 20%  6 motor damage",
+            "                7 AI asks 200 m  8 AI target outside fence  9 mag disturbance  0 clear all",
+            "SIMULATION      P pause   +/- time scale   V camera (chase, orbit, pilot view, top, gimbal)",
+            "                right mouse drag = orbit camera, wheel = zoom   C picture-in-picture   F2 drone size",
+            "                Backspace reset   Esc/close window to quit",
+            "Typical flight: Enter (arm), T (take off), 3 (enable AI), F5 (follow the red car).",
+        ];
+        int bw = 860, bh = lines.Length * 22 + 40;
+        int x = w / 2 - bw / 2, y = h / 2 - bh / 2;
+        Raylib.DrawRectangle(x, y, bw, bh, new Color(10, 12, 16, 235));
+        T("KITE SANDBOX - CONTROLS", x + 20, y + 12, 20, Warn);
+        for (int i = 0; i < lines.Length; i++) T(lines[i], x + 20, y + 42 + i * 22, 16);
+    }
+}

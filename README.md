@@ -1,1 +1,114 @@
 # Kite
+
+Prototype **fly-by-wire** for an AI-assisted cinematic drone, written in C#/.NET, plus a **3D sandbox** and a
+**validation suite** to test it before any real flight.
+
+The AI (a large model on the server and a light tracker on the field laptop) sends *motion objectives*. The
+fly-by-wire validates each one against the flight envelope and the pilot's authority, clips or rejects it, and flies
+it with its own estimator and control loops. The AI never touches the motors.
+
+![sandbox](docs/sandbox.png)
+
+## Quick start
+
+Requirements: .NET SDK 9 or newer (see "Target framework" below), Windows/Linux/macOS with OpenGL 3.3.
+
+```powershell
+dotnet build
+dotnet test                                                       # 113 tests, including the full scenario suite
+dotnet run --project src/Kite.Sandbox                             # interactive 3D sandbox, F1 = controls
+dotnet run --project src/Kite.Validation -c Release -- --monte-carlo 20   # validation report in validation-report/
+```
+
+A first flight in the sandbox:
+
+1. Press **Enter** to arm (RC arm switch).
+2. Press **T** to take off.
+3. Press **3** to put the RC switch in SHOT, which enables AI authority.
+4. Press **F5** to follow the red car, or **F9** for the brief's example: «segui l'auto rossa, tienila sulla destra
+   dell'inquadratura e poi allontanati lentamente per mostrare il paesaggio».
+
+Then try:
+
+* moving a stick (arrows, W/S/A/D) to take over;
+* **Ctrl+1** to cut the laptop link;
+* **Ctrl+2** to cut the RC link;
+* **Ctrl+3** to lose GNSS;
+* **Ctrl+7** to make the AI ask for 200 m altitude.
+
+Other ways to run the sandbox:
+
+```powershell
+dotnet run --project src/Kite.Sandbox -- --scenario S36           # watch a validation scenario in 3D
+dotnet run --project src/Kite.Sandbox -- --external-ai            # let an external AI process fly it over UDP
+python tools/python/kite_client.py --takeoff                     # ...for example this Python client
+```
+
+## Layout
+
+| Path | Content |
+|---|---|
+| `src/Kite.Core` | math (double precision), frame conventions, hardware abstraction types, message contract, limits, geofence |
+| `src/Kite.FlightControl` | the fly-by-wire: estimator, position/attitude/rate control, allocation, gimbal, envelope protection, trajectory shaper, modes, failsafes |
+| `src/Kite.Link` | wire protocol (JSON + HMAC-SHA256) and UDP transport |
+| `src/Kite.Shots` | reference shot executor (Follow, Orbit, Dolly, Reveal, Hold) and ShotPlan JSON |
+| `src/Kite.Simulation` | 6-DOF physics, motors, battery, wind, sensors, faults, world, subjects, tracker emulation, radio links |
+| `src/Kite.Testbed` | software-in-the-loop host, safety monitor, flight recorder, scenarios, report, UDP bridge |
+| `src/Kite.Validation` | command-line validation campaign |
+| `src/Kite.Sandbox` | 3D sandbox (Raylib) |
+| `tests/` | unit and integration tests per module |
+| `tools/python` | example AI client for the friend's side |
+| `samples/plans` | ShotPlan examples and JSON schema for the server model |
+| `docs/` | [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [validation](docs/VALIDATION.md), [EASA/ENAC notes](docs/REGULATORY.md) |
+
+## Design decisions
+
+* **Pilot first.** The pilot has a separate RC link. A three-position switch (MANUAL / HOLD / SHOT) is the hardware
+  enable for AI authority, a stick movement takes over from any automatic mode, and only the RC kill switch stops the
+  motors. This keeps the operation *automatic*, not *autonomous*, as the EASA Open category requires.
+* **Envelope everywhere.** The same envelope applies to AI objectives, manual flight and automatic modes:
+  * 120 m ceiling;
+  * keep-in area and no-fly zones;
+  * VLOS radius around the pilot;
+  * stand-off from the subject and from uninvolved people;
+  * speed, acceleration and jerk limits;
+  * a braking-distance limit at every boundary.
+* **Fail predictably.** Each degraded condition (laptop link, RC link, battery, GNSS, geofence, tracking, traffic) maps
+  to one documented action, logged with its reason.
+* **Same code in simulation and in flight.** The fly-by-wire only sees `Kite.Core.Hal` types. The validated code is
+  the code that will fly.
+
+## Before real flights
+
+Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) section 8 and [docs/REGULATORY.md](docs/REGULATORY.md). In short:
+
+* **.NET is not hard real-time.** For the first flights, keep PX4 or ArduPilot on a flight controller for the inner
+  loops. Run Kite's guidance and supervision on a companion computer over MAVLink.
+* Flight termination must be independent of the .NET process.
+* The simulator model is generic. Measure your airframe (mass, inertia, motor response) and rerun the suite with
+  those values.
+* No terrain model and no obstacle sensing yet.
+* In Italy you need D-Flight registration with the QR code, the A1/A3 attestato and insurance before the first flight.
+  The flight must be in A3 conditions, far from people, on a site checked on D-Flight.
+
+## Target framework
+
+The projects target **net9.0** because that is the newest SDK installed on the development PC. **.NET 8 and 9 both
+reached end of support on 10 November 2026.** Install the .NET 10 SDK (current LTS) and change `TargetFramework` in
+`Directory.Build.props` to `net10.0`; nothing else needs to change.
+
+## Notes for the AI side (RX 9070 XT)
+
+* **Training:** AMD's ROCm PyTorch builds support the RX 9070 XT (gfx1201) on Linux, and on Windows 11 (natively,
+  or through WSL2 as a preview). **Windows 10 is not supported.** The most reliable path is a Linux dual boot
+  (Ubuntu 24.04) with the official ROCm PyTorch Docker image. Avoid DirectML for training.
+* **Detector licensing:** Ultralytics YOLO is AGPL-3.0 unless you buy a licence. RF-DETR and D-FINE/DEIM are
+  Apache-2.0. Add BoT-SORT (MIT, with camera-motion compensation) for tracking.
+* **Deployment on the laptop:** export to ONNX and run it with ONNX Runtime from C# or Python. The DirectML provider
+  works on any DX12 laptop; an NVIDIA laptop gives the most mature path.
+* **Data:** pretrain on synthetic data if useful, but fine-tune and validate on real footage. Footage of identifiable
+  people is personal data under the GDPR.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

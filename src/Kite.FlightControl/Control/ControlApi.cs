@@ -1,3 +1,4 @@
+using Kite.Core;
 using Kite.Core.Hal;
 using Kite.Core.Math;
 using Kite.Core.Messages;
@@ -5,15 +6,7 @@ using Kite.Core.Vehicle;
 
 namespace Kite.FlightControl.Control;
 
-// ------------------------------------------------------------------------------------------------------------
-// PUBLIC API IS FIXED (consumed by FlightComputer). Implementations to be filled in.
 // Cascade:  PositionController (outer, 50 Hz) -> AttitudeController -> RateController -> ControlAllocator (500 Hz)
-// ------------------------------------------------------------------------------------------------------------
-
-/// <summary>Controller gains and filter settings. Add properties with sensible defaults as needed.</summary>
-public sealed record ControlGains
-{
-}
 
 /// <summary>
 /// Smooth reference produced by the guidance layer for the position controller. NED.
@@ -33,49 +26,112 @@ public readonly record struct PositionReference(
 public readonly record struct AttitudeThrustSetpoint(Quat Attitude, double ThrustN, double YawRateFeedForward);
 
 /// <summary>
-/// Position/velocity controller: P on position, PID on velocity producing an acceleration setpoint (plus feed-forward),
-/// converted to a thrust vector and then to an attitude + collective thrust. Enforces the tilt limit and keeps
-/// vertical control prioritised when the thrust vector saturates.
+/// Quaternion attitude controller (PX4 structure): the tilt (thrust direction) error is corrected first and the yaw
+/// error is blended in with <see cref="ControlGains.YawWeight"/>. Output: body-rate setpoint (rad/s).
 /// </summary>
-public sealed class PositionController
-{
-    public PositionController(ControlGains gains, AirframeSpec model, OperationalLimits limits) => throw new NotImplementedException();
-
-    /// <summary>Tracks a full position reference.</summary>
-    public AttitudeThrustSetpoint Update(in PositionReference reference, in VehicleState state, double dt) => throw new NotImplementedException();
-
-    /// <summary>
-    /// Altitude-assist control for when horizontal position is unavailable (no GNSS): roll and pitch setpoints come
-    /// from the pilot (or are zero), the vertical axis tracks <paramref name="verticalVelocity"/> (NED, + down)
-    /// and, if <paramref name="holdAltitude"/> is set, also <paramref name="verticalPosition"/> (NED Z).
-    /// </summary>
-    public AttitudeThrustSetpoint UpdateAltitudeOnly(double rollSp, double pitchSp, double yawSp, double yawRateFeedForward,
-        double verticalPosition, double verticalVelocity, bool holdAltitude, in VehicleState state, double dt) => throw new NotImplementedException();
-
-    /// <summary>Clears integrators (call on takeoff/arming and on large mode changes).</summary>
-    public void Reset() => throw new NotImplementedException();
-
-    /// <summary>Current estimate of hover thrust in newtons (model value corrected by the vertical integrator).</summary>
-    public double HoverThrustEstimateN => throw new NotImplementedException();
-}
-
-/// <summary>Quaternion attitude controller (P on attitude error, roll/pitch prioritised over yaw). Output: body-rate setpoint rad/s.</summary>
 public sealed class AttitudeController
 {
-    public AttitudeController(ControlGains gains, OperationalLimits limits) => throw new NotImplementedException();
+    private readonly Vec3 _gain;
+    private readonly double _yawWeight;
+    private readonly double _maxRp, _maxYaw;
 
-    public Vec3 Update(Quat attitudeSetpoint, Quat attitude, double yawRateFeedForward) => throw new NotImplementedException();
+    public AttitudeController(ControlGains gains, OperationalLimits limits)
+    {
+        _yawWeight = MathUtil.Clamp(gains.YawWeight, 0.01, 1.0);
+        _gain = new Vec3(gains.AttitudePRoll, gains.AttitudePPitch, gains.AttitudePYaw / _yawWeight);
+        _maxRp = gains.MaxRollPitchRateDegPerSec * MathUtil.Deg2Rad;
+        _maxYaw = System.Math.Max(limits.MaxYawRateDeg, gains.MinYawRateLimitDegPerSec) * gains.YawRateLimitFactor * MathUtil.Deg2Rad;
+    }
+
+    public Vec3 Update(Quat attitudeSetpoint, Quat attitude, double yawRateFeedForward)
+    {
+        var q = attitude.Normalized();
+        var qd = attitudeSetpoint.Normalized();
+        var ez = q.Rotate(Vec3.UnitZ);
+        var ezd = qd.Rotate(Vec3.UnitZ);
+        var qdRed = Quat.FromTwoVectors(ez, ezd) * q;
+
+        if (System.Math.Abs(qdRed.X) > 1 - 1e-5 || System.Math.Abs(qdRed.Y) > 1 - 1e-5)
+        {
+            qdRed = qd; // full flip: no tilt priority possible
+        }
+        else
+        {
+            var mix = (qdRed.Inverse() * qd).Canonical();
+            double w = MathUtil.Clamp(mix.W, -1, 1), z = MathUtil.Clamp(mix.Z, -1, 1);
+            qd = qdRed * new Quat(System.Math.Cos(_yawWeight * System.Math.Acos(w)), 0, 0, System.Math.Sin(_yawWeight * System.Math.Asin(z)));
+        }
+
+        var qe = (q.Inverse() * qd).Canonical();
+        var eq = 2.0 * new Vec3(qe.X, qe.Y, qe.Z);
+        var rate = Vec3.Mul(eq, _gain);
+        if (double.IsFinite(yawRateFeedForward)) rate += q.InverseRotate(Vec3.UnitZ) * yawRateFeedForward;
+        return new Vec3(
+            MathUtil.Clamp(rate.X, -_maxRp, _maxRp),
+            MathUtil.Clamp(rate.Y, -_maxRp, _maxRp),
+            MathUtil.Clamp(rate.Z, -_maxYaw, _maxYaw));
+    }
 }
 
-/// <summary>Body-rate PID (D on measurement, filtered) producing a torque command in N m.</summary>
+/// <summary>Body-rate PID in angular-acceleration units (D on measurement, filtered) producing a torque command in N m.</summary>
 public sealed class RateController
 {
-    public RateController(ControlGains gains, AirframeSpec model, double sampleRateHz) => throw new NotImplementedException();
+    private readonly ControlGains _g;
+    private readonly Vec3 _inertia;
+    private readonly LowPass2pVec3 _dFilter;
+    private readonly double _iErrScale;
+    private Vec3 _integral;
+    private Vec3 _prevRate;
+    private bool _hasPrev;
+
+    public RateController(ControlGains gains, AirframeSpec model, double sampleRateHz)
+    {
+        _g = gains;
+        _inertia = model.Inertia;
+        _dFilter = new LowPass2pVec3(sampleRateHz, gains.RateDTermCutoffHz);
+        _iErrScale = gains.RateIntegratorErrorScaleDegPerSec * MathUtil.Deg2Rad;
+    }
+
+    public Vec3 Integral => _integral;
 
     /// <param name="freezeIntegrator">True on the ground or when the allocator saturated, to avoid wind-up.</param>
-    public Vec3 Update(Vec3 rateSetpoint, Vec3 measuredRate, double dt, bool freezeIntegrator) => throw new NotImplementedException();
+    public Vec3 Update(Vec3 rateSetpoint, Vec3 measuredRate, double dt, bool freezeIntegrator)
+    {
+        if (!(dt > 0) || !rateSetpoint.IsFinite || !measuredRate.IsFinite) return Vec3.Zero;
+        var e = rateSetpoint - measuredRate;
+        Vec3 rateDot = Vec3.Zero;
+        if (_hasPrev) rateDot = _dFilter.Update((measuredRate - _prevRate) / dt);
+        _prevRate = measuredRate;
+        _hasPrev = true;
 
-    public void Reset() => throw new NotImplementedException();
+        if (!freezeIntegrator)
+        {
+            Vec3 Scale(Vec3 err) => new(IFactor(err.X), IFactor(err.Y), IFactor(err.Z));
+            var inc = Vec3.Mul(Vec3.Mul(_g.RateI, e), Scale(e)) * dt;
+            var lim = _g.RateIntegratorLimit;
+            _integral = new Vec3(
+                MathUtil.Clamp(_integral.X + inc.X, -lim.X, lim.X),
+                MathUtil.Clamp(_integral.Y + inc.Y, -lim.Y, lim.Y),
+                MathUtil.Clamp(_integral.Z + inc.Z, -lim.Z, lim.Z));
+        }
+
+        var alpha = Vec3.Mul(_g.RateP, e) + _integral - Vec3.Mul(_g.RateD, rateDot);
+        var torque = Vec3.Mul(_inertia, alpha) + Vec3.Cross(measuredRate, Vec3.Mul(_inertia, measuredRate));
+        return torque;
+    }
+
+    private double IFactor(double err)
+    {
+        double r = err / _iErrScale;
+        return System.Math.Max(0.0, 1.0 - r * r);
+    }
+
+    public void Reset()
+    {
+        _integral = Vec3.Zero;
+        _hasPrev = false;
+        _dFilter.Reset(Vec3.Zero);
+    }
 }
 
 /// <summary>Result of one allocation.</summary>
@@ -83,14 +139,114 @@ public readonly record struct AllocationResult(bool Saturated, Vec3 AchievedTorq
 
 /// <summary>
 /// Maps a desired body torque (N m) and collective thrust (N) to normalised motor commands using the airframe's
-/// motor geometry. Handles saturation by keeping roll/pitch authority first, then thrust, then yaw.
+/// motor geometry (pseudo-inverse of the effectiveness matrix). Saturation priority: roll/pitch first, then
+/// collective thrust, then yaw (yaw only uses the remaining headroom).
 /// </summary>
 public sealed class ControlAllocator
 {
-    public ControlAllocator(AirframeSpec model) => throw new NotImplementedException();
+    private readonly int _n;
+    private readonly double[,] _b;      // 4 x n effectiveness: [roll, pitch, yaw, thrust] = B u
+    private readonly double[,] _pinv;   // n x 4
+    private readonly double[] _uRp, _uT, _uY, _u;
+
+    public ControlAllocator(AirframeSpec model)
+    {
+        _n = System.Math.Min(model.Motors.Length, MotorOutputs.Count);
+        _b = new double[4, _n];
+        for (int i = 0; i < _n; i++)
+        {
+            var m = model.Motors[i];
+            double f = m.MaxThrustN;
+            _b[0, i] = -m.PositionBody.Y * f;
+            _b[1, i] = m.PositionBody.X * f;
+            _b[2, i] = m.YawTorqueSign * model.TorqueToThrust * f;
+            _b[3, i] = f;
+        }
+        // pinv = B^T (B B^T)^-1
+        var bbt = new double[4, 4];
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < 4; c++)
+            {
+                double s = 0;
+                for (int k = 0; k < _n; k++) s += _b[r, k] * _b[c, k];
+                bbt[r, c] = s;
+            }
+        if (!MathUtil.TryInvert(bbt, out var inv)) throw new ArgumentException("motor layout cannot control roll, pitch, yaw and thrust", nameof(model));
+        _pinv = new double[_n, 4];
+        for (int i = 0; i < _n; i++)
+            for (int c = 0; c < 4; c++)
+            {
+                double s = 0;
+                for (int k = 0; k < 4; k++) s += _b[k, i] * inv[k, c];
+                _pinv[i, c] = s;
+            }
+        _uRp = new double[_n]; _uT = new double[_n]; _uY = new double[_n]; _u = new double[_n];
+    }
 
     /// <param name="minCommand">Lowest normalised command per motor (idle while armed in flight).</param>
-    public MotorOutputs Allocate(Vec3 torqueNm, double thrustN, double minCommand, out AllocationResult result) => throw new NotImplementedException();
+    public MotorOutputs Allocate(Vec3 torqueNm, double thrustN, double minCommand, out AllocationResult result)
+    {
+        bool saturated = false;
+        if (!torqueNm.IsFinite) torqueNm = Vec3.Zero;
+        if (!double.IsFinite(thrustN)) thrustN = 0;
+        double lo = MathUtil.Clamp(minCommand, 0, 0.5), hi = 1.0;
+
+        for (int i = 0; i < _n; i++)
+        {
+            _uRp[i] = _pinv[i, 0] * torqueNm.X + _pinv[i, 1] * torqueNm.Y;
+            _uT[i] = _pinv[i, 3] * thrustN;
+            _uY[i] = _pinv[i, 2] * torqueNm.Z;
+        }
+
+        // 1. roll/pitch must fit in the available span; scale them if not.
+        double rpMin = double.MaxValue, rpMax = double.MinValue;
+        for (int i = 0; i < _n; i++) { rpMin = System.Math.Min(rpMin, _uRp[i]); rpMax = System.Math.Max(rpMax, _uRp[i]); }
+        double span = rpMax - rpMin;
+        if (span > hi - lo)
+        {
+            double s = (hi - lo) / span;
+            for (int i = 0; i < _n; i++) _uRp[i] *= s;
+            rpMin *= s; rpMax *= s;
+            saturated = true;
+        }
+
+        // 2. collective: shift (uniform for identical motors) so everything fits.
+        double shift = 0;
+        double uMin = double.MaxValue, uMax = double.MinValue;
+        for (int i = 0; i < _n; i++)
+        {
+            _u[i] = _uRp[i] + _uT[i];
+            uMin = System.Math.Min(uMin, _u[i]);
+            uMax = System.Math.Max(uMax, _u[i]);
+        }
+        if (uMax > hi) { shift = hi - uMax; saturated = true; }
+        else if (uMin < lo) { shift = lo - uMin; saturated = true; }
+        for (int i = 0; i < _n; i++) _u[i] += shift;
+
+        // 3. yaw with the remaining headroom.
+        double k = 1.0;
+        for (int i = 0; i < _n; i++)
+        {
+            double y = _uY[i];
+            if (y > 1e-12) k = System.Math.Min(k, System.Math.Max(0, (hi - _u[i]) / y));
+            else if (y < -1e-12) k = System.Math.Min(k, System.Math.Max(0, (lo - _u[i]) / y));
+        }
+        if (k < 1.0) saturated = true;
+
+        var outp = new MotorOutputs();
+        double tx = 0, ty = 0, tz = 0, t = 0;
+        for (int i = 0; i < _n; i++)
+        {
+            double u = MathUtil.Clamp(_u[i] + k * _uY[i], lo, hi);
+            outp[i] = u;
+            tx += _b[0, i] * u; ty += _b[1, i] * u; tz += _b[2, i] * u; t += _b[3, i] * u;
+        }
+        result = new AllocationResult(saturated, new Vec3(tx, ty, tz), t);
+        return outp;
+    }
+
+    /// <summary>Effectiveness of motor command <paramref name="motor"/> on axis <paramref name="axis"/> (0 roll, 1 pitch, 2 yaw, 3 thrust).</summary>
+    public double Effectiveness(int axis, int motor) => _b[axis, motor];
 }
 
 /// <summary>
@@ -99,9 +255,84 @@ public sealed class ControlAllocator
 /// </summary>
 public sealed class GimbalController
 {
-    public GimbalController(CameraSpec camera) => throw new NotImplementedException();
+    private readonly CameraSpec _cam;
+    private readonly double _tanH, _tanV;
+    private double _pitch, _yaw;
+    private GimbalTarget? _last;
 
-    /// <param name="target">Null = keep the last command.</param>
+    public GimbalController(CameraSpec camera)
+    {
+        _cam = camera;
+        _tanH = System.Math.Tan(0.5 * camera.HorizontalFovDeg * MathUtil.Deg2Rad);
+        _tanV = System.Math.Tan(0.5 * camera.VerticalFovDeg * MathUtil.Deg2Rad);
+    }
+
+    public GimbalCommand Current => new(_pitch, _yaw);
+
+    /// <param name="target">Null = keep the last target.</param>
     /// <param name="limited">True if the request had to be clamped by a mechanical limit.</param>
-    public GimbalCommand Update(GimbalTarget? target, in VehicleState state, double dt, out bool limited) => throw new NotImplementedException();
+    public GimbalCommand Update(GimbalTarget? target, in VehicleState state, double dt, out bool limited)
+    {
+        limited = false;
+        var t = target ?? _last;
+        _last = t;
+        if (t is null) return Current;
+
+        double pitchDes, yawRelDes;
+        if (t.Mode == GimbalMode.LookAt && t.LookAt.IsFinite)
+        {
+            double fx = MathUtil.Clamp(t.FrameOffsetX, -1, 1), fy = MathUtil.Clamp(t.FrameOffsetY, -1, 1);
+            (pitchDes, double camYaw) = SolveAim(t.LookAt - state.Position, fx * _tanH, fy * _tanV);
+            yawRelDes = MathUtil.WrapPi(camYaw - state.Yaw);
+            if ((t.LookAt - state.Position).HorizontalLength < 0.5) yawRelDes = _yaw;
+        }
+        else
+        {
+            pitchDes = t.PitchRad;
+            yawRelDes = MathUtil.WrapPi(t.YawRelRad);
+        }
+        if (!double.IsFinite(pitchDes)) pitchDes = _pitch;
+        if (!double.IsFinite(yawRelDes)) yawRelDes = _yaw;
+
+        double pMin = _cam.MinPitchDeg * MathUtil.Deg2Rad, pMax = _cam.MaxPitchDeg * MathUtil.Deg2Rad;
+        double yMax = _cam.MaxYawRelDeg * MathUtil.Deg2Rad;
+        if (pitchDes < pMin || pitchDes > pMax || System.Math.Abs(yawRelDes) > yMax) limited = true;
+        pitchDes = MathUtil.Clamp(pitchDes, pMin, pMax);
+        yawRelDes = MathUtil.Clamp(yawRelDes, -yMax, yMax);
+
+        double step = _cam.MaxRateDegPerSec * MathUtil.Deg2Rad * System.Math.Max(dt, 0);
+        _pitch = MathUtil.MoveTowards(_pitch, pitchDes, step);
+        _yaw = MathUtil.MoveTowards(_yaw, yawRelDes, step);
+        return Current;
+    }
+
+    /// <summary>
+    /// Exact pitch and world yaw of a roll-free camera (attitude Rz(yaw) Ry(pitch)) so that the world direction
+    /// <paramref name="toPoint"/> appears at image tangents (a, b) = (x tan(HFOV/2), y tan(VFOV/2)).
+    /// </summary>
+    public static (double Pitch, double Yaw) SolveAim(Vec3 toPoint, double a, double b)
+    {
+        var u = toPoint.Normalized();
+        var d = new Vec3(1, a, b).Normalized();
+        // vertical: u_z = -dx sin(p) + dz cos(p) = R cos(p + phi)
+        double r = System.Math.Sqrt(d.X * d.X + d.Z * d.Z);
+        double phi = System.Math.Atan2(d.X, d.Z);
+        double c = System.Math.Acos(MathUtil.Clamp(u.Z / r, -1, 1));
+        double approx = System.Math.Atan2(-u.Z, u.HorizontalLength) + System.Math.Atan(b);
+        double best = double.NaN;
+        foreach (double p in new[] { c - phi, -c - phi })
+        {
+            double pw = MathUtil.WrapPi(p);
+            double vx = d.X * System.Math.Cos(pw) + d.Z * System.Math.Sin(pw);
+            if (vx <= 0) continue;
+            if (double.IsNaN(best) || System.Math.Abs(pw - approx) < System.Math.Abs(best - approx)) best = pw;
+        }
+        if (double.IsNaN(best)) best = approx;
+        double hx = d.X * System.Math.Cos(best) + d.Z * System.Math.Sin(best);
+        double yaw = System.Math.Atan2(u.Y, u.X) - System.Math.Atan2(d.Y, hx);
+        return (best, MathUtil.WrapPi(yaw));
+    }
+
+    /// <summary>Forgets the target and returns the camera towards a neutral forward view.</summary>
+    public void SetNeutral(double pitchRad = -0.2) => _last = GimbalTarget.Angles(pitchRad, 0);
 }

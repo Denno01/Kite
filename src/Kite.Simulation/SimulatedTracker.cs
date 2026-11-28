@@ -1,0 +1,139 @@
+using Kite.Core;
+using Kite.Core.Hal;
+using Kite.Core.Math;
+using Kite.Core.Messages;
+using Kite.Core.Vehicle;
+
+namespace Kite.Simulation;
+
+/// <summary>Quality of the emulated AI tracker.</summary>
+public sealed record TrackerSpec
+{
+    public double PositionNoiseM { get; init; } = 0.3;
+    /// <summary>Extra position noise proportional to range (0.005 = 0.5 % of the distance).</summary>
+    public double RangeNoiseFraction { get; init; } = 0.005;
+    public double VelocityNoiseMps { get; init; } = 0.3;
+    /// <summary>Delay between the camera frame and the track being available on the laptop (s).</summary>
+    public double LatencyS { get; init; } = 0.1;
+    public double DetectionProbability { get; init; } = 0.97;
+    public double MaxRangeM { get; init; } = 250;
+    /// <summary>The subject must be within this fraction of the image half-size to be detected.</summary>
+    public double FrameMargin { get; init; } = 0.95;
+    /// <summary>After losing the subject, predictions (Visible = false) are reported for this long.</summary>
+    public double PredictionHorizonS { get; init; } = 2.0;
+}
+
+/// <summary>
+/// Emulates the output of the AI tracker from simulator ground truth: the subject is only detected when it is inside
+/// the camera frame and within range, with noise, latency and missed detections.
+/// </summary>
+public sealed class SimulatedTracker
+{
+    private readonly GaussianRandom _rng;
+    private readonly Queue<SubjectTrack> _pending = new();
+    private SubjectTrack? _lastDelivered;
+    private double _lastDetectionTime = double.NegativeInfinity;
+
+    public SimulatedTracker(TrackerSpec spec, int seed)
+    {
+        Spec = spec;
+        _rng = new GaussianRandom(seed);
+    }
+
+    public TrackerSpec Spec { get; }
+
+    /// <summary>True when the last observation was an actual detection.</summary>
+    public bool Detecting { get; private set; }
+
+    /// <summary>
+    /// The operator designates the subject (clicks it on the dashboard map/video): the tracker starts from this
+    /// position even before the camera sees it.
+    /// </summary>
+    public void Designate(double time, SimSubject subject)
+    {
+        _pending.Clear();
+        _lastDelivered = new SubjectTrack(time, subject.Id, subject.Position, subject.Velocity, 1.0, true);
+        _lastDetectionTime = time;
+    }
+
+    public SubjectTrack? Observe(double time, SimSubject subject, VehicleState droneTruth, GimbalState gimbal, CameraSpec camera)
+    {
+        var camAtt = Frames.CameraAttitude(droneTruth.Yaw, gimbal.PitchRad, gimbal.YawRelRad);
+        double range = (subject.Centre - droneTruth.Position).Length;
+        bool inFrame = Frames.ProjectToImage(subject.Centre, droneTruth.Position, camAtt, camera, out double x, out double y)
+                       && System.Math.Abs(x) < Spec.FrameMargin && System.Math.Abs(y) < Spec.FrameMargin;
+        Detecting = inFrame && range < Spec.MaxRangeM && _rng.NextDouble() < Spec.DetectionProbability;
+        if (Detecting)
+        {
+            double sigma = Spec.PositionNoiseM + Spec.RangeNoiseFraction * range;
+            var noise = new Vec3(_rng.NextGaussian(sigma), _rng.NextGaussian(sigma), 0);
+            var vNoise = new Vec3(_rng.NextGaussian(Spec.VelocityNoiseMps), _rng.NextGaussian(Spec.VelocityNoiseMps), 0);
+            double conf = MathUtil.Clamp(1.0 - range / Spec.MaxRangeM * 0.5, 0.3, 1.0);
+            _pending.Enqueue(new SubjectTrack(time, subject.Id, subject.Position + noise, subject.Velocity + vNoise, conf, true));
+        }
+
+        while (_pending.Count > 0 && _pending.Peek().Time + Spec.LatencyS <= time + 1e-9)
+        {
+            _lastDelivered = _pending.Dequeue();
+            _lastDetectionTime = _lastDelivered.Value.Time;
+        }
+
+        if (_lastDelivered is not SubjectTrack last) return null;
+        double age = time - _lastDetectionTime;
+        if (age <= Spec.LatencyS + 0.15) return last;
+        if (age > Spec.PredictionHorizonS) return null;
+        // prediction only
+        double dtPred = time - last.Time;
+        return last with { Position = last.Position + last.Velocity * dtPred, Confidence = last.Confidence * 0.5, Visible = false };
+    }
+}
+
+/// <summary>Radio-link quality.</summary>
+public sealed record LinkSpec
+{
+    public double LatencyS { get; init; } = 0.03;
+    public double JitterS { get; init; } = 0.01;
+    public double LossProbability { get; init; } = 0.01;
+}
+
+/// <summary>Delayed, lossy, in-order message channel. <see cref="Cut"/> drops everything (link-loss fault).</summary>
+public sealed class SimulatedLink<T>
+{
+    private readonly Random _rng;
+    private readonly Queue<(double Due, T Message)> _queue = new();
+    private double _lastDue;
+
+    public SimulatedLink(LinkSpec spec, int seed)
+    {
+        Spec = spec;
+        _rng = new Random(seed);
+    }
+
+    public LinkSpec Spec { get; }
+    public bool Cut { get; set; }
+    public long Sent { get; private set; }
+    public long Dropped { get; private set; }
+
+    public void Send(T message, double now)
+    {
+        Sent++;
+        if (Cut || _rng.NextDouble() < Spec.LossProbability) { Dropped++; return; }
+        double due = now + Spec.LatencyS + Spec.JitterS * _rng.NextDouble();
+        due = System.Math.Max(due, _lastDue);
+        _lastDue = due;
+        _queue.Enqueue((due, message));
+    }
+
+    /// <summary>Moves messages due at or before <paramref name="now"/> into <paramref name="sink"/>. Messages in flight when the link is cut are lost.</summary>
+    public int Receive(double now, List<T> sink)
+    {
+        int n = 0;
+        if (Cut) { Dropped += _queue.Count; _queue.Clear(); return 0; }
+        while (_queue.Count > 0 && _queue.Peek().Due <= now + 1e-12)
+        {
+            sink.Add(_queue.Dequeue().Message);
+            n++;
+        }
+        return n;
+    }
+}

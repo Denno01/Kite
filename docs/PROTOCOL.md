@@ -1,0 +1,127 @@
+# Laptop to drone protocol (v1)
+
+This is the contract between the AI side (tracker, shot executor, dashboard on the field laptop) and the drone's
+fly-by-wire (FBW). The AI never sends motor or attitude commands. It sends **motion objectives**, and the FBW
+answers each one with a **verdict**: accepted, modified (clipped to the envelope) or rejected.
+
+A runnable example is in [tools/python/kite_client.py](../tools/python/kite_client.py) (standard library only).
+
+## 1. Transport
+
+| | |
+|---|---|
+| Transport | UDP, one message per datagram, keep datagrams under ~1200 bytes |
+| Drone listens on | port **14550** |
+| Laptop listens on | port **14551** (the drone replies to the address of the last valid sender) |
+| Encoding | compact UTF-8 JSON |
+| Authentication | optional but recommended: `JSON + "\n" + base64(HMAC-SHA256(key, JSON bytes))` |
+
+When a key is configured on the drone, unsigned or wrongly signed datagrams are dropped. The key is a shared secret
+of at least 16 bytes, given as hex. HMAC gives authentication and integrity, not confidentiality. Use an encrypted
+radio link or add AEAD encryption before real operations.
+
+## 2. Envelope
+
+```json
+{"v":1,"type":"objective","src":"ai","seq":42,"t":12.5,"ttl":0.5,"body":{ ... }}
+```
+
+| Field | Meaning |
+|---|---|
+| `v` | protocol version, must be 1 |
+| `type` | `objective`, `command`, `heartbeat` (laptop to drone); `telemetry`, `verdict`, `event` (drone to laptop) |
+| `src` | `ai` or `operator` (laptop to drone), `drone` (drone to laptop) |
+| `seq` | per-source counter. It must strictly increase, otherwise the message is rejected as a replay |
+| `t` | sender clock in seconds, used only for statistics |
+| `ttl` | how long, in seconds after reception, the content may be acted on. The drone clamps it to 1 s |
+
+Enum values are written in camelCase (`"hold"`, `"lookAt"`, `"returnHome"`). The drone accepts any letter case on
+input. Field names are camelCase.
+
+## 3. Frames and units
+
+* Positions: **NED** metres relative to the home point (take-off pad). `[north, east, down]`, so **altitude 15 m is
+  `z = -15`**.
+* Velocities: NED m/s. Angles: radians. Yaw 0 = north, +pi/2 = east.
+* Image framing offsets: `frameOffsetX` -1 (left edge) to +1 (right edge); `frameOffsetY` -1 (top) to +1 (bottom).
+
+## 4. Laptop to drone
+
+### 4.1 Objective (`type: "objective"`, normally `src: "ai"`)
+
+```json
+{
+  "position": [52.0, 31.5, -15.0],
+  "velocity": [2.1, -0.4, 0.0],
+  "heading":  {"mode": "lookAt", "lookAt": [60.0, 40.0, 0.0]},
+  "gimbal":   {"mode": "lookAt", "lookAt": [60.0, 40.0, -1.0], "frameOffsetX": 0.33, "frameOffsetY": 0.0},
+  "subjectPosition": [60.0, 40.0, 0.0],
+  "bystanders": [[120.0, 80.0, 0.0]],
+  "speedLimit": 8.0
+}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `position` | one of position/velocity | where the drone should be |
+| `velocity` | | feed-forward: how the target point is moving (e.g. the subject's velocity) |
+| `heading` | | `hold`, `absolute` (`yawRad`), `lookAt` (`lookAt` point), `alongVelocity` |
+| `gimbal` | | `angles` (`pitchRad`, `yawRelRad`) or `lookAt` with framing offsets |
+| `subjectPosition` | recommended | lets the FBW enforce the minimum stand-off from the subject |
+| `bystanders` | recommended | uninvolved people seen by the AI; the FBW keeps at least max(30 m, height, 2 s at max speed) from each |
+| `speedLimit` | | optional extra cap; it can only lower the FBW's limits |
+
+Send objectives at **10 to 20 Hz** with `ttl` around 0.5 s. When the stream stops, the active objective expires and the
+drone brakes to a hover. It stays in Shot mode, so the stream can resume.
+
+### 4.2 Command (`type: "command"`)
+
+```json
+{"type": "startShot", "param": 0}
+```
+
+| Command | Operator | AI | Notes |
+|---|---|---|---|
+| `takeoff` | yes | no | vehicle armed on the ground, RC link up. `param` = altitude (m) |
+| `startShot` | yes | no | only in flight, from Hold, with the pilot's RC switch in SHOT |
+| `stopShot` | yes | yes | back to Hold |
+| `hold`, `land`, `returnHome` | yes | yes | not while the pilot is flying manually (`hold`) |
+| `trafficAvoid` | yes | yes | manned aircraft seen: abort the shot, descend to 10 m, hold |
+| `arm`, `disarm` | only if `AllowOperatorArm` | no | arming is from the RC by default |
+| `terminate` | no | no | flight termination only from the pilot's RC kill switch |
+
+### 4.3 Heartbeat (`type: "heartbeat"`, `body: {}`)
+
+Send at least **5 Hz**, also when idle. Any valid message keeps the link alive. After **1 s** of silence the drone
+declares the laptop link lost. In Shot mode it brakes and holds, and after **10 s** more it returns home. Regaining the
+link never resumes a shot automatically: the operator must send `startShot` again.
+
+## 5. Drone to laptop
+
+* `telemetry` (10 Hz): mode, armed, landed, position, velocity, attitude `[w,x,y,z]`, altitude, distances from home and
+  pilot, gimbal, battery, link states, active failsafes, estimator health, reference and active target, last verdict,
+  pre-arm failures, status text, low-speed mode, current speed limit.
+* `verdict` (one per objective or command):
+  `{"time":..,"source":"ai","sequence":42,"kind":"modified","constraints":"altitudeCeiling, noFlyZone","reject":"none","detail":null}`
+* `event`: mode changes, failsafes, rejections (rate-limited): `{"time":..,"severity":"warning","category":"mode","message":".."}`
+
+### Verdicts
+
+| `kind` | Meaning |
+|---|---|
+| `accepted` | flown as requested |
+| `modified` | flown after clipping; `constraints` says why (`altitudeCeiling`, `altitudeFloor`, `geofenceKeepIn`, `noFlyZone`, `pilotDistance`, `horizontalSpeed`, `verticalSpeed`, `subjectStandoff`, `bystander`, `lowSpeedMode`, ...) |
+| `rejected` | not flown; `reject` says why: `invalidNumber`, `malformed`, `outOfSequence`, `expired`, `wrongMode`, `notAuthorized`, `rateLimited`, `unsafe` |
+
+## 6. Authority, in one paragraph
+
+The pilot's RC is a separate radio and always wins. Any stick movement during an automatic mode hands control to the
+pilot. The RC mode switch must be in **SHOT** for AI objectives to be executed. Moving it out of SHOT, or losing the
+RC link, ends the shot immediately. Failsafes come next, then operator commands, then the AI.
+
+## 7. Shot plans (server to laptop)
+
+The server's large model turns a preset or a free-text prompt into a **ShotPlan** JSON. The laptop's shot executor
+(`Kite.Shots.ShotExecutor`, or your own) turns that plan into objectives. Schema:
+[samples/plans/shotplan.schema.json](../samples/plans/shotplan.schema.json). Examples, including the brief's Italian
+prompt: [samples/plans/](../samples/plans/).

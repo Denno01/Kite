@@ -1,0 +1,304 @@
+using Kite.Core;
+using Kite.Core.Geo;
+using Kite.Core.Hal;
+using Kite.Core.Math;
+using Kite.Core.Messages;
+using Kite.Core.Vehicle;
+using Kite.FlightControl;
+using Kite.FlightControl.Control;
+using Kite.FlightControl.Supervisor;
+
+namespace Kite.FlightControl.Tests;
+
+public class AllocatorTests
+{
+    private readonly AirframeSpec _af = AirframeSpec.Default;
+
+    [Fact]
+    public void Unsaturated_RoundTripsTorqueAndThrust()
+    {
+        var a = new ControlAllocator(_af);
+        var torque = new Vec3(0.3, -0.2, 0.05);
+        double thrust = 16;
+        a.Allocate(torque, thrust, 0.05, out var r);
+        Assert.False(r.Saturated);
+        Assert.True((r.AchievedTorqueNm - torque).Length < 1e-9);
+        Assert.Equal(thrust, r.AchievedThrustN, 9);
+    }
+
+    [Fact]
+    public void Saturation_KeepsRollPitchBeforeYaw()
+    {
+        var a = new ControlAllocator(_af);
+        var torque = new Vec3(1.5, 0, 1.0);
+        a.Allocate(torque, 30, 0.05, out var r);
+        Assert.True(r.Saturated);
+        Assert.Equal(torque.X, r.AchievedTorqueNm.X, 3);
+        Assert.True(r.AchievedTorqueNm.Z < torque.Z);
+    }
+
+    [Fact]
+    public void PositiveRollTorque_SpeedsUpLeftMotors()
+    {
+        var a = new ControlAllocator(_af);
+        var u = a.Allocate(new Vec3(0.5, 0, 0), 16, 0.05, out _);
+        // motors 1 (rear-left) and 2 (front-left) are on the left (negative Y)
+        Assert.True(u[1] > u[0] && u[2] > u[3]);
+    }
+}
+
+public class AttitudeTests
+{
+    [Fact]
+    public void RollSetpoint_ProducesPositiveRollRate()
+    {
+        var c = new AttitudeController(new ControlGains(), OperationalLimits.Default);
+        var rate = c.Update(Quat.FromEuler(0.3, 0, 0), Quat.Identity, 0);
+        Assert.True(rate.X > 0);
+        Assert.True(System.Math.Abs(rate.Y) < 1e-6);
+    }
+
+    [Fact]
+    public void YawSetpoint_ProducesPositiveYawRate()
+    {
+        var c = new AttitudeController(new ControlGains(), OperationalLimits.Default);
+        var rate = c.Update(Quat.FromYaw(0.5), Quat.Identity, 0);
+        Assert.True(rate.Z > 0);
+    }
+
+    [Fact]
+    public void PositionController_HoverGivesLevelAttitudeAndWeight()
+    {
+        var pc = new PositionController(new ControlGains(), AirframeSpec.Default, OperationalLimits.Default);
+        var s = VehicleState.AtRest(0, new Vec3(0, 0, -10), 0.4);
+        var sp = pc.Update(new PositionReference(new Vec3(0, 0, -10), Vec3.Zero, Vec3.Zero, 0.4, 0), s, 0.02);
+        Assert.True(sp.Attitude.TiltAngle < 1e-6);
+        Assert.Equal(0.4, sp.Attitude.Yaw, 6);
+        Assert.Equal(AirframeSpec.Default.HoverThrustN, sp.ThrustN, 3);
+    }
+
+    [Fact]
+    public void PositionController_TargetNorth_TiltsNoseDown()
+    {
+        var pc = new PositionController(new ControlGains(), AirframeSpec.Default, OperationalLimits.Default);
+        var s = VehicleState.AtRest(0, new Vec3(0, 0, -10), 0);
+        var sp = pc.Update(new PositionReference(new Vec3(5, 0, -10), Vec3.Zero, Vec3.Zero, 0, 0), s, 0.02);
+        Assert.True(sp.Attitude.ToEuler().Y < 0, "flying north with yaw 0 needs negative (nose-down) pitch");
+        Assert.True(sp.Attitude.TiltAngle <= OperationalLimits.Default.MaxTiltRad + 1e-9);
+    }
+}
+
+public class GimbalTests
+{
+    [Fact]
+    public void LookAtWithFrameOffset_PlacesPointAtRequestedImagePosition()
+    {
+        var cam = CameraSpec.Default;
+        var g = new GimbalController(cam);
+        var state = VehicleState.AtRest(0, new Vec3(0, 0, -20), 0.2);
+        var point = new Vec3(30, 10, 0);
+        var target = GimbalTarget.Aim(point, 0.33, -0.2);
+        GimbalCommand cmd = default;
+        for (int i = 0; i < 300; i++) cmd = g.Update(target, state, 0.02, out _);
+        var att = Frames.CameraAttitude(state.Yaw, cmd.PitchRad, cmd.YawRelRad);
+        Assert.True(Frames.ProjectToImage(point, state.Position, att, cam, out double x, out double y));
+        Assert.Equal(0.33, x, 2);
+        Assert.Equal(-0.2, y, 2);
+    }
+}
+
+public class EnvelopeTests
+{
+    private static readonly SiteConfig Site = new()
+    {
+        PilotPosition = Vec3.Zero,
+        Geofence = new Geofence
+        {
+            KeepIn = Polygon2.Rectangle(-200, -200, 200, 200),
+            NoFlyZones = [new NoFlyZone { Name = "zone", Centre = new Vec2(100, 0), Radius = 30 }],
+        },
+    };
+
+    private static EnvelopeProtection Env() => new(OperationalLimits.Default, Site);
+    private static readonly VehicleState Here = VehicleState.AtRest(0, new Vec3(0, 0, -20), 0);
+
+    [Fact]
+    public void Ceiling_IsEnforced()
+    {
+        var c = Env().Constrain(new MotionObjective { Position = new Vec3(0, 0, -300) }, Here, false, 0);
+        Assert.True(-c.Position.Z <= OperationalLimits.Default.EffectiveCeilingAgl + 1e-9);
+        Assert.True(c.Constraints.HasFlag(ConstraintFlags.AltitudeCeiling));
+    }
+
+    [Fact]
+    public void Floor_IsEnforced()
+    {
+        var c = Env().Constrain(new MotionObjective { Position = new Vec3(0, 0, 0) }, Here, false, 0);
+        Assert.True(-c.Position.Z >= OperationalLimits.Default.MinShotAltitudeAgl - 1e-9);
+    }
+
+    [Fact]
+    public void TargetOutsideFence_IsProjectedInsideWithMargin()
+    {
+        var c = Env().Constrain(new MotionObjective { Position = new Vec3(0, 500, -20) }, Here, false, 0);
+        Assert.True(Site.Geofence.KeepIn!.SignedDistance(c.Position.Horizontal) >= OperationalLimits.Default.GeofenceMargin - 0.01);
+        Assert.True(c.Constraints.HasFlag(ConstraintFlags.GeofenceKeepIn));
+    }
+
+    [Fact]
+    public void TargetInNoFlyZone_IsPushedOut()
+    {
+        var c = Env().Constrain(new MotionObjective { Position = new Vec3(105, 0, -20) }, Here, false, 0);
+        Assert.True((c.Position.Horizontal - new Vec2(100, 0)).Length >= 30 + OperationalLimits.Default.GeofenceMargin - 0.01);
+        Assert.True(c.Constraints.HasFlag(ConstraintFlags.NoFlyZone));
+    }
+
+    [Fact]
+    public void Vlos_IsEnforced()
+    {
+        var lim = OperationalLimits.Default with { MaxDistanceFromPilot = 100 };
+        var env = new EnvelopeProtection(lim, Site);
+        var c = env.Constrain(new MotionObjective { Position = new Vec3(-150, 0, -20) }, Here, false, 0);
+        Assert.True(c.Position.HorizontalLength <= 100 - lim.GeofenceMargin + 1e-6);
+        Assert.True(c.Constraints.HasFlag(ConstraintFlags.PilotDistance));
+    }
+
+    [Fact]
+    public void SubjectStandoff_AndBystanderDistance()
+    {
+        var subject = new Vec3(-50, 0, 0);
+        var c = Env().Constrain(new MotionObjective { Position = new Vec3(-50, 1, -2), SubjectPosition = subject }, Here, false, 0);
+        Assert.True((c.Position - (subject + new Vec3(0, 0, -1))).Length >= OperationalLimits.Default.MinSubjectStandoff - 1e-6);
+
+        var by = new Vec3(-80, -80, 0);
+        var c2 = Env().Constrain(new MotionObjective { Position = new Vec3(-80, -75, -20), Bystanders = [by] }, Here, false, 0);
+        Assert.True((c2.Position.Horizontal - by.Horizontal).Length >= 30);
+        Assert.True(c2.Constraints.HasFlag(ConstraintFlags.Bystander));
+    }
+
+    [Fact]
+    public void SpeedCaps_AndLowSpeedMode()
+    {
+        var env = Env();
+        var c = env.Constrain(new MotionObjective { Position = Here.Position, Velocity = new Vec3(30, 0, -10) }, Here, false, 0);
+        Assert.True(c.Velocity.HorizontalLength <= OperationalLimits.Default.MaxHorizontalSpeed + 1e-9);
+        Assert.True(-c.Velocity.Z <= OperationalLimits.Default.MaxClimbRate + 1e-9);
+        Assert.Equal(OperationalLimits.Default.LowSpeedLimit, env.SpeedLimit(lowSpeed: true));
+        Assert.True(env.SpeedLimit(false, 50) <= OperationalLimits.Default.AbsoluteMaxGroundSpeed);
+    }
+
+    [Fact]
+    public void BrakingDistance_LimitsVelocityTowardBoundaryOnly()
+    {
+        var env = Env();
+        var nearEdge = new Vec3(0, 190, -20);
+        var v = env.LimitVelocity(nearEdge, new Vec3(0, 10, 0), 3, 3);
+        Assert.True(v.Y < 10 && v.Y <= System.Math.Sqrt(2 * 3 * (10 - OperationalLimits.Default.GeofenceMargin)) + 1e-6);
+        var away = env.LimitVelocity(nearEdge, new Vec3(0, -10, 0), 3, 3);
+        Assert.Equal(-10, away.Y, 9);
+    }
+
+    [Fact]
+    public void ReturnPath_DetoursAroundNoFlyZone()
+    {
+        var env = Env();
+        var path = PathPlanner.Plan(new Vec2(180, 0), Vec2.Zero, 30, env);
+        Assert.True(path.Count > 1, "straight line crosses the zone, a detour is expected");
+        var prev = new Vec2(180, 0);
+        foreach (var wp in path)
+        {
+            for (int i = 0; i <= 50; i++)
+            {
+                var p = prev + (wp - prev) * (i / 50.0);
+                Assert.True((p - new Vec2(100, 0)).Length > 30, $"path enters the zone at {p}");
+            }
+            prev = wp;
+        }
+        Assert.Equal(Vec2.Zero, path[^1]);
+    }
+}
+
+public class ShaperTests
+{
+    [Fact]
+    public void LargeStep_RespectsSpeedAccelAndJerkLimits_AndConverges()
+    {
+        var lim = OperationalLimits.Default;
+        var env = new EnvelopeProtection(lim, new SiteConfig());
+        var shaper = new TrajectoryShaper(lim);
+        var s = VehicleState.AtRest(0, new Vec3(0, 0, -20), 0);
+        shaper.Reset(s);
+        var input = new ShaperInput { Target = new Vec3(80, 0, -20), MaxHorizontalSpeed = 10, MaxClimbRate = 3, MaxDescentRate = 2, ApplyEnvelope = true };
+        double dt = 0.02;
+        Vec3 prevA = Vec3.Zero;
+        double maxV = 0, maxA = 0, maxJ = 0, maxX = 0;
+        for (int i = 0; i < 3000; i++)
+        {
+            var r = shaper.Update(input, s with { Position = shaper.Position }, env, dt);
+            maxV = System.Math.Max(maxV, r.Velocity.HorizontalLength);
+            maxA = System.Math.Max(maxA, r.Acceleration.HorizontalLength);
+            maxJ = System.Math.Max(maxJ, (r.Acceleration - prevA).Length / dt);
+            maxX = System.Math.Max(maxX, r.Position.X);
+            prevA = r.Acceleration;
+        }
+        Assert.True(maxV <= 10 + 1e-6, $"speed {maxV}");
+        Assert.True(maxA <= lim.MaxHorizontalAccel + 1e-6, $"accel {maxA}");
+        Assert.True(maxJ <= lim.MaxJerk + 1e-6, $"jerk {maxJ}");
+        Assert.True(maxX < 80.5, $"overshoot to {maxX}");
+        Assert.Equal(80, shaper.Position.X, 1);
+    }
+}
+
+public class ValidatorAndAuthorityTests
+{
+    private static ObjectiveMessage Msg(uint seq, MotionObjective o, double ttl = 0.5) => new(new MessageHeader(MessageSource.Ai, seq, 0, ttl), o);
+
+    [Fact]
+    public void Validator_RejectsBadInputs()
+    {
+        var v = new ObjectiveValidator(OperationalLimits.Default);
+        var ok = new MotionObjective { Position = new Vec3(1, 2, -10) };
+        Assert.Equal(RejectReason.None, v.Check(Msg(5, ok), 0, out double ttl, out _));
+        Assert.Equal(0.5, ttl);
+        Assert.Equal(RejectReason.OutOfSequence, v.Check(Msg(5, ok), 0.1, out _, out _));
+        Assert.Equal(RejectReason.InvalidNumber, v.Check(Msg(6, new MotionObjective { Position = new Vec3(double.NaN, 0, 0) }), 0.2, out _, out _));
+        Assert.Equal(RejectReason.Malformed, v.Check(Msg(7, new MotionObjective()), 0.3, out _, out _));
+        Assert.Equal(RejectReason.Expired, v.Check(Msg(8, ok, 0), 0.4, out _, out _));
+        Assert.Equal(RejectReason.None, v.Check(Msg(9, ok, 30), 0.5, out ttl, out _));
+        Assert.Equal(OperationalLimits.Default.MaxObjectiveTtl, ttl);
+        int limited = 0;
+        for (uint i = 0; i < 100; i++)
+            if (v.Check(Msg(100 + i, ok), 1.0, out _, out _) == RejectReason.RateLimited) limited++;
+        Assert.True(limited > 80);
+    }
+
+    [Theory]
+    [InlineData(CommandType.Arm)]
+    [InlineData(CommandType.Takeoff)]
+    [InlineData(CommandType.StartShot)]
+    [InlineData(CommandType.Terminate)]
+    [InlineData(CommandType.Disarm)]
+    public void Ai_CannotSendPrivilegedCommands(CommandType type)
+    {
+        var fc = new FlightComputer(new FlightControlConfig());
+        var v = fc.OnCommand(new CommandMessage(new MessageHeader(MessageSource.Ai, 1, 0, 1), new VehicleCommand(type)), 0);
+        Assert.Equal(VerdictKind.Rejected, v.Kind);
+        Assert.Equal(RejectReason.NotAuthorized, v.Reject);
+    }
+
+    [Fact]
+    public void TerminateOverLink_IsRefusedEvenFromOperator()
+    {
+        var fc = new FlightComputer(new FlightControlConfig());
+        var v = fc.OnCommand(new CommandMessage(new MessageHeader(MessageSource.Operator, 1, 0, 1), new VehicleCommand(CommandType.Terminate)), 0);
+        Assert.Equal(RejectReason.NotAuthorized, v.Reject);
+    }
+
+    [Fact]
+    public void ObjectiveOnTheGround_IsWrongMode()
+    {
+        var fc = new FlightComputer(new FlightControlConfig());
+        var v = fc.OnObjective(Msg(1, new MotionObjective { Position = new Vec3(0, 0, -10) }), 0);
+        Assert.Equal(RejectReason.WrongMode, v.Reject);
+    }
+}

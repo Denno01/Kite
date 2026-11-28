@@ -1,0 +1,178 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Kite.Shots;
+
+/// <summary>Camera-move presets. The server's large model composes them into a <see cref="ShotPlan"/>.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ShotPreset>))]
+public enum ShotPreset
+{
+    /// <summary>Stay at a fixed offset from the moving subject.</summary>
+    Follow,
+    /// <summary>Circle around the subject.</summary>
+    Orbit,
+    /// <summary>Move towards or away from the subject along a line.</summary>
+    Dolly,
+    /// <summary>Rise and pull back while tilting the camera up to reveal the landscape.</summary>
+    Reveal,
+    /// <summary>Hover in place, camera on the subject.</summary>
+    Hold,
+}
+
+/// <summary>Parameters of a shot segment. Distances in metres, angles in degrees, speeds in m/s.</summary>
+public sealed record ShotParameters
+{
+    /// <summary>Horizontal distance from the subject (Follow, Dolly, Reveal start).</summary>
+    public double DistanceM { get; init; } = 15;
+    /// <summary>Height above the ground.</summary>
+    public double HeightM { get; init; } = 12;
+    /// <summary>Azimuth of the drone relative to the subject's heading: 180 = behind, 90 = on the subject's right, 0 = in front.</summary>
+    public double AngleDeg { get; init; } = 180;
+    /// <summary>Where the subject should appear in the image, -1 left .. +1 right.</summary>
+    public double FrameOffsetX { get; init; }
+    /// <summary>Where the subject should appear in the image, -1 top .. +1 bottom.</summary>
+    public double FrameOffsetY { get; init; }
+    public double OrbitRadiusM { get; init; } = 20;
+    public double OrbitSpeedDegPerSec { get; init; } = 12;
+    /// <summary>Orbit direction seen from above.</summary>
+    public bool Clockwise { get; init; } = true;
+    public double DollyStartDistanceM { get; init; } = 40;
+    public double DollyEndDistanceM { get; init; } = 12;
+    public double DollySpeedMps { get; init; } = 2;
+    public double RevealStartHeightM { get; init; } = 6;
+    public double RevealEndHeightM { get; init; } = 40;
+    public double RevealStartPitchDeg { get; init; } = -45;
+    public double RevealEndPitchDeg { get; init; } = -5;
+    public double RevealPullbackM { get; init; } = 40;
+    /// <summary>Speed cap requested from the fly-by-wire (it may impose a lower one).</summary>
+    public double MaxSpeedMps { get; init; } = 12;
+    /// <summary>The subject position is predicted this far ahead to compensate tracking and control latency.</summary>
+    public double LeadTimeS { get; init; } = 0.3;
+}
+
+/// <summary>One step of a shot plan.</summary>
+public sealed record ShotSegment
+{
+    public ShotPreset Preset { get; init; }
+    public ShotParameters Parameters { get; init; } = new();
+    /// <summary>Duration in seconds; 0 = until stopped.</summary>
+    public double DurationS { get; init; }
+    /// <summary>Blend time from the previous segment.</summary>
+    public double TransitionS { get; init; } = 3;
+    public string? Description { get; init; }
+}
+
+/// <summary>A complete shot, as produced by the server from a preset or a free-text prompt.</summary>
+public sealed record ShotPlan
+{
+    public string Name { get; init; } = "shot";
+    /// <summary>Original free-text request, if any.</summary>
+    public string? Prompt { get; init; }
+    /// <summary>Tracker id of the subject to film.</summary>
+    public string? SubjectId { get; init; }
+    public ShotSegment[] Segments { get; init; } = [];
+}
+
+/// <summary>JSON (de)serialisation and validation of shot plans (the contract with the server's large model).</summary>
+public static class ShotPlanJson
+{
+    public static readonly JsonSerializerOptions Options = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, allowIntegerValues: false) },
+    };
+
+    public static string Serialize(ShotPlan plan) => JsonSerializer.Serialize(plan, Options);
+
+    public static ShotPlan Deserialize(string json) =>
+        JsonSerializer.Deserialize<ShotPlan>(json, Options) ?? throw new JsonException("empty shot plan");
+
+    /// <summary>Returns human-readable problems; empty = valid.</summary>
+    public static List<string> Validate(ShotPlan plan, double maxHeightM = 115)
+    {
+        var errors = new List<string>();
+        if (plan.Segments is null || plan.Segments.Length == 0) errors.Add("the plan has no segments");
+        else
+        {
+            for (int i = 0; i < plan.Segments.Length; i++)
+            {
+                var s = plan.Segments[i];
+                var p = s.Parameters;
+                string at = $"segment {i + 1} ({s.Preset})";
+                if (!Enum.IsDefined(s.Preset)) errors.Add($"{at}: unknown preset");
+                if (p is null) { errors.Add($"{at}: missing parameters"); continue; }
+                if (s.DurationS < 0 || !double.IsFinite(s.DurationS)) errors.Add($"{at}: duration must be >= 0");
+                if (s.TransitionS < 0 || !double.IsFinite(s.TransitionS)) errors.Add($"{at}: transition must be >= 0");
+                foreach (var (name, v) in new[] { ("distanceM", p.DistanceM), ("orbitRadiusM", p.OrbitRadiusM), ("dollyStartDistanceM", p.DollyStartDistanceM),
+                             ("dollyEndDistanceM", p.DollyEndDistanceM), ("dollySpeedMps", p.DollySpeedMps), ("revealPullbackM", p.RevealPullbackM), ("maxSpeedMps", p.MaxSpeedMps) })
+                    if (!(v >= 0) || !double.IsFinite(v)) errors.Add($"{at}: {name} must be a non-negative number");
+                foreach (var (name, v) in new[] { ("heightM", p.HeightM), ("revealStartHeightM", p.RevealStartHeightM), ("revealEndHeightM", p.RevealEndHeightM) })
+                    if (!(v >= 0) || v > maxHeightM) errors.Add($"{at}: {name} must be between 0 and {maxHeightM} m");
+                if (System.Math.Abs(p.FrameOffsetX) > 1 || System.Math.Abs(p.FrameOffsetY) > 1) errors.Add($"{at}: frame offsets must be within [-1, 1]");
+                if (s.Preset == ShotPreset.Orbit && p.OrbitRadiusM < 3) errors.Add($"{at}: orbit radius below 3 m");
+                if (p.MaxSpeedMps > 19) errors.Add($"{at}: maxSpeedMps above 19 m/s is never allowed");
+            }
+        }
+        if (plan.Segments is { Length: > 0 } && plan.Segments.Any(s => s.Preset != ShotPreset.Hold) && string.IsNullOrWhiteSpace(plan.SubjectId))
+            errors.Add("subjectId is required for presets that track a subject");
+        return errors;
+    }
+}
+
+/// <summary>Ready-made plans for the four presets of the design brief, plus the brief's free-text example.</summary>
+public static class ShotLibrary
+{
+    public static ShotPlan Follow(string subjectId, double distanceM = 15, double heightM = 12, double angleDeg = 180, double frameX = 0) => new()
+    {
+        Name = "Follow",
+        SubjectId = subjectId,
+        Segments = [new ShotSegment { Preset = ShotPreset.Follow, Parameters = new ShotParameters { DistanceM = distanceM, HeightM = heightM, AngleDeg = angleDeg, FrameOffsetX = frameX } }],
+    };
+
+    public static ShotPlan Orbit(string subjectId, double radiusM = 20, double heightM = 12, double speedDegPerSec = 12, bool clockwise = true) => new()
+    {
+        Name = "Orbit",
+        SubjectId = subjectId,
+        Segments = [new ShotSegment { Preset = ShotPreset.Orbit, Parameters = new ShotParameters { OrbitRadiusM = radiusM, HeightM = heightM, OrbitSpeedDegPerSec = speedDegPerSec, Clockwise = clockwise } }],
+    };
+
+    public static ShotPlan Dolly(string subjectId, double fromM = 40, double toM = 12, double speedMps = 2, double heightM = 10) => new()
+    {
+        Name = "Dolly",
+        SubjectId = subjectId,
+        Segments = [new ShotSegment { Preset = ShotPreset.Dolly, Parameters = new ShotParameters { DollyStartDistanceM = fromM, DollyEndDistanceM = toM, DollySpeedMps = speedMps, HeightM = heightM } }],
+    };
+
+    public static ShotPlan Reveal(string subjectId, double durationS = 25) => new()
+    {
+        Name = "Reveal",
+        SubjectId = subjectId,
+        Segments = [new ShotSegment { Preset = ShotPreset.Reveal, DurationS = durationS, Parameters = new ShotParameters { DistanceM = 12, RevealStartHeightM = 6, RevealEndHeightM = 45, RevealPullbackM = 40, RevealStartPitchDeg = -40, RevealEndPitchDeg = -5 } }],
+    };
+
+    /// <summary>
+    /// «Segui l'auto rossa, tienila sulla destra dell'inquadratura e poi allontanati lentamente per mostrare il paesaggio.»
+    /// = follow the red car keeping it on the right of the frame, then slowly pull away to reveal the landscape.
+    /// </summary>
+    public static ShotPlan ExampleFromBrief() => new()
+    {
+        Name = "Red car: follow then reveal",
+        Prompt = "Segui l'auto rossa, tienila sulla destra dell'inquadratura e poi allontanati lentamente per mostrare il paesaggio.",
+        SubjectId = "red-car",
+        Segments =
+        [
+            new ShotSegment
+            {
+                Preset = ShotPreset.Follow, DurationS = 40, Description = "follow the red car, subject on the right third",
+                Parameters = new ShotParameters { DistanceM = 18, HeightM = 12, AngleDeg = 200, FrameOffsetX = 0.33, MaxSpeedMps = 12 },
+            },
+            new ShotSegment
+            {
+                Preset = ShotPreset.Reveal, DurationS = 25, TransitionS = 4, Description = "slow pull-back revealing the landscape",
+                Parameters = new ShotParameters { DistanceM = 18, RevealStartHeightM = 12, RevealEndHeightM = 45, RevealPullbackM = 50, RevealStartPitchDeg = -25, RevealEndPitchDeg = -5, MaxSpeedMps = 6 },
+            },
+        ],
+    };
+}

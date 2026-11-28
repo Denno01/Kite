@@ -1,0 +1,93 @@
+# Validation in the sandbox
+
+The 3D sandbox and the headless validation runner share one software-in-the-loop host
+(`Kite.Testbed.SimulationHost`). The **real** fly-by-wire code is fed by a simulated quadcopter, sensors, radios, pilot
+and laptop, all on one deterministic clock. Physics runs at 1 kHz and the FBW at 500 Hz. The same seed always gives the
+same run.
+
+## How to run
+
+```powershell
+# whole suite, nominal seed + 20 Monte Carlo runs per eligible scenario, Markdown/JSON report
+dotnet run --project src/Kite.Validation -c Release -- --monte-carlo 20 --out validation-report
+
+# one family, with CSV flight logs for plotting
+dotnet run --project src/Kite.Validation -c Release -- --filter S3 --logs
+
+# list scenarios
+dotnet run --project src/Kite.Validation -- --list
+
+# watch any scenario in 3D
+dotnet run --project src/Kite.Sandbox -- --scenario S36
+
+# the suite is also part of the unit tests
+dotnet test
+```
+
+The exit code is 0 only if every run passed, so the runner can gate a CI pipeline. The full suite (107 runs) takes
+about 5 s on the development PC.
+
+## What every run checks
+
+Besides each scenario's own checks, the safety monitor samples ground truth at 50 Hz and fails the run on any
+unexpected violation of these invariants.
+
+| Rule | Invariant |
+|---|---|
+| SAF-ALT | never above 120 m above ground |
+| SAF-FENCE | never outside the keep-in area |
+| SAF-NFZ | never inside a no-fly zone |
+| SAF-VLOS | never beyond the configured distance from the pilot |
+| SAF-SPD | ground speed within the limit (+2 m/s tolerance) |
+| SAF-TILT | tilt within the limit (+10 deg tolerance) |
+| SAF-CRASH | no collision, no hard landing |
+| SAF-SUBJ | stand-off from the subject while filming |
+| SAF-AUTH | no AI objective executed while the pilot is flying |
+
+## Requirements and the scenarios that cover them
+
+| Id | Requirement | Scenarios |
+|---|---|---|
+| FBW-01 | Arm from the RC, take off, hold position, land and disarm | S01, S02 |
+| FBW-02 | Execute the Follow, Orbit, Dolly and Reveal presets and a free-text plan | S03 to S07 |
+| FBW-03 | Robust to wind, gusts, noisy tracking and model error | S02, S15, S41, Monte Carlo |
+| ENV-01 | Never above 120 m AGL whatever the AI asks (EASA UAS.OPEN.010) | S10 |
+| ENV-02 | Stay inside the operating area | S11 |
+| ENV-03 | Stay out of no-fly zones, including the 150 m A3 buffer | S12, S36 |
+| ENV-04 | Stay within the VLOS distance of the pilot (UAS.OPEN.060) | S13 |
+| ENV-05 | Speed, acceleration and jerk limits; pilot low-speed mode; 18 m/s absolute cap | S15, S16 |
+| ENV-06 | Keep max(30 m, height, 2 s x vmax) from uninvolved people (AMC1 UAS.OPEN.040(1)) | S17 |
+| SEC-01 | Reject malformed, non-finite, stale, replayed and flooding messages | S14 |
+| AUT-01 | The pilot can take over at any time with the sticks | S20 |
+| AUT-02 | The pilot's switch gates AI authority; the AI cannot arm, take off, start a shot or terminate | S14, S21 |
+| AUT-03 | The kill switch stops the motors immediately | S22 |
+| FS-01 | Laptop link loss: hold, then return home after 10 s | S30 |
+| FS-02 | RC link loss: return home (or land in place without position) | S31, S34 |
+| FS-03 | Battery low: return home; critical: land in place | S32 |
+| FS-04 | GNSS loss: altitude-assisted manual flight, or emergency landing without RC | S33, S34 |
+| FS-05 | Manned traffic: abandon the shot and descend to 10 m | S35 |
+| FS-06 | Return home plans around no-fly zones | S36 |
+| PRE-01 | Refuse to arm with an invalid operator registration string (EASA Opinion 06/2026 proposal) | S40 |
+
+Monte Carlo runs (S03, S04, S30, S31) draw these per seed:
+
+* wind from 0 to 7 m/s, from any direction, with gusts;
+* true mass from -10 % to +15 % of the FBW's model;
+* inertia within +/-20 %;
+* motor time constant from 20 to 45 ms;
+* different sensor noise.
+
+## What this evidence does not cover
+
+Software-in-the-loop shows that the logic and the control laws behave as intended against a model. It does not show:
+
+* that the model matches the real airframe. Measure mass, inertia and motor response, then rerun the suite with the
+  measured values;
+* real-time behaviour of .NET on the target computer (loop jitter, GC pauses);
+* real sensor faults (vibration aliasing, magnetometer interference near metal), real radio range and interference;
+* obstacle detection. There is no obstacle sensing: obstacles are only avoided through the geofence and no-fly zones;
+* terrain. The prototype assumes flat ground, so altitude is relative to the take-off point. EASA's 120 m is above
+  the closest point of the surface. Add a rangefinder and terrain data before flying near slopes.
+
+Planned next steps: hardware-in-the-loop (FBW on the real computer, real radios), then tethered tests, then
+controlled-area flights. See [ARCHITECTURE.md](ARCHITECTURE.md) section 8.

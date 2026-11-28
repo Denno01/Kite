@@ -1,0 +1,18 @@
+{
+  "name": "Follow the red car",
+  "subjectId": "red-car",
+  "segments": [
+    {
+      "preset": "follow",
+      "parameters": {
+        "distanceM": 15,
+        "heightM": 12,
+        "angleDeg": 180,
+        "maxSpeedMps": 12
+      },
+      "durationS": 0,
+      "transitionS": 3,
+      "description": "stay 15 m behind, 12 m up"
+    }
+  ]
+}

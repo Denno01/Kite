@@ -99,6 +99,7 @@ public sealed class ScenarioExecutor
     {
         _scenario = scenario;
         _run = run;
+        _script.Metrics = run.Metrics;
         scenario.Script(_script);
         _script.Actions.Sort((a, b) => a.TimeS.CompareTo(b.TimeS));
         _triggerFired = new bool[_script.Triggers.Count];

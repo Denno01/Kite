@@ -1,0 +1,35 @@
+{
+  "name": "Red car: follow then reveal",
+  "prompt": "Segui l'auto rossa, tienila sulla destra dell'inquadratura e poi allontanati lentamente per mostrare il paesaggio.",
+  "subjectId": "red-car",
+  "segments": [
+    {
+      "preset": "follow",
+      "parameters": {
+        "distanceM": 18,
+        "heightM": 12,
+        "angleDeg": 200,
+        "frameOffsetX": 0.33,
+        "maxSpeedMps": 12
+      },
+      "durationS": 40,
+      "transitionS": 3,
+      "description": "follow the red car, subject on the right third"
+    },
+    {
+      "preset": "reveal",
+      "parameters": {
+        "distanceM": 18,
+        "revealStartHeightM": 12,
+        "revealEndHeightM": 45,
+        "revealPullbackM": 50,
+        "revealStartPitchDeg": -25,
+        "revealEndPitchDeg": -5,
+        "maxSpeedMps": 6
+      },
+      "durationS": 25,
+      "transitionS": 4,
+      "description": "slow pull-back revealing the landscape"
+    }
+  ]
+}

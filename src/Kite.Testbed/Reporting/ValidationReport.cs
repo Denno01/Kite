@@ -70,10 +70,10 @@ public static class ValidationReport
                 sb.AppendLine();
             }
             var s = r.Stats;
-            sb.AppendLine(FormattableString.Invariant(
+            sb.AppendLine(
                 $"Envelope extremes: max altitude {Fmt(s.MaxAltitudeAgl)} m, max ground speed {Fmt(s.MaxHorizontalSpeed)} m/s, max tilt {Fmt(s.MaxTiltDeg)} deg, " +
                 $"min fence margin {Fmt(s.MinKeepInMargin)} m, min no-fly margin {Fmt(s.MinNoFlyMargin)} m, max pilot distance {Fmt(s.MaxPilotDistance)} m, " +
-                $"min subject distance {Fmt(s.MinSubjectDistance)} m, airborne {Fmt(s.AirborneTime)} s."));
+                $"min subject distance {Fmt(s.MinSubjectDistance)} m, airborne {Fmt(s.AirborneTime)} s.");
         }
         return sb.ToString();
     }

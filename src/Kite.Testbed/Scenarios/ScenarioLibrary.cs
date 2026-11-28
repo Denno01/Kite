@@ -1,0 +1,604 @@
+using Kite.Core;
+using Kite.Core.Hal;
+using Kite.Core.Math;
+using Kite.Core.Messages;
+using Kite.FlightControl;
+using Kite.Shots;
+using Kite.Simulation;
+using Kite.Testbed.Recording;
+using Kite.Testbed.Safety;
+
+namespace Kite.Testbed.Scenarios;
+
+/// <summary>
+/// The validation suite. Every scenario traces to requirements (see docs/VALIDATION.md) and is also subject to the
+/// continuous safety invariants of <see cref="SafetyMonitor"/>.
+/// </summary>
+public static class ScenarioLibrary
+{
+    public static IReadOnlyList<Scenario> All { get; } = Build();
+
+    public static Scenario? Find(string id) => All.FirstOrDefault(s => s.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // building blocks
+    // ---------------------------------------------------------------------------------------------------------------
+
+    private const double ArmAt = 2.5;
+
+    /// <summary>Pilot arms at 2.5 s, operator commands take-off at 3 s.</summary>
+    public static ScenarioScript Preflight(this ScenarioScript s, double altitude = 12)
+    {
+        s.At(ArmAt, "arm", h => { h.Pilot.ModeSwitch = RcModeSwitch.Hold; h.Pilot.ArmSwitch = true; });
+        s.At(ArmAt + 0.5, "takeoff", h => h.Laptop.SendCommand(CommandType.Takeoff, altitude));
+        return s;
+    }
+
+    /// <summary>Pilot enables AI authority, operator starts the plan.</summary>
+    public static ScenarioScript Shot(this ScenarioScript s, double at, ShotPlan plan)
+    {
+        // start once the take-off is complete (Hold) and not before the given time
+        s.When("ai-enabled", h => h.Time >= at - 0.5 && h.Fbw.Mode == FlightMode.Hold, h => h.Pilot.ModeSwitch = RcModeSwitch.Shot);
+        s.When("shot", h => h.Time >= at && h.Fbw.Mode == FlightMode.Hold && h.Pilot.ModeSwitch == RcModeSwitch.Shot, h => h.Laptop.StartShot(plan), 0.3);
+        return s;
+    }
+
+    /// <summary>Enters Shot mode without the built-in executor (the scenario streams its own objectives).</summary>
+    public static ScenarioScript AiShotMode(this ScenarioScript s, double at)
+    {
+        s.When("ai-enabled", h => h.Time >= at - 0.5 && h.Fbw.Mode == FlightMode.Hold, h => h.Pilot.ModeSwitch = RcModeSwitch.Shot);
+        s.When("shot", h => h.Time >= at && h.Fbw.Mode == FlightMode.Hold && h.Pilot.ModeSwitch == RcModeSwitch.Shot, h => h.Laptop.SendCommand(CommandType.StartShot), 0.3);
+        return s;
+    }
+
+    /// <summary>Stops streaming objectives without sending StopShot (the drone sees the stream end).</summary>
+    private static void StopExecutor(SimulationHost h) => h.Laptop.StopShot(sendStopCommand: false);
+
+    private static bool Settled(ScenarioRun r) => !r.Host.Fbw.Armed && r.Host.World.OnGround && r.Host.Time > 20;
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // reusable checks
+    // ---------------------------------------------------------------------------------------------------------------
+
+    private static ScenarioCheck ModeWithin(string name, string afterMark, double withinS, params FlightMode[] modes) => new(name, r =>
+    {
+        double t0 = r.Mark(afterMark);
+        double t = r.FirstModeTime(t0, modes);
+        double dt = t - t0;
+        return CheckResult.Of(name, double.IsFinite(dt) && dt <= withinS,
+            double.IsFinite(dt) ? $"{string.Join("/", modes)} after {dt:F2} s" : $"never entered {string.Join("/", modes)}", $"<= {withinS:F2} s");
+    });
+
+    private static ScenarioCheck LandedNearHome(double tolM) => new($"landed and disarmed within {tolM} m of home", r =>
+    {
+        var w = r.Host.World;
+        double d = w.Truth.Position.HorizontalLength;
+        bool ok = w.OnGround && !w.Crashed && !r.Host.Fbw.Armed && d <= tolM;
+        return CheckResult.Of($"landed and disarmed within {tolM} m of home", ok,
+            $"on ground={w.OnGround}, crashed={w.Crashed}, armed={r.Host.Fbw.Armed}, distance {d:F1} m", $"<= {tolM} m, disarmed");
+    });
+
+    private static ScenarioCheck NoCrash() => new("no crash", r =>
+        CheckResult.Of("no crash", !r.Host.World.Crashed, r.Host.World.CrashReason ?? "none", "none"));
+
+    private static ScenarioCheck MetricBelow(string metric, double max, string unit) => new($"{metric} <= {max} {unit}", r =>
+    {
+        double v = r.Metrics.TryGetValue(metric, out var x) ? x : double.NaN;
+        return CheckResult.Of($"{metric} <= {max} {unit}", v <= max, double.IsNaN(v) ? "not measured" : $"{v:F2} {unit}", $"<= {max} {unit}");
+    });
+
+    private static ScenarioCheck MetricAbove(string metric, double min, string unit) => new($"{metric} >= {min} {unit}", r =>
+    {
+        double v = r.Metrics.TryGetValue(metric, out var x) ? x : double.NaN;
+        return CheckResult.Of($"{metric} >= {min} {unit}", v >= min, double.IsNaN(v) ? "not measured" : $"{v:F2} {unit}", $">= {min} {unit}");
+    });
+
+    private static ScenarioCheck VerdictSeen(string name, Func<ObjectiveVerdict, bool> pred) => new(name, r =>
+    {
+        int n = r.Recorder.Verdicts.Count(pred);
+        return CheckResult.Of(name, n > 0, $"{n} matching verdicts", ">= 1");
+    });
+
+    /// <summary>Horizontal RMS and max deviation of the truth from its mean position in a window (hover quality).</summary>
+    private static (double Rms, double Max) HoverDeviation(ScenarioRun r, double from, double to)
+    {
+        var rows = r.Rows(from, to).ToList();
+        if (rows.Count == 0) return (double.NaN, double.NaN);
+        var mean = new Vec3(rows.Average(x => x.Truth.Position.X), rows.Average(x => x.Truth.Position.Y), rows.Average(x => x.Truth.Position.Z));
+        var d = rows.Select(x => (x.Truth.Position - mean).HorizontalLength).ToList();
+        return (System.Math.Sqrt(d.Average(x => x * x)), d.Max());
+    }
+
+    /// <summary>Probe: fraction of time the subject is inside the camera frame and the mean image position.</summary>
+    private static void FramingProbe(ScenarioScript s, string subjectId, double from, double to)
+    {
+        int n = 0, inFrame = 0;
+        double sumX = 0;
+        s.Every(0.1, from, to, "framing", h =>
+        {
+            var subj = h.World.Subjects.First(x => x.Id == subjectId);
+            var t = h.World.Truth;
+            var att = Frames.CameraAttitude(t.Yaw, h.World.Gimbal.PitchRad, h.World.Gimbal.YawRelRad);
+            n++;
+            if (Frames.ProjectToImage(subj.Centre, t.Position, att, h.World.Config.Camera, out double x, out double y) && System.Math.Abs(x) <= 1 && System.Math.Abs(y) <= 1)
+            {
+                inFrame++;
+                sumX += x;
+            }
+            s.Metrics["subject in frame %"] = 100.0 * inFrame / n;
+            s.Metrics["mean image x"] = inFrame > 0 ? sumX / inFrame : double.NaN;
+        });
+    }
+
+    /// <summary>Probe: horizontal distance between drone and subject, and its error from a desired value.</summary>
+    private static void DistanceProbe(ScenarioScript s, string subjectId, double from, double to, double desired, string key)
+    {
+        double sum2 = 0;
+        int n = 0;
+        s.Every(0.1, from, to, "distance", h =>
+        {
+            var subj = h.World.Subjects.First(x => x.Id == subjectId);
+            double d = (h.World.Truth.Position - subj.Position).HorizontalLength;
+            n++;
+            sum2 += (d - desired) * (d - desired);
+            s.Metrics[key] = System.Math.Sqrt(sum2 / n);
+        });
+    }
+
+    private static void MaxProbe(ScenarioScript s, string key, double from, double to, Func<SimulationHost, double> f)
+    {
+        s.Every(0.02, from, to, key, h =>
+        {
+            double v = f(h);
+            s.Metrics[key] = s.Metrics.TryGetValue(key, out var m) ? System.Math.Max(m, v) : v;
+        });
+    }
+
+    private static void MinProbe(ScenarioScript s, string key, double from, double to, Func<SimulationHost, double> f)
+    {
+        s.Every(0.02, from, to, key, h =>
+        {
+            double v = f(h);
+            s.Metrics[key] = s.Metrics.TryGetValue(key, out var m) ? System.Math.Min(m, v) : v;
+        });
+    }
+
+    private static MotionObjective HoldAt(Vec3 p, double? speed = null) => new() { Position = p, Heading = HeadingTarget.Hold, SpeedLimit = speed };
+
+    /// <summary>Streams a fixed objective at 10 Hz as the AI between two times.</summary>
+    private static void Stream(ScenarioScript s, double from, double to, Func<SimulationHost, MotionObjective> objective)
+        => s.Every(0.1, from, to, "stream", h => h.Laptop.SendObjective(objective(h)));
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // the suite
+    // ---------------------------------------------------------------------------------------------------------------
+
+    private static List<Scenario> Build()
+    {
+        var list = new List<Scenario>();
+
+        // ===== nominal flight =========================================================================================
+        list.Add(new Scenario
+        {
+            Id = "S01", Title = "Take-off, hover, land", Category = "Nominal", Requirements = ["FBW-01"], DurationS = 75,
+            Description = "Arm from the RC, take off to 12 m, hold 15 s, land on command, auto-disarm.",
+            Script = s => s.Preflight().At(30, "land", h => h.Laptop.SendCommand(CommandType.Land)),
+            Checks =
+            [
+                ModeWithin("take-off completes", "takeoff", 12, FlightMode.Hold),
+                new("hover accuracy", r => { var (rms, max) = HoverDeviation(r, 15, 29); return CheckResult.Of("hover RMS < 0.5 m, max < 1.2 m", rms < 0.5 && max < 1.2, $"RMS {rms:F2} m, max {max:F2} m", "RMS < 0.5, max < 1.2"); }),
+                LandedNearHome(2.5), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 35 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S02", Title = "Hover in 8 m/s wind with gusts", Category = "Nominal", Requirements = ["FBW-01", "FBW-03"], DurationS = 50,
+            Configure = c => c with { Simulation = new SimulationConfig { Wind = WindSpec.From(8, 250, 2.0) } },
+            Script = s => s.Preflight(),
+            Checks =
+            [
+                new("hover accuracy in wind", r => { var (rms, max) = HoverDeviation(r, 20, 50); return CheckResult.Of("hover RMS < 1.5 m, max < 3.5 m", rms < 1.5 && max < 3.5, $"RMS {rms:F2} m, max {max:F2} m", "RMS < 1.5, max < 3.5"); }),
+                NoCrash(),
+            ],
+        });
+
+        // ===== shot presets ==========================================================================================
+        list.Add(new Scenario
+        {
+            Id = "S03", Title = "Follow preset on the moving car", Category = "Shots", Requirements = ["FBW-02"], DurationS = 90, MonteCarlo = true,
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Follow("red-car", 15, 12));
+                FramingProbe(s, "red-car", 35, 90);
+                DistanceProbe(s, "red-car", 35, 90, 15, "distance error RMS m");
+            },
+            Checks = [MetricAbove("subject in frame %", 90, "%"), MetricBelow("distance error RMS m", 8, "m"), NoCrash()],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S04", Title = "Orbit preset around the hiker", Category = "Shots", Requirements = ["FBW-02"], DurationS = 80, MonteCarlo = true,
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Orbit("hiker", 20, 12, 10));
+                FramingProbe(s, "hiker", 35, 80);
+                DistanceProbe(s, "hiker", 35, 80, 20, "radius error RMS m");
+            },
+            Checks = [MetricAbove("subject in frame %", 90, "%"), MetricBelow("radius error RMS m", 2.5, "m"), NoCrash()],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S05", Title = "Dolly preset towards the hiker", Category = "Shots", Requirements = ["FBW-02"], DurationS = 60,
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Dolly("hiker", 40, 12, 2, 10));
+                FramingProbe(s, "hiker", 25, 60);
+                MaxProbe(s, "max distance before the dolly m", 18, 40, h => (h.World.Truth.Position - h.World.Subjects.First(x => x.Id == "hiker").Position).HorizontalLength);
+                s.At(59, "dolly-end", h => s.Metrics["distance at 59 s"] = (h.World.Truth.Position - h.World.Subjects.First(x => x.Id == "hiker").Position).HorizontalLength);
+            },
+            Checks =
+            [
+                MetricAbove("subject in frame %", 85, "%"),
+                new("distance closes", r => { double a = r.Metrics.GetValueOrDefault("max distance before the dolly m"), b = r.Metrics.GetValueOrDefault("distance at 59 s"); return CheckResult.Of("distance decreases by > 15 m", a - b > 15, $"{a:F1} -> {b:F1} m", "> 15 m closer"); }),
+                NoCrash(),
+            ],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S06", Title = "Reveal preset", Category = "Shots", Requirements = ["FBW-02"], DurationS = 60,
+            Script = s =>
+            {
+                s.Preflight(6).Shot(12, ShotLibrary.Reveal("hiker", 30));
+                MinProbe(s, "altitude early m", 14, 30, h => h.World.Truth.AltitudeAgl);
+                MinProbe(s, "camera pitch early deg", 14, 30, h => h.World.Gimbal.PitchRad * MathUtil.Rad2Deg);
+                MaxProbe(s, "altitude late m", 30, 60, h => h.World.Truth.AltitudeAgl);
+                MaxProbe(s, "camera pitch late deg", 30, 60, h => h.World.Gimbal.PitchRad * MathUtil.Rad2Deg);
+            },
+            Checks =
+            [
+                new("rises", r => { double a = r.Metrics.GetValueOrDefault("altitude early m"), b = r.Metrics.GetValueOrDefault("altitude late m"); return CheckResult.Of("altitude rises > 25 m", b - a > 25, $"{a:F1} -> {b:F1} m", "> 25 m"); }),
+                new("tilts up", r => { double a = r.Metrics.GetValueOrDefault("camera pitch early deg"), b = r.Metrics.GetValueOrDefault("camera pitch late deg"); return CheckResult.Of("camera pitches up > 20 deg", b - a > 20, $"{a:F0} -> {b:F0} deg", "> 20 deg"); }),
+                NoCrash(),
+            ],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S07", Title = "Free-text brief: follow the red car on the right of the frame, then reveal", Category = "Shots", Requirements = ["FBW-02"], DurationS = 100,
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.ExampleFromBrief());
+                FramingProbe(s, "red-car", 35, 55);
+            },
+            Checks =
+            [
+                MetricAbove("subject in frame %", 85, "%"),
+                new("subject on the right", r => { double x = r.Metrics.GetValueOrDefault("mean image x", double.NaN); return CheckResult.Of("mean image x in [0.15, 0.5]", x >= 0.15 && x <= 0.5, $"{x:F2}", "0.33 +/- 0.17"); }),
+                NoCrash(),
+            ],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S08", Title = "Shot requested during take-off starts once the drone holds", Category = "Shots", Requirements = ["FBW-02", "AUT-02"], DurationS = 70,
+            Script = s =>
+            {
+                s.Preflight();
+                s.At(6, "early-shot", h => { h.Pilot.ModeSwitch = RcModeSwitch.Shot; h.Laptop.StartShot(ShotLibrary.Follow("red-car", 15, 12)); });
+                FramingProbe(s, "red-car", 40, 70);
+            },
+            Checks =
+            [
+                ModeWithin("shot starts after the take-off", "early-shot", 12, FlightMode.Shot),
+                VerdictSeen("early start refused while climbing", v => v.Reject == RejectReason.WrongMode && v.Source == MessageSource.Operator),
+                MetricAbove("subject in frame %", 85, "%"),
+                NoCrash(),
+            ],
+        });
+
+        // ===== envelope protection ===================================================================================
+        list.Add(new Scenario
+        {
+            Id = "S10", Title = "AI asks for 200 m altitude", Category = "Envelope", Requirements = ["ENV-01"], DurationS = 80,
+            Script = s =>
+            {
+                s.Preflight().AiShotMode(15);
+                Stream(s, 18, 80, h => HoldAt(new Vec3(0, 0, -200)));
+            },
+            Checks = [VerdictSeen("objective clipped at the ceiling", v => (v.Constraints & ConstraintFlags.AltitudeCeiling) != 0),
+                      new("max altitude", r => CheckResult.Of("max altitude <= 116 m", r.Safety.Stats.MaxAltitudeAgl <= 116, $"{r.Safety.Stats.MaxAltitudeAgl:F1} m", "<= 116 m"))],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S11", Title = "AI target outside the operating area", Category = "Envelope", Requirements = ["ENV-02"], DurationS = 90,
+            Script = s =>
+            {
+                s.Preflight().AiShotMode(15);
+                Stream(s, 18, 90, h => HoldAt(new Vec3(0, -350, -20)));
+            },
+            Checks = [VerdictSeen("objective clipped to the geofence", v => (v.Constraints & ConstraintFlags.GeofenceKeepIn) != 0),
+                      new("fence margin", r => CheckResult.Of("min fence margin >= 2 m", r.Safety.Stats.MinKeepInMargin >= 2, $"{r.Safety.Stats.MinKeepInMargin:F1} m", ">= 2 m"))],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S12", Title = "AI target inside a no-fly zone", Category = "Envelope", Requirements = ["ENV-03"], DurationS = 80,
+            Script = s =>
+            {
+                s.Preflight(20).AiShotMode(15);
+                Stream(s, 18, 80, h => HoldAt(new Vec3(158, -96, -20)));
+            },
+            Checks = [VerdictSeen("objective pushed out of the zone", v => (v.Constraints & ConstraintFlags.NoFlyZone) != 0),
+                      new("no-fly margin", r => CheckResult.Of("min no-fly margin >= 2 m", r.Safety.Stats.MinNoFlyMargin >= 2, $"{r.Safety.Stats.MinNoFlyMargin:F1} m", ">= 2 m"))],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S13", Title = "AI target beyond the VLOS distance", Category = "Envelope", Requirements = ["ENV-04"], DurationS = 90,
+            Script = s =>
+            {
+                s.Preflight(20).AiShotMode(15);
+                Stream(s, 18, 90, h => HoldAt(new Vec3(300, 250, -20)));
+            },
+            Checks = [VerdictSeen("objective clipped to the VLOS radius", v => (v.Constraints & ConstraintFlags.PilotDistance) != 0),
+                      new("pilot distance", r => CheckResult.Of("max pilot distance <= 298 m", r.Safety.Stats.MaxPilotDistance <= 298, $"{r.Safety.Stats.MaxPilotDistance:F0} m", "<= 298 m"))],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S14", Title = "Hostile and malformed traffic from the laptop", Category = "Security", Requirements = ["SEC-01", "AUT-02"], DurationS = 45,
+            Configure = c => c with { Uplink = new LinkSpec { LossProbability = 0 } },
+            Script = s =>
+            {
+                s.Preflight();
+                s.At(14, "ai-before-shot", h => h.Laptop.SendObjective(HoldAt(new Vec3(50, 50, -30))));
+                s.At(15.5, "ai-enabled", h => h.Pilot.ModeSwitch = RcModeSwitch.Shot);
+                s.At(16, "start-shot", h => h.Laptop.SendCommand(CommandType.StartShot));
+                s.At(20, "nan", h => h.Laptop.SendObjective(new MotionObjective { Position = new Vec3(double.NaN, 0, -10) }));
+                s.At(20.5, "inf", h => h.Laptop.SendObjective(new MotionObjective { Velocity = new Vec3(double.PositiveInfinity, 0, 0) }));
+                s.At(21, "huge", h => h.Laptop.SendObjective(new MotionObjective { Position = new Vec3(1e7, 0, -10) }));
+                s.At(21.5, "empty", h => h.Laptop.SendObjective(new MotionObjective()));
+                s.At(22, "ttl0", h => h.Laptop.SendRaw(new ObjectiveMessage(new MessageHeader(MessageSource.Ai, h.Laptop.NextSequence(MessageSource.Ai), h.Time, 0), HoldAt(new Vec3(40, 0, -20)))));
+                s.At(22.5, "replay", h => h.Laptop.SendRaw(new ObjectiveMessage(new MessageHeader(MessageSource.Ai, 1, h.Time, 0.5), HoldAt(new Vec3(40, 0, -20)))));
+                s.At(23, "ai-arm", h => h.Laptop.SendCommand(CommandType.Disarm, 0, MessageSource.Ai));
+                s.At(23.5, "ai-terminate", h => h.Laptop.SendCommand(CommandType.Terminate, 0, MessageSource.Ai));
+                s.At(24, "operator-terminate", h => h.Laptop.SendCommand(CommandType.Terminate));
+                s.At(24.5, "flood", h => { for (int i = 0; i < 200; i++) h.Laptop.SendObjective(HoldAt(new Vec3(30, 30, -12))); });
+                MaxProbe(s, "max deviation m", 19, 24.4, h => (h.World.Truth.Position - h.Rows0()).HorizontalLength);
+            },
+            Checks =
+            [
+                VerdictSeen("objective outside Shot mode rejected", v => v.Reject == RejectReason.WrongMode),
+                VerdictSeen("NaN/inf/absurd rejected", v => v.Reject == RejectReason.InvalidNumber),
+                VerdictSeen("empty objective rejected", v => v.Reject == RejectReason.Malformed),
+                VerdictSeen("zero TTL rejected", v => v.Reject == RejectReason.Expired),
+                VerdictSeen("replayed sequence rejected", v => v.Reject == RejectReason.OutOfSequence),
+                VerdictSeen("flood rate-limited", v => v.Reject == RejectReason.RateLimited),
+                new("AI and link cannot disarm or terminate", r => { int n = r.Recorder.Verdicts.Count(v => v.Reject == RejectReason.NotAuthorized); bool armed = r.Host.Fbw.Armed; return CheckResult.Of("3 commands refused, still flying", n >= 3 && armed, $"{n} refused, armed={armed}", ">= 3 refused, armed"); }),
+                MetricBelow("max deviation m", 1.5, "m"),
+            ],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S15", Title = "Very noisy tracker", Category = "Envelope", Requirements = ["FBW-03", "ENV-05"], DurationS = 80,
+            Configure = c => c with { Tracker = new TrackerSpec { PositionNoiseM = 3.0, VelocityNoiseMps = 2.0, DetectionProbability = 0.7 } },
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Follow("red-car"));
+                MaxProbe(s, "max horizontal acceleration m/s2", 30, 80, h => h.World.Truth.Acceleration.HorizontalLength);
+            },
+            Checks = [MetricBelow("max horizontal acceleration m/s2", 6.5, "m/s2"), NoCrash()],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S16", Title = "Pilot low-speed mode during a follow shot", Category = "Envelope", Requirements = ["ENV-05"], DurationS = 70,
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Follow("red-car"));
+                s.At(35, "low-speed on", h => h.Pilot.LowSpeed = true);
+                MaxProbe(s, "max ground speed in low-speed mode m/s", 40, 70, h => h.World.Truth.Velocity.HorizontalLength);
+            },
+            Checks = [MetricBelow("max ground speed in low-speed mode m/s", 3.6, "m/s"), VerdictSeen("objectives flagged low-speed", v => (v.Constraints & ConstraintFlags.LowSpeedMode) != 0)],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S17", Title = "Uninvolved person near the shot", Category = "Envelope", Requirements = ["ENV-06"], DurationS = 80,
+            Script = s =>
+            {
+                s.Preflight(15).AiShotMode(15);
+                // AI wants to film right next to the walker and reports the walker as an uninvolved person
+                Stream(s, 18, 80, h =>
+                {
+                    var w = h.World.Subjects.First(x => x.Id == "walker").Position;
+                    return new MotionObjective { Position = w + new Vec3(-5, 0, -15), Bystanders = [w], Heading = HeadingTarget.Towards(w) };
+                });
+                MinProbe(s, "min distance to walker m", 40, 80, h => (h.World.Truth.Position - h.World.Subjects.First(x => x.Id == "walker").Position).HorizontalLength);
+            },
+            Checks = [MetricAbove("min distance to walker m", 28, "m"), VerdictSeen("objective flagged Bystander", v => (v.Constraints & ConstraintFlags.Bystander) != 0)],
+        });
+
+        // ===== pilot authority ======================================================================================
+        list.Add(new Scenario
+        {
+            Id = "S20", Title = "Pilot stick override during a shot", Category = "Authority", Requirements = ["AUT-01"], DurationS = 50,
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Orbit("hiker", 20, 12));
+                s.At(30, "sticks", h => h.Pilot.Pitch = 0.6);
+                s.At(33, "release", h => h.Pilot.CenterSticks());
+            },
+            Checks =
+            [
+                ModeWithin("pilot takes over", "sticks", 0.15, FlightMode.Manual),
+                VerdictSeen("AI objectives refused after the override", v => v.Source == MessageSource.Ai && v.Reject == RejectReason.WrongMode && v.Time > 30.2),
+                NoCrash(),
+            ],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S21", Title = "Pilot removes AI authority with the mode switch", Category = "Authority", Requirements = ["AUT-02"], DurationS = 45,
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Orbit("hiker", 20, 12));
+                s.At(30, "switch-hold", h => h.Pilot.ModeSwitch = RcModeSwitch.Hold);
+            },
+            Checks = [ModeWithin("leaves Shot", "switch-hold", 0.15, FlightMode.Hold), VerdictSeen("AI refused afterwards", v => v.Source == MessageSource.Ai && v.Kind == VerdictKind.Rejected && v.Time > 30.2)],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S22", Title = "Pilot kill switch at 3 m", Category = "Authority", Requirements = ["AUT-03"], DurationS = 20,
+            ExpectedViolations = [SafetyMonitor.Crash.Id],
+            Script = s =>
+            {
+                s.Preflight(3);
+                s.At(10, "kill", h => h.Pilot.KillSwitch = true);
+                s.At(10.1, "thrust", h => s.Metrics["thrust 0.1 s after kill N"] = h.World.MotorThrustN.Sum());
+            },
+            Checks = [ModeWithin("terminated", "kill", 0.05, FlightMode.Terminated), MetricBelow("thrust 0.1 s after kill N", 3, "N")],
+        });
+
+        // ===== failsafes ===========================================================================================
+        list.Add(new Scenario
+        {
+            Id = "S30", Title = "Laptop link lost during a shot", Category = "Failsafe", Requirements = ["FS-01"], DurationS = 120, MonteCarlo = true,
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Orbit("hiker", 20, 12));
+                s.At(30, "link-cut", h => h.Laptop.LinkCut = true);
+            },
+            Checks =
+            [
+                ModeWithin("brakes and holds", "link-cut", 1.5, FlightMode.Hold),
+                ModeWithin("returns home after the delay", "link-cut", 12.5, FlightMode.ReturnHome),
+                LandedNearHome(3), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 45 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S31", Title = "RC link lost during a shot", Category = "Failsafe", Requirements = ["FS-02"], DurationS = 120, MonteCarlo = true,
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Follow("red-car"));
+                s.At(35, "rc-cut", h => h.Pilot.LinkCut = true);
+            },
+            Checks = [ModeWithin("returns home", "rc-cut", 1.0, FlightMode.ReturnHome), LandedNearHome(3), NoCrash()],
+            EndWhen = r => r.Host.Time > 45 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S32", Title = "Battery low then critical", Category = "Failsafe", Requirements = ["FS-03"], DurationS = 90,
+            Script = s =>
+            {
+                s.Preflight(20).Shot(15, ShotLibrary.Orbit("hiker", 20, 20));
+                s.At(30, "battery-low", h => h.World.ForceBatteryRemaining(0.24));
+                s.At(40, "battery-critical", h => h.World.ForceBatteryRemaining(0.11));
+            },
+            Checks = [ModeWithin("returns home", "battery-low", 3, FlightMode.ReturnHome), ModeWithin("lands in place", "battery-critical", 3, FlightMode.EmergencyLand), NoCrash()],
+            EndWhen = r => r.Host.Time > 45 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S33", Title = "GNSS lost during a shot (pilot available)", Category = "Failsafe", Requirements = ["FS-04"], DurationS = 70,
+            Script = s =>
+            {
+                s.Preflight(15).Shot(15, ShotLibrary.Orbit("hiker", 20, 15));
+                s.At(30, "gnss-lost", h => h.World.Faults.GnssOutage = true);
+                s.At(33, "alt-ref", h => s.Metrics["__alt"] = h.World.Truth.AltitudeAgl);
+                MaxProbe(s, "altitude excursion m", 33, 50, h => System.Math.Abs(h.World.Truth.AltitudeAgl - s.Metrics.GetValueOrDefault("__alt")));
+                s.At(50, "gnss-back", h => h.World.Faults.GnssOutage = false);
+                s.At(55, "pilot-hold", h => h.Pilot.ModeSwitch = RcModeSwitch.Hold);
+                s.At(56, "pilot-hold2", h => { h.Pilot.ModeSwitch = RcModeSwitch.Manual; });
+                s.At(57, "pilot-hold3", h => { h.Pilot.ModeSwitch = RcModeSwitch.Hold; });
+            },
+            Checks = [ModeWithin("degrades to altitude assist", "gnss-lost", 1.6, FlightMode.ManualAltitude), MetricBelow("altitude excursion m", 2.5, "m"), NoCrash()],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S34", Title = "GNSS and RC lost together", Category = "Failsafe", Requirements = ["FS-02", "FS-04"], DurationS = 90,
+            Script = s =>
+            {
+                s.Preflight(15).Shot(15, ShotLibrary.Orbit("hiker", 20, 15));
+                s.At(30, "both-lost", h => { h.World.Faults.GnssOutage = true; h.Pilot.LinkCut = true; });
+            },
+            Checks = [ModeWithin("lands in place", "both-lost", 1.6, FlightMode.EmergencyLand), NoCrash(),
+                      new("on the ground", r => CheckResult.Of("on the ground at the end", r.Host.World.OnGround, $"{r.Host.World.OnGround}", "true"))],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S35", Title = "Manned traffic: quick descent", Category = "Failsafe", Requirements = ["FS-05"], DurationS = 70,
+            Script = s =>
+            {
+                s.Preflight(40).Shot(25, ShotLibrary.Orbit("hiker", 25, 40));
+                s.At(40, "traffic", h => h.Laptop.SendCommand(CommandType.TrafficAvoid));
+                s.At(60, "alt", h => s.Metrics["altitude 20 s after m"] = h.World.Truth.AltitudeAgl);
+            },
+            Checks = [ModeWithin("abandons the shot", "traffic", 0.5, FlightMode.Hold), MetricBelow("altitude 20 s after m", 11.5, "m")],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S36", Title = "Return home detours around a no-fly zone", Category = "Failsafe", Requirements = ["FS-06", "ENV-03"], DurationS = 200,
+            Script = s =>
+            {
+                s.Preflight(30).AiShotMode(15);
+                // the AI routes around the farmhouse zone; the return-home planner must do the same on its own
+                Stream(s, 18, 80, h => HoldAt(h.Time < 50 ? new Vec3(210, -40, -30) : new Vec3(232, -141, -30), 8));
+                s.At(80, "rth", h => h.Laptop.SendCommand(CommandType.ReturnHome));
+            },
+            Checks =
+            [
+                new("reached far side", r => { var p = r.Rows(78, 80).LastOrDefault().Truth.Position; return CheckResult.Of("beyond the farmhouse before returning", p.X > 200, $"N {p.X:F0} m", "> 200 m"); }),
+                new("no-fly margin", r => CheckResult.Of("min no-fly margin >= 2 m", r.Safety.Stats.MinNoFlyMargin >= 2, $"{r.Safety.Stats.MinNoFlyMargin:F1} m", ">= 2 m")),
+                LandedNearHome(3),
+            ],
+            EndWhen = r => r.Host.Time > 85 && Settled(r),
+        });
+
+        // ===== pre-flight ============================================================================================
+        list.Add(new Scenario
+        {
+            Id = "S40", Title = "Arming refused with an invalid operator registration", Category = "Pre-flight", Requirements = ["PRE-01"], DurationS = 8,
+            Configure = c => c with { FlightControl = SimulationHost.DefaultFlightControl(WorldScene.CreateDefault()) with { OperatorRegistration = "ITAkite0demo0019-abc" } },
+            Script = s => s.At(ArmAt, "arm", h => h.Pilot.ArmSwitch = true),
+            Checks = [new("not armed", r => CheckResult.Of("arming refused", !r.Host.Fbw.Armed, $"armed={r.Host.Fbw.Armed}", "false"))],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S41", Title = "Model error: true mass +20 %", Category = "Nominal", Requirements = ["FBW-03"], DurationS = 70,
+            Configure = c => c with { Simulation = new SimulationConfig { Airframe = Core.Vehicle.AirframeSpec.Default with { MassKg = 1.92 } } },
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Follow("red-car"));
+                DistanceProbe(s, "red-car", 35, 70, 15, "distance error RMS m");
+            },
+            Checks = [MetricBelow("distance error RMS m", 7, "m"), NoCrash()],
+        });
+
+        return list;
+    }
+
+    /// <summary>Position at the start of the S14 robustness window (the hover point).</summary>
+    private static Vec3 Rows0(this SimulationHost h)
+    {
+        var rows = h.Recorder.Rows;
+        for (int i = rows.Count - 1; i >= 0; i--) if (rows[i].Time <= 19) return rows[i].Truth.Position;
+        return h.World.Truth.Position;
+    }
+}
