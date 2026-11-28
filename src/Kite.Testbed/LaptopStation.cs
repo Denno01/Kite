@@ -1,0 +1,145 @@
+using Kite.Core.Math;
+using Kite.Core.Messages;
+using Kite.Shots;
+using Kite.Simulation;
+
+namespace Kite.Testbed;
+
+/// <summary>
+/// The field laptop as seen by the drone: operator dashboard actions, the AI tracker (emulated from ground truth by
+/// <see cref="SimulatedTracker"/>) and the shot executor that turns a <see cref="ShotPlan"/> into motion objectives.
+/// In external-AI mode the internal tracker/executor are disabled and objectives come from a real AI process over UDP.
+/// </summary>
+public sealed class LaptopStation
+{
+    private readonly SimulationHost _host;
+    private readonly List<object> _downlinkBuffer = new();
+    private readonly List<ObjectiveVerdict> _verdicts = new();
+    private readonly List<FlightEvent> _events = new();
+    private uint _operatorSeq;
+    private uint _aiSeq;
+    private double _nextHeartbeat;
+
+    internal LaptopStation(SimulationHost host, SimulatedTracker tracker)
+    {
+        _host = host;
+        Tracker = tracker;
+    }
+
+    /// <summary>Emulated AI tracker.</summary>
+    public SimulatedTracker Tracker { get; }
+
+    /// <summary>TTL attached to objectives produced by the internal executor.</summary>
+    public double ObjectiveTtlS { get; set; } = 0.5;
+
+    /// <summary>When true the internal shot executor is idle (objectives come from an external AI over UDP).</summary>
+    public bool ExternalAi { get; set; }
+
+    /// <summary>When false no heartbeats are sent (to test heartbeat-only link monitoring).</summary>
+    public bool HeartbeatEnabled { get; set; } = true;
+
+    /// <summary>Fault injection: cuts both directions of the laptop radio link.</summary>
+    public bool LinkCut
+    {
+        get => _host.Uplink.Cut;
+        set { _host.Uplink.Cut = value; _host.Downlink.Cut = value; }
+    }
+
+    public Telemetry? LastTelemetry { get; private set; }
+    public ObjectiveVerdict? LastVerdict { get; private set; }
+    public IReadOnlyList<ObjectiveVerdict> Verdicts => _verdicts;
+    public IReadOnlyList<FlightEvent> Events => _events;
+    public SubjectTrack? LastTrack { get; private set; }
+    public MotionObjective? LastObjectiveSent { get; private set; }
+
+    public ShotExecutor? Shot { get; private set; }
+    public ShotPlan? ActivePlan { get; private set; }
+
+    /// <summary>Raised for every message the laptop receives from the drone (used by the UDP bridge).</summary>
+    public event Action<object>? DownlinkReceived;
+
+    public uint NextSequence(MessageSource source) => source == MessageSource.Ai ? ++_aiSeq : ++_operatorSeq;
+
+    private MessageHeader Header(MessageSource source, double ttl) => new(source, NextSequence(source), _host.Time, ttl);
+
+    /// <summary>Operator (dashboard button) or AI command.</summary>
+    public void SendCommand(CommandType type, double param = 0, MessageSource source = MessageSource.Operator)
+        => _host.Uplink.Send(new CommandMessage(Header(source, 1.0), new VehicleCommand(type, param)), _host.Time);
+
+    /// <summary>Sends one objective now.</summary>
+    public void SendObjective(MotionObjective objective, MessageSource source = MessageSource.Ai, double? ttl = null)
+    {
+        LastObjectiveSent = objective;
+        _host.Uplink.Send(new ObjectiveMessage(Header(source, ttl ?? ObjectiveTtlS), objective), _host.Time);
+    }
+
+    /// <summary>Sends an arbitrary pre-built message (used by robustness tests to send stale, replayed or malformed traffic).</summary>
+    public void SendRaw(object message) => _host.Uplink.Send(message, _host.Time);
+
+    /// <summary>Loads a shot plan into the executor and asks the drone to enter Shot mode.</summary>
+    public void StartShot(ShotPlan plan, bool sendStartCommand = true)
+    {
+        ActivePlan = plan;
+        Shot = new ShotExecutor(plan, _host.FlightControlConfig.Limits, _host.FlightControlConfig.Camera);
+        Shot.Start(_host.Time);
+        if (sendStartCommand) SendCommand(CommandType.StartShot);
+    }
+
+    /// <summary>Stops the executor and asks the drone to leave Shot mode.</summary>
+    public void StopShot(bool sendStopCommand = true)
+    {
+        Shot = null;
+        ActivePlan = null;
+        if (sendStopCommand) SendCommand(CommandType.StopShot);
+    }
+
+    internal void Tick(double time)
+    {
+        _downlinkBuffer.Clear();
+        _host.Downlink.Receive(time, _downlinkBuffer);
+        foreach (var m in _downlinkBuffer)
+        {
+            switch (m)
+            {
+                case Telemetry t: LastTelemetry = t; break;
+                case ObjectiveVerdict v:
+                    LastVerdict = v;
+                    _verdicts.Add(v);
+                    if (_verdicts.Count > 5000) _verdicts.RemoveRange(0, 1000);
+                    break;
+                case FlightEvent e:
+                    _events.Add(e);
+                    if (_events.Count > 5000) _events.RemoveRange(0, 1000);
+                    break;
+            }
+            DownlinkReceived?.Invoke(m);
+        }
+
+        if (ExternalAi) return;
+
+        if (HeartbeatEnabled && time >= _nextHeartbeat)
+        {
+            _nextHeartbeat = time + 1.0 / _host.Config.HeartbeatRateHz;
+            _host.Uplink.Send(new HeartbeatMessage(Header(MessageSource.Operator, 1.0)), time);
+        }
+
+        if (Shot is null) return;
+
+        // Emulated AI tracker: what the camera + detector would report about the subject.
+        SubjectTrack? track = null;
+        var subjectId = ActivePlan?.SubjectId;
+        var subject = subjectId is null ? null : _host.World.Subjects.FirstOrDefault(s => s.Id == subjectId);
+        if (subject is not null)
+            track = Tracker.Observe(time, subject, _host.World.Truth, _host.World.Gimbal, _host.World.Config.Camera);
+        if (track is not null) LastTrack = track;
+
+        if (LastTelemetry is null) return;
+        var objective = Shot.Update(time, LastTelemetry, track);
+        if (objective is not null) SendObjective(objective);
+
+        if (Shot.IsFinished)
+        {
+            StopShot();
+        }
+    }
+}

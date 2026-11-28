@@ -1,0 +1,13 @@
+bin/
+obj/
+out/
+artifacts/
+.vs/
+.vscode/
+*.user
+*.suo
+TestResults/
+__pycache__/
+*.pyc
+flightlogs/
+validation-report/

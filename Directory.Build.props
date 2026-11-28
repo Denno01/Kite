@@ -1,0 +1,16 @@
+<Project>
+  <!-- Shared build settings for every Kite project. -->
+  <PropertyGroup>
+    <!-- .NET 9 is the newest SDK installed on the dev machine. Switch to net10.0 (current LTS) once the .NET 10 SDK is installed. -->
+    <TargetFramework>net9.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <!-- Logs, CSV and reports must use '.' decimals regardless of the OS locale (the dev machine is Italian). -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <Authors>Kite</Authors>
+  </PropertyGroup>
+</Project>

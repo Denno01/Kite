@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Kite.Testbed</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Kite.Core\Kite.Core.csproj" />
+    <ProjectReference Include="..\Kite.FlightControl\Kite.FlightControl.csproj" />
+    <ProjectReference Include="..\Kite.Simulation\Kite.Simulation.csproj" />
+    <ProjectReference Include="..\Kite.Shots\Kite.Shots.csproj" />
+    <ProjectReference Include="..\Kite.Link\Kite.Link.csproj" />
+  </ItemGroup>
+</Project>
