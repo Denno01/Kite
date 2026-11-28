@@ -77,10 +77,15 @@ internal static class Hud
         if (app.ShowPip)
         {
             var tex = app.PipTexture.Texture;
-            Raylib.DrawRectangle(rx - 4, ry - 4, tex.Width + 8, tex.Height + 26, Panel);
+            Raylib.DrawRectangle(rx - 4, ry - 4, tex.Width + 8, tex.Height + 44, Panel);
             Raylib.DrawTextureRec(tex, new Rectangle(0, 0, tex.Width, -tex.Height), new Vector2(rx, ry), Color.White);
-            T($"gimbal camera  pitch {host.World.Gimbal.PitchRad * MathUtil.Rad2Deg:F0} deg  pan {host.World.Gimbal.YawRelRad * MathUtil.Rad2Deg:F0} deg  (C hide)", rx, ry + tex.Height + 4, 14, Dim);
-            ry += tex.Height + 32;
+            var gs = host.World.Gimbal;
+            T($"gimbal  pitch {gs.PitchRad * MathUtil.Rad2Deg:F0}  pan {gs.YawRelRad * MathUtil.Rad2Deg:F0}  roll {gs.RollRad * MathUtil.Rad2Deg:F1} deg{(host.World.GimbalModel.AtLimit ? "  AT LIMIT" : "")}   (C hide)", rx, ry + tex.Height + 4, 14, host.World.GimbalModel.AtLimit ? Bad : Dim);
+            var (rs, rh) = app.FootageRaw;
+            var (es, eh) = app.FootageEis;
+            bool on = host.Stabilizer.Enabled;
+            T($"shake {rs:F2}/{es:F2} deg  horizon {rh:F2}/{eh:F2} deg  (gimbal/EIS)  EIS {(on ? "ON" : "off")} [E]{(host.Stabilizer.Saturated ? " CROP LIMIT" : "")}", rx, ry + tex.Height + 22, 14, on ? Good : Dim);
+            ry += tex.Height + 50;
         }
         Raylib.DrawRectangle(rx - 4, ry, 488, 150, Panel);
         T("LAPTOP / AI", rx + 6, ry + 8, 18, Dim);
@@ -150,7 +155,7 @@ internal static class Hud
             "  F5 follow car   F6 orbit hiker   F7 dolly   F8 reveal   F9 brief example   F10 stop shot",
             "FAULTS (Ctrl+)  1 laptop link  2 RC link  3 GNSS  4 gust  5 battery 20%  6 motor damage",
             "                7 AI asks 200 m  8 AI target outside fence  9 mag disturbance  0 clear all",
-            "SIMULATION      P pause   +/- time scale   V camera (chase, orbit, pilot view, top, gimbal)",
+            "SIMULATION      P pause   +/- time scale   V camera (chase, orbit, pilot view, top, gimbal)   E image stabilisation",
             "                right mouse drag = orbit camera, wheel = zoom   C picture-in-picture   F2 drone size",
             "                Backspace reset   Esc/close window to quit",
             "Typical flight: Enter (arm), T (take off), 3 (enable AI), F5 (follow the red car).",

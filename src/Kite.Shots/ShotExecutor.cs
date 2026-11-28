@@ -45,6 +45,34 @@ public sealed class ShotExecutor
     /// <summary>Last subject estimate used (after prediction).</summary>
     public Vec3? SubjectEstimate => _subject;
 
+    // Alpha-beta filter on the subject: detections are noisy (about 0.3 m), and every centimetre of noise would
+    // become camera shake. Tuned for ~1 Hz bandwidth at 10-20 Hz updates.
+    private Vec3 _fPos, _fVel;
+    private double _fTime = double.NaN;
+    private const double Alpha = 0.2, Beta = 0.02;
+
+    private Vec3 FilterSubject(double time, Vec3 measured, Vec3 measuredVel, out Vec3 position)
+    {
+        double dt = time - _fTime;
+        if (double.IsNaN(_fTime) || dt > 1.0 || (measured - (_fPos + _fVel * System.Math.Max(dt, 0))).Length > 15)
+        {
+            _fPos = measured; _fVel = measuredVel; _fTime = time;
+            position = _fPos;
+            return _fVel;
+        }
+        if (dt > 0)
+        {
+            _fPos += _fVel * dt;
+            var r = measured - _fPos;
+            _fPos += r * Alpha;
+            _fVel += r * (Beta / dt);
+            _fVel = Vec3.Lerp(_fVel, measuredVel, 0.05);
+            _fTime = time;
+        }
+        position = _fPos;
+        return _fVel;
+    }
+
     private void StartMoveWhenInPosition(double time, double tSeg, Vec3 drone, Vec3 start)
     {
         if (double.IsNaN(_moveStart) && ((drone - start).Length < 4.0 || tSeg > 30 || SegmentIndex > 0)) _moveStart = time;
@@ -90,8 +118,8 @@ public sealed class ShotExecutor
         // ---- subject estimate --------------------------------------------------------------------------------
         if (track is SubjectTrack tr && tr.Position.IsFinite)
         {
-            var vel = tr.Velocity.IsFinite ? tr.Velocity : Vec3.Zero;
-            _subject = tr.Position + vel * p.LeadTimeS;
+            var vel = FilterSubject(time, tr.Position, tr.Velocity.IsFinite ? tr.Velocity : Vec3.Zero, out var filtered);
+            _subject = filtered + vel * p.LeadTimeS;
             _subjectVel = vel;
             if (vel.HorizontalLength > 0.5)
             {

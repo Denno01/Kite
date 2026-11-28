@@ -40,7 +40,7 @@ public sealed class SimWorld
     private MagSample? _pendingMag;
 
     // gimbal
-    private double _gPitch, _gYaw;
+    private readonly GimbalSim _gimbal;
 
     public SimWorld(SimulationConfig config, WorldScene scene)
     {
@@ -68,7 +68,8 @@ public sealed class SimWorld
         _accelBias = _imuRng.NextGaussianVec3(_ss.AccelInitialBiasStdMps2);
         _gnssErr = new Vec3(_gnssRng.NextGaussian(_ss.GnssHorizontalErrorStdM), _gnssRng.NextGaussian(_ss.GnssHorizontalErrorStdM),
             _gnssRng.NextGaussian(_ss.GnssVerticalErrorStdM));
-        _gPitch = 0; _gYaw = 0;
+        _gimbal = new GimbalSim(config.Gimbal, config.Camera, SeedMixer.Derive(config.Seed, SeedMixer.Gimbal));
+        _gimbal.Step(_dt, _q, default, 0);
         SampleImu();
     }
 
@@ -83,7 +84,13 @@ public sealed class SimWorld
     public IReadOnlyList<double> MotorThrustN => _thrust;
     public MotorOutputs MotorCommand { get; private set; }
     public BatteryState Battery => _battery.State;
-    public GimbalState Gimbal => new(_gPitch, _gYaw, 0);
+    /// <summary>Stabilised gimbal angles as the gimbal reports them (camera pitch and roll in the world, pan relative to the nose).</summary>
+    public GimbalState Gimbal => _gimbal.State(_q);
+    /// <summary>True camera attitude (camera FRD to NED) including residual motion and vibration.</summary>
+    public Quat CameraAttitude => _gimbal.CameraAttitude;
+    /// <summary>Camera optical centre in NED.</summary>
+    public Vec3 CameraPosition => _p + _q.Rotate(Config.Gimbal.MountOffsetBody);
+    public GimbalSim GimbalModel => _gimbal;
     public Vec3 WindAtVehicle { get; private set; }
     public IReadOnlyList<SimSubject> Subjects => Scene.Subjects;
 
@@ -108,6 +115,12 @@ public sealed class SimWorld
 
     private void SubStep(in MotorOutputs u, bool armed, GimbalCommand gc)
     {
+        Physics(u, armed);
+        _gimbal.Step(_dt, _q, gc, ThrustFraction());
+    }
+
+    private void Physics(in MotorOutputs u, bool armed)
+    {
         double h = _dt;
         Time += h;
 
@@ -129,15 +142,6 @@ public sealed class SimWorld
             power += Config.Battery.RotorElectricalPowerW(_thrust[i]);
         }
         _battery.Step(h, power, Faults.SafeDrainMultiplier);
-
-        // ---- gimbal ----------------------------------------------------------------------------------------
-        var cam = Config.Camera;
-        double maxRate = cam.MaxRateDegPerSec * MathUtil.Deg2Rad * h;
-        double gAlpha = 1 - System.Math.Exp(-h / System.Math.Max(Config.GimbalTimeConstantS, 1e-4));
-        double pitchCmd = MathUtil.Clamp(gc.PitchRad, cam.MinPitchDeg * MathUtil.Deg2Rad, cam.MaxPitchDeg * MathUtil.Deg2Rad);
-        double yawCmd = MathUtil.Clamp(MathUtil.WrapPi(gc.YawRelRad), -cam.MaxYawRelDeg * MathUtil.Deg2Rad, cam.MaxYawRelDeg * MathUtil.Deg2Rad);
-        if (double.IsFinite(pitchCmd)) _gPitch += MathUtil.Clamp((pitchCmd - _gPitch) * gAlpha, -maxRate, maxRate);
-        if (double.IsFinite(yawCmd)) _gYaw += MathUtil.Clamp((yawCmd - _gYaw) * gAlpha, -maxRate, maxRate);
 
         if (Crashed)
         {

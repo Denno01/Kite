@@ -59,7 +59,7 @@ internal sealed class GaussianRandom
 internal static class SeedMixer
 {
     /// <summary>Random-stream identifiers. Keeping streams separate means adding noise to one sensor never changes another.</summary>
-    public const int Wind = 1, Imu = 2, Baro = 3, Gnss = 4, Mag = 5, BatterySensor = 6;
+    public const int Wind = 1, Imu = 2, Baro = 3, Gnss = 4, Mag = 5, BatterySensor = 6, Gimbal = 7;
 
     public static int Derive(int seed, int stream)
     {

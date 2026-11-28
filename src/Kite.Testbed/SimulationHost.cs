@@ -62,6 +62,7 @@ public sealed class SimulationHost
         Laptop = new LaptopStation(this, new SimulatedTracker(Config.Tracker ?? new TrackerSpec(), Config.Seed * 7919 + 4));
         Safety = new SafetyMonitor(FlightControlConfig.Limits, FlightControlConfig.Site);
         Recorder = new FlightRecorder();
+        Stabilizer = new ElectronicStabilizer(simConfig.Camera);
         _lastRcFrame = RcInput.Lost(0);
     }
 
@@ -85,6 +86,13 @@ public sealed class SimulationHost
     public LaptopStation Laptop { get; }
     public SafetyMonitor Safety { get; }
     public FlightRecorder Recorder { get; }
+
+    /// <summary>Electronic image stabilisation applied to the camera feed (what the viewer / the AI sees).</summary>
+    public ElectronicStabilizer Stabilizer { get; }
+    /// <summary>Footage quality of the gimbal camera, before electronic stabilisation.</summary>
+    public FootageQuality RawFootage { get; } = new();
+    /// <summary>Footage quality after electronic stabilisation.</summary>
+    public FootageQuality StabilizedFootage { get; } = new();
 
     /// <summary>Laptop to drone channel. Carries ObjectiveMessage, CommandMessage and HeartbeatMessage.</summary>
     public SimulatedLink<object> Uplink { get; }
@@ -214,6 +222,16 @@ public sealed class SimulationHost
                 Recorder.Add(e);
                 Downlink.Send(e, now);
             }
+        }
+
+        // camera pipeline: gimbal output -> electronic stabilisation -> quality statistics (only while flying)
+        double fdt = 1.0 / FlightControlConfig.BaseRateHz;
+        var cam = World.CameraAttitude;
+        var eis = Stabilizer.Update(cam, fdt);
+        if (Airborne)
+        {
+            RawFootage.Add(cam, fdt);
+            StabilizedFootage.Add(eis, fdt);
         }
 
         AfterFbwStep?.Invoke(this);

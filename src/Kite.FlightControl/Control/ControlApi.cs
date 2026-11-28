@@ -257,7 +257,9 @@ public sealed class GimbalController
 {
     private readonly CameraSpec _cam;
     private readonly double _tanH, _tanV;
-    private double _pitch, _yaw;
+    private double _pitch, _yaw, _pitchRate, _yawRate;
+    /// <summary>Bandwidth of the command shaping (Hz): smooth, film-like camera moves without steps.</summary>
+    public double SmoothingHz { get; init; } = 1.5;
     private GimbalTarget? _last;
 
     public GimbalController(CameraSpec camera)
@@ -300,9 +302,16 @@ public sealed class GimbalController
         pitchDes = MathUtil.Clamp(pitchDes, pMin, pMax);
         yawRelDes = MathUtil.Clamp(yawRelDes, -yMax, yMax);
 
-        double step = _cam.MaxRateDegPerSec * MathUtil.Deg2Rad * System.Math.Max(dt, 0);
-        _pitch = MathUtil.MoveTowards(_pitch, pitchDes, step);
-        _yaw = MathUtil.MoveTowards(_yaw, yawRelDes, step);
+        // critically damped 2nd-order shaping with a rate limit: no steps, no overshoot
+        double maxRate = _cam.MaxRateDegPerSec * MathUtil.Deg2Rad, h = System.Math.Max(dt, 0), wn = MathUtil.TwoPi * SmoothingHz;
+        void Shape(ref double x, ref double v, double target)
+        {
+            v += ((target - x) * wn * wn - 2 * wn * v) * h;
+            v = MathUtil.Clamp(v, -maxRate, maxRate);
+            x += v * h;
+        }
+        Shape(ref _pitch, ref _pitchRate, pitchDes);
+        Shape(ref _yaw, ref _yawRate, yawRelDes);
         return Current;
     }
 

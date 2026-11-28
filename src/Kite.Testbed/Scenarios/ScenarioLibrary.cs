@@ -117,10 +117,8 @@ public static class ScenarioLibrary
         s.Every(0.1, from, to, "framing", h =>
         {
             var subj = h.World.Subjects.First(x => x.Id == subjectId);
-            var t = h.World.Truth;
-            var att = Frames.CameraAttitude(t.Yaw, h.World.Gimbal.PitchRad, h.World.Gimbal.YawRelRad);
             n++;
-            if (Frames.ProjectToImage(subj.Centre, t.Position, att, h.World.Config.Camera, out double x, out double y) && System.Math.Abs(x) <= 1 && System.Math.Abs(y) <= 1)
+            if (Frames.ProjectToImage(subj.Centre, h.World.CameraPosition, h.World.CameraAttitude, h.World.Config.Camera, out double x, out double y) && System.Math.Abs(x) <= 1 && System.Math.Abs(y) <= 1)
             {
                 inFrame++;
                 sumX += x;
@@ -295,6 +293,34 @@ public static class ScenarioLibrary
             [
                 ModeWithin("shot starts after the take-off", "early-shot", 12, FlightMode.Shot),
                 VerdictSeen("early start refused while climbing", v => v.Reject == RejectReason.WrongMode && v.Source == MessageSource.Operator),
+                MetricAbove("subject in frame %", 85, "%"),
+                NoCrash(),
+            ],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S09", Title = "Footage stability: follow in 8 m/s gusty wind", Category = "Shots", Requirements = ["FBW-02", "CAM-01"], DurationS = 90, MonteCarlo = true,
+            Configure = c => c with { Simulation = (c.Simulation ?? new SimulationConfig()) with { Wind = WindSpec.From(8, 300, 2.5) } },
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Follow("red-car", 15, 12));
+                s.At(35, "measure", h => { h.RawFootage.Reset(); h.StabilizedFootage.Reset(); });
+                s.At(89.9, "results", h =>
+                {
+                    s.Metrics["gimbal jitter RMS deg"] = h.RawFootage.JitterRmsDeg;
+                    s.Metrics["stabilised jitter RMS deg"] = h.StabilizedFootage.JitterRmsDeg;
+                    s.Metrics["gimbal horizon RMS deg"] = h.RawFootage.HorizonRmsDeg;
+                    s.Metrics["stabilised horizon RMS deg"] = h.StabilizedFootage.HorizonRmsDeg;
+                });
+                FramingProbe(s, "red-car", 35, 90);
+            },
+            Checks =
+            [
+                MetricBelow("gimbal jitter RMS deg", 0.2, "deg"),
+                MetricBelow("stabilised jitter RMS deg", 0.15, "deg"),
+                new("EIS improves the footage", r => { double a = r.Metrics.GetValueOrDefault("gimbal jitter RMS deg"), b = r.Metrics.GetValueOrDefault("stabilised jitter RMS deg"); return CheckResult.Of("stabilised shake < gimbal shake", b < a, $"{a:F3} -> {b:F3} deg", "lower"); }),
+                MetricBelow("stabilised horizon RMS deg", 0.5, "deg"),
                 MetricAbove("subject in frame %", 85, "%"),
                 NoCrash(),
             ],

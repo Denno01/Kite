@@ -24,7 +24,7 @@ dotnet run --project src/Kite.Sandbox -- --scenario S36
 dotnet test
 ```
 
-The exit code is 0 only if every run passed, so the runner can gate a CI pipeline. The full suite (107 runs) takes
+The exit code is 0 only if every run passed, so the runner can gate a CI pipeline. The full suite (129 runs) takes
 about 5 s on the development PC.
 
 ## What every run checks
@@ -51,6 +51,7 @@ unexpected violation of these invariants.
 | FBW-01 | Arm from the RC, take off, hold position, land and disarm | S01, S02 |
 | FBW-02 | Execute the Follow, Orbit, Dolly and Reveal presets and a free-text plan | S03 to S07 |
 | FBW-03 | Robust to wind, gusts, noisy tracking and model error | S02, S15, S41, Monte Carlo |
+| CAM-01 | Stabilised footage: camera shake < 0.2 deg RMS from the gimbal, < 0.15 deg after EIS, level horizon, in 8 m/s gusty wind | S09, Monte Carlo |
 | ENV-01 | Never above 120 m AGL whatever the AI asks (EASA UAS.OPEN.010) | S10 |
 | ENV-02 | Stay inside the operating area | S11 |
 | ENV-03 | Stay out of no-fly zones, including the 150 m A3 buffer | S12, S36 |
@@ -69,13 +70,26 @@ unexpected violation of these invariants.
 | FS-06 | Return home plans around no-fly zones | S36 |
 | PRE-01 | Refuse to arm with an invalid operator registration string (EASA Opinion 06/2026 proposal) | S40 |
 
-Monte Carlo runs (S03, S04, S30, S31) draw these per seed:
+Monte Carlo runs (S03, S04, S09, S30, S31) draw these per seed:
 
 * wind from 0 to 7 m/s, from any direction, with gusts;
 * true mass from -10 % to +15 % of the FBW's model;
 * inertia within +/-20 %;
 * motor time constant from 20 to 45 ms;
 * different sensor noise.
+
+## Camera model
+
+* **Gimbal:** the camera sits on a simulated 3-axis gimbal: yaw joint on the airframe, then roll, then pitch. Each joint
+  is a stabilisation loop of finite bandwidth (15 Hz) with rate feed-forward, joint rate and travel limits, and
+  vibration through the dampers. Fast airframe motion therefore partly reaches the picture, as on a real gimbal.
+* **EIS:** the viewer and the AI tracker see the feed after gyro-based electronic image stabilisation, which uses a
+  10 % crop, horizon lock and keeps camera moves slower than 1 Hz.
+* **Shake:** measured as camera motion above 3 Hz, the band perceived as shake; slower motion is camera work.
+
+Most of the shake measured during tracking shots comes from noise in the AI's estimate of the subject, not from the
+gimbal. This is why the shot executor smooths the subject track (an alpha-beta filter) and the fly-by-wire shapes gimbal
+commands with a critically damped filter. The AI side should smooth its detections the same way.
 
 ## What this evidence does not cover
 

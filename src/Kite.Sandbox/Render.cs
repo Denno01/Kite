@@ -192,16 +192,28 @@ internal static class WorldRenderer
         }
         Rlgl.PopMatrix();
 
-        // camera frustum (stabilised gimbal)
+        // gimbal and camera (true attitude from the 3-axis gimbal model)
+        var camAtt = world.CameraAttitude;
+        var camPos = R.V(world.CameraPosition);
+        var mount = R.V(t.Position + t.Attitude.Rotate(world.Config.Gimbal.MountOffsetBody.WithZ(0.04)));
+        Raylib.DrawCylinderEx(mount, camPos, 0.012f * scale, 0.012f * scale, 6, new Color(25, 25, 25, 255));
+        Rlgl.PushMatrix();
+        Rlgl.Translatef(camPos.X, camPos.Y, camPos.Z);
+        R.Rotate(camAtt);
+        Rlgl.Scalef(scale, scale, scale);
+        Raylib.DrawCube(Vector3.Zero, 0.07f, 0.06f, 0.09f, new Color(35, 35, 40, 255));
+        Raylib.DrawCylinderEx(R.Body(new Vec3(0.04, 0, 0)), R.Body(new Vec3(0.075, 0, 0)), 0.025f, 0.025f, 12, new Color(15, 15, 15, 255));
+        Rlgl.PopMatrix();
+
+        // camera frustum
         var cam = world.Config.Camera;
-        var g = world.Gimbal;
-        var camAtt = Frames.CameraAttitude(t.Yaw, g.PitchRad, g.YawRelRad);
+        p = camPos;
         double th = System.Math.Tan(0.5 * cam.HorizontalFovDeg * MathUtil.Deg2Rad), tv = th / cam.AspectRatio;
         const double L = 12;
         foreach (var (sx, sy) in new[] { (-1, -1), (1, -1), (1, 1), (-1, 1) })
         {
             var dir = camAtt.Rotate(new Vec3(1, sx * th, sy * tv)) * L;
-            Raylib.DrawLine3D(p, R.V(t.Position + dir), new Color(255, 255, 120, 120));
+            Raylib.DrawLine3D(p, R.V(world.CameraPosition + dir), new Color(255, 255, 120, 120));
         }
     }
 }

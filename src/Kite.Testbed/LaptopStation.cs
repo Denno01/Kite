@@ -173,7 +173,7 @@ public sealed class LaptopStation
         var subjectId = ActivePlan?.SubjectId;
         var subject = subjectId is null ? null : _host.World.Subjects.FirstOrDefault(s => s.Id == subjectId);
         if (subject is not null)
-            track = Tracker.Observe(time, subject, _host.World.Truth, _host.World.Gimbal, _host.World.Config.Camera);
+            track = Tracker.Observe(time, subject, _host.World.CameraPosition, _host.World.CameraAttitude, _host.World.Config.Camera);
         if (track is not null) LastTrack = track;
 
         if (LastTelemetry is null) return;

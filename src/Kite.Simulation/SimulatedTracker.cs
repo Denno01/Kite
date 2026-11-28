@@ -56,11 +56,11 @@ public sealed class SimulatedTracker
         _lastDetectionTime = time;
     }
 
-    public SubjectTrack? Observe(double time, SimSubject subject, VehicleState droneTruth, GimbalState gimbal, CameraSpec camera)
+    /// <summary>Observes the subject with the camera at <paramref name="cameraPosition"/> / <paramref name="cameraAttitude"/>.</summary>
+    public SubjectTrack? Observe(double time, SimSubject subject, Vec3 cameraPosition, Quat cameraAttitude, CameraSpec camera)
     {
-        var camAtt = Frames.CameraAttitude(droneTruth.Yaw, gimbal.PitchRad, gimbal.YawRelRad);
-        double range = (subject.Centre - droneTruth.Position).Length;
-        bool inFrame = Frames.ProjectToImage(subject.Centre, droneTruth.Position, camAtt, camera, out double x, out double y)
+        double range = (subject.Centre - cameraPosition).Length;
+        bool inFrame = Frames.ProjectToImage(subject.Centre, cameraPosition, cameraAttitude, camera, out double x, out double y)
                        && System.Math.Abs(x) < Spec.FrameMargin && System.Math.Abs(y) < Spec.FrameMargin;
         Detecting = inFrame && range < Spec.MaxRangeM && _rng.NextDouble() < Spec.DetectionProbability;
         if (Detecting)

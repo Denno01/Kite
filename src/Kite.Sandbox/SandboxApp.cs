@@ -44,6 +44,10 @@ internal sealed class SandboxApp : IDisposable
     private float _droneScale = 3f;
     private readonly Queue<Vec3> _trail = new();
     private double _nextTrail;
+    private double _nextFootage;
+    /// <summary>Shake and horizon RMS (deg) over the last 5 s window, gimbal only and after EIS.</summary>
+    internal (double Shake, double Horizon) FootageRaw { get; private set; }
+    internal (double Shake, double Horizon) FootageEis { get; private set; }
     private readonly List<FlightEvent> _log = new();
     private int _logSeen;
     private RenderTexture2D _pipTex;
@@ -122,6 +126,7 @@ internal sealed class SandboxApp : IDisposable
         _bridge?.Dispose();
         _bridge = null;
         _trail.Clear();
+        _nextTrail = _nextFootage = 0;
         _log.Clear();
         _logSeen = 0;
         _scenarioChecks = null;
@@ -191,6 +196,15 @@ internal sealed class SandboxApp : IDisposable
         for (; _logSeen < events.Count; _logSeen++) _log.Add(events[_logSeen]);
         if (_log.Count > 200) _log.RemoveRange(0, _log.Count - 200);
 
+        if (_host.Time >= _nextFootage)
+        {
+            _nextFootage = _host.Time + 5;
+            FootageRaw = (_host.RawFootage.JitterRmsDeg, _host.RawFootage.HorizonRmsDeg);
+            FootageEis = (_host.StabilizedFootage.JitterRmsDeg, _host.StabilizedFootage.HorizonRmsDeg);
+            _host.RawFootage.Reset();
+            _host.StabilizedFootage.Reset();
+        }
+
         if (_host.Time >= _nextTrail)
         {
             _nextTrail = _host.Time + 0.1;
@@ -222,6 +236,7 @@ internal sealed class SandboxApp : IDisposable
         if (P(KeyboardKey.V)) _cam = (CamMode)(((int)_cam + 1) % 5);
         if (P(KeyboardKey.C)) _pip = !_pip;
         if (P(KeyboardKey.F2)) _droneScale = _droneScale > 1 ? 1 : 3;
+        if (P(KeyboardKey.E)) { _host.Stabilizer.Enabled = !_host.Stabilizer.Enabled; Banner("Electronic image stabilisation " + (_host.Stabilizer.Enabled ? "ON" : "OFF")); }
 
         if (!ctrl)
         {
@@ -339,14 +354,15 @@ internal sealed class SandboxApp : IDisposable
 
     private Camera3D GimbalCamera()
     {
+        // what the viewer sees: the real gimbal camera, through electronic stabilisation when enabled
         var w = _host.World;
-        var t = w.Truth;
-        var g = w.Gimbal;
-        var att = Frames.CameraAttitude(t.Yaw, g.PitchRad, g.YawRelRad);
-        var pos = t.Position + att.Rotate(new Vec3(0.1, 0, 0.12));
+        var eis = _host.Stabilizer;
+        var att = eis.Enabled ? eis.Output : w.CameraAttitude;
+        double fov = eis.Enabled ? eis.OutputVerticalFovDeg : w.Config.Camera.VerticalFovDeg;
+        var pos = w.CameraPosition;
         var fwd = att.Rotate(Vec3.UnitX);
         var upv = att.Rotate(-Vec3.UnitZ);
-        return new Camera3D(R.V(pos), R.V(pos + fwd * 10), R.V(upv), (float)w.Config.Camera.VerticalFovDeg, CameraProjection.Perspective);
+        return new Camera3D(R.V(pos), R.V(pos + fwd * 10), R.V(upv), (float)fov, CameraProjection.Perspective);
     }
 
     private void RenderPip()

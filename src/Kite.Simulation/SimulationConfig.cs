@@ -57,8 +57,8 @@ public sealed record SimulationConfig
     /// <summary>Coulomb friction coefficient between landing gear and ground.</summary>
     public double GroundFriction { get; init; } = 0.8;
 
-    /// <summary>First-order time constant of the gimbal motors before the rate limit (s).</summary>
-    public double GimbalTimeConstantS { get; init; } = 0.05;
+    /// <summary>3-axis gimbal model (realistic by default; <see cref="GimbalSpec.Perfect"/> for an ideal one).</summary>
+    public GimbalSpec Gimbal { get; init; } = GimbalSpec.Default;
 
     /// <summary>Default configuration: 1.6 kg quad on the home pad, calm air, consumer-grade sensors.</summary>
     public static SimulationConfig Default { get; } = new();

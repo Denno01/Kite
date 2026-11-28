@@ -166,13 +166,13 @@ public class LinkAndTrackerTests
         var subj = new PathFollowerSubject("s", SubjectKind.Person, new Vec3(0.5, 0.5, 1.8), [new Vec2(20, 0), new Vec2(30, 0)], false, 0, 0, 1, 0, true);
         var tracker = new SimulatedTracker(new TrackerSpec { DetectionProbability = 1, LatencyS = 0 }, 1);
         var cam = CameraSpec.Default;
-        var drone = VehicleState.AtRest(0, new Vec3(0, 0, -10), 0); // looking north
-        var looking = tracker.Observe(0, subj, drone, new GimbalState(-0.4, 0, 0), cam);
+        var camPos = new Vec3(0, 0, -10);
+        var looking = tracker.Observe(0, subj, camPos, Frames.CameraAttitude(0, -0.4, 0), cam); // looking north
         Assert.NotNull(looking);
         Assert.True(looking!.Value.Visible);
 
         var tracker2 = new SimulatedTracker(new TrackerSpec { DetectionProbability = 1, LatencyS = 0 }, 1);
-        var away = tracker2.Observe(0, subj, VehicleState.AtRest(0, new Vec3(0, 0, -10), System.Math.PI), new GimbalState(-0.4, 0, 0), cam);
+        var away = tracker2.Observe(0, subj, camPos, Frames.CameraAttitude(System.Math.PI, -0.4, 0), cam);
         Assert.Null(away);
     }
 
@@ -183,5 +183,67 @@ public class LinkAndTrackerTests
         var e = scene.SuggestedSite.Geofence.Evaluate(Vec3.Zero);
         Assert.True(e.Inside);
         Assert.False(scene.CheckCollision(new Vec3(0, 0, -1), 0.5, out _));
+    }
+}
+
+public class GimbalTests
+{
+    [Fact]
+    public void Kinematics_RoundTrip()
+    {
+        var j = new Vec3(0.7, -0.3, -0.9);
+        var back = GimbalSim.InverseKinematics(GimbalSim.ForwardKinematics(j));
+        Assert.True((back - j).Length < 1e-9, back.ToString());
+    }
+
+    [Fact]
+    public void SlowAirframeRoll_IsRejected_FastShakePartlyPassesThrough()
+    {
+        var g = new GimbalSim(GimbalSpec.Default with { VibrationStdDeg = 0 }, CameraSpec.Default, 1);
+        var cmd = new GimbalCommand(-0.3, 0);
+        double h = 0.001, maxSlowErr = 0, maxFastErr = 0;
+        for (int i = 0; i < 6000; i++)
+        {
+            double t = i * h;
+            double roll = 0.35 * System.Math.Sin(2 * System.Math.PI * 0.3 * t);      // slow 20 deg banking
+            double shake = 0.03 * System.Math.Sin(2 * System.Math.PI * 25 * t);       // 25 Hz airframe shake
+            g.Step(h, Quat.FromEuler(roll + (t > 3 ? shake : 0), 0.1, 0.5), cmd, 0.4);
+            var e = g.CameraAttitude.ToEuler();
+            double err = System.Math.Abs(e.X) * 57.3 + System.Math.Abs(e.Y + 0.3) * 57.3;
+            if (t > 1 && t < 3) maxSlowErr = System.Math.Max(maxSlowErr, err);
+            if (t > 4) maxFastErr = System.Math.Max(maxFastErr, err);
+        }
+        Assert.True(maxSlowErr < 0.3, $"slow banking leaks {maxSlowErr:F2} deg");
+        Assert.True(maxFastErr > 0.05, "a finite-bandwidth gimbal cannot fully reject 25 Hz shake");
+        Assert.True(maxFastErr < 1.7, $"25 Hz shake should be attenuated, got {maxFastErr:F2} deg");
+    }
+
+    [Fact]
+    public void JointLimit_IsReported()
+    {
+        var g = new GimbalSim(GimbalSpec.Default, CameraSpec.Default, 1);
+        for (int i = 0; i < 2000; i++) g.Step(0.001, Quat.FromEuler(1.0, 0, 0), new GimbalCommand(0, 0), 0);
+        Assert.True(g.AtLimit);
+    }
+
+    [Fact]
+    public void Eis_RemovesShakeAndLevelsHorizon()
+    {
+        var cam = CameraSpec.Default;
+        var eis = new ElectronicStabilizer(cam);
+        var raw = new FootageQuality();
+        var stab = new FootageQuality();
+        var rng = new Random(3);
+        for (int i = 0; i < 5000; i++)
+        {
+            double t = i * 0.002;
+            var shake = new Vec3(rng.NextDouble() - 0.5, rng.NextDouble() - 0.5, rng.NextDouble() - 0.5) * 0.01;
+            var actual = Quat.FromEuler(0.02, -0.3, 0.2 * t) * Quat.FromRotationVector(shake);
+            var o = eis.Update(actual, 0.002);
+            raw.Add(actual, 0.002);
+            stab.Add(o, 0.002);
+        }
+        Assert.True(stab.JitterRmsDeg < raw.JitterRmsDeg / 2, $"{raw.JitterRmsDeg:F3} -> {stab.JitterRmsDeg:F3}");
+        Assert.True(stab.HorizonRmsDeg < 0.1, $"horizon {stab.HorizonRmsDeg:F2}");
     }
 }

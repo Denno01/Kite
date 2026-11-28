@@ -71,6 +71,10 @@ input. Field names are camelCase.
 | `bystanders` | recommended | uninvolved people seen by the AI; the FBW keeps at least max(30 m, height, 2 s at max speed) from each |
 | `speedLimit` | | optional extra cap; it can only lower the FBW's limits |
 
+Smooth the subject estimate before building objectives. For example, use an alpha-beta or Kalman filter of about 1 Hz
+bandwidth, like `ShotExecutor`. Every centimetre of detection noise in `lookAt` becomes camera shake. In the sandbox,
+unfiltered 0.3 m tracker noise produced about four times more shake than everything else combined.
+
 Send objectives at **10 to 20 Hz** with `ttl` around 0.5 s. When the stream stops, the active objective expires and the
 drone brakes to a hover. It stays in Shot mode, so the stream can resume.
 
