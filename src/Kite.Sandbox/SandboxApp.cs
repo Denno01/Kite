@@ -55,6 +55,7 @@ internal sealed class SandboxApp : IDisposable
     private double _bannerUntil;
     private IReadOnlyList<CheckResult>? _scenarioChecks;
     private string? _trackedId;
+    internal WindPanel Wind { get; } = new();
 
     public SandboxApp(SandboxOptions options) => _opt = options;
 
@@ -297,6 +298,9 @@ internal sealed class SandboxApp : IDisposable
         }
         if (_scenario is null || System.Math.Max(System.Math.Max(System.Math.Abs(roll), System.Math.Abs(pitch)), System.Math.Max(System.Math.Abs(yaw), System.Math.Abs(thr))) > 0.01)
             pilot.SetSticks(roll, pitch, yaw, thr);
+
+        // ---- wind panel (mouse) --------------------------------------------------------------------------------------
+        Wind.HandleInput(_host);
 
         // ---- orbit camera -------------------------------------------------------------------------------------------
         if (Raylib.IsMouseButtonDown(MouseButton.Right))

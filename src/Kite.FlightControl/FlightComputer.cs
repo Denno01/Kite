@@ -29,6 +29,7 @@ public sealed class FlightComputer : IFlightComputer
     private readonly TrajectoryShaper _shaper;
     private readonly ObjectiveValidator _validator;
     private readonly LandDetector _landDet = new();
+    private readonly WindEstimator _wind;
     private readonly int _outerDecimation;
     private readonly OperatorRegistration? _registration;
     private readonly string? _registrationError;
@@ -107,6 +108,7 @@ public sealed class FlightComputer : IFlightComputer
         _env = new EnvelopeProtection(config.Limits, config.Site);
         _shaper = new TrajectoryShaper(config.Limits);
         _validator = new ObjectiveValidator(config.Limits);
+        _wind = new WindEstimator(config.Model);
         _outerDecimation = System.Math.Max(1, (int)System.Math.Round(config.BaseRateHz / config.OuterRateHz));
         if (config.OperatorRegistration is not null)
             Core.Compliance.OperatorRegistration.TryParse(config.OperatorRegistration, out _registration, out _registrationError);
@@ -124,6 +126,9 @@ public sealed class FlightComputer : IFlightComputer
     public EnvelopeProtection Envelope => _env;
     public FailsafeFlags Failsafes => _fs;
     public bool Landed => _landDet.Landed;
+    /// <summary>On-board wind estimate (NED m/s, towards). Zero until <see cref="WindEstimateValid"/>.</summary>
+    public Vec3 WindEstimate => _wind.Valid ? _wind.Wind : Vec3.Zero;
+    public bool WindEstimateValid => _wind.Valid;
     /// <summary>Remaining return-home waypoints (for visualisation).</summary>
     public IReadOnlyList<Vec2> ReturnPath => _rthPath.Skip(_rthIndex).ToList();
 
@@ -219,6 +224,7 @@ public sealed class FlightComputer : IFlightComputer
         _landDet.Update(t, _s, _attSp.ThrustN, _posCtl.HoverThrustEstimateN, descending, _armed && _mode != FlightMode.Terminated);
 
         HandleArming(t);
+        _wind.Update(t, _s, _attSp.ThrustN, dt, _armed && !_landDet.Landed && _mode is not (FlightMode.Idle or FlightMode.Terminated), _est.HorizontalPositionValid);
         if (!_armed && _mode != FlightMode.Terminated)
         {
             if (_mode != FlightMode.Idle) SetMode(FlightMode.Idle, "disarmed");
@@ -937,6 +943,7 @@ public sealed class FlightComputer : IFlightComputer
             StatusText = _status,
             LowSpeedMode = _lowSpeed,
             SpeedLimit = _env.SpeedLimit(_lowSpeed),
+            WindEstimate = WindEstimate,
         };
     }
 }

@@ -48,8 +48,11 @@ public sealed record ControlGains
     /// <summary>Cut-off of the first-order filter on the differentiated velocity used by the D term (Hz).</summary>
     public double VelocityDerivativeCutoffHz { get; init; } = 5.0;
 
-    /// <summary>Magnitude limit of the horizontal velocity integrator (m/s^2).</summary>
-    public double VelocityIntegratorLimitXy { get; init; } = 3.0;
+    /// <summary>
+    /// Magnitude limit of the horizontal velocity integrator (m/s^2). It must cover the steady drag in the strongest
+    /// wind to be held (about 5.4 m/s^2 at 15 m/s for the default airframe); g*tan(35 deg) = 6.9 is the physical ceiling.
+    /// </summary>
+    public double VelocityIntegratorLimitXy { get; init; } = 6.0;
 
     /// <summary>Magnitude limit of the vertical velocity integrator (m/s^2). 4 m/s^2 covers about +40 % mass error.</summary>
     public double VelocityIntegratorLimitZ { get; init; } = 4.0;

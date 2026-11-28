@@ -63,8 +63,8 @@ public sealed class WindModel
         _gust = _rng.NextGaussianVec3(spec.GustSigma.X, spec.GustSigma.Y, spec.GustSigma.Z);
     }
 
-    /// <summary>Wind specification.</summary>
-    public WindSpec Spec { get; }
+    /// <summary>Wind specification. Can be changed while the simulation runs (gust state is kept).</summary>
+    public WindSpec Spec { get; set; }
 
     /// <summary>Present gust component (NED m/s).</summary>
     public Vec3 Gust => _gust;

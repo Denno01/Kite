@@ -102,6 +102,7 @@ internal static class Hud
             T(Clip(detail, 60), rx + 6, ry + 96, 14, c);
         }
         T(Clip(tel.StatusText ?? "", 64), rx + 6, ry + 122, 14, Dim);
+        app.Wind.Draw(host, rx, ry + 158);
 
         // ---- event log ---------------------------------------------------------------------------------------------
         var log = app.Log;
@@ -158,6 +159,7 @@ internal static class Hud
             "SIMULATION      P pause   +/- time scale   V camera (chase, orbit, pilot view, top, gimbal)   E image stabilisation",
             "                right mouse drag = orbit camera, wheel = zoom   C picture-in-picture   F2 drone size",
             "                Backspace reset   Esc/close window to quit",
+            "WIND            drag the compass (direction the wind comes FROM) and the speed/gust sliders, live",
             "Typical flight: Enter (arm), T (take off), 3 (enable AI), F5 (follow the red car).",
         ];
         int bw = 860, bh = lines.Length * 22 + 40;

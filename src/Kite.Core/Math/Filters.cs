@@ -51,6 +51,8 @@ public sealed class LowPass1Vec3
     }
 
     public void Reset(Vec3 value) { Value = value; _initialized = true; }
+    /// <summary>Forgets the state; the next sample initialises the filter.</summary>
+    public void Clear() { _initialized = false; Value = Vec3.Zero; }
 }
 
 /// <summary>

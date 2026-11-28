@@ -202,6 +202,50 @@ public static class ScenarioLibrary
             ],
         });
 
+        list.Add(new Scenario
+        {
+            Id = "S18", Title = "Wind envelope: hold position at 0, 5, 10 and 15 m/s", Category = "Nominal", Requirements = ["FBW-03", "FBW-04"], DurationS = 100,
+            Description = "Steady wind from the west raised every 20 s while holding at 12 m. Measures control error (estimate vs reference), " +
+                          "true drift (truth vs reference, includes GNSS error), tilt margin and the on-board wind estimate.",
+            Script = s =>
+            {
+                s.Preflight();
+                foreach (var (from, speed) in new[] { (20.0, 5.0), (40.0, 10.0), (60.0, 15.0) })
+                    s.At(from, $"wind {speed}", h => h.World.SetWind(WindSpec.From(speed, 270)));
+                s.At(80, "gusts", h => h.World.SetWind(WindSpec.From(10, 270, 2.5)));
+                foreach (var (a, b, tag) in new[] { (12.0, 20.0, "0"), (32.0, 40.0, "5"), (52.0, 60.0, "10"), (72.0, 80.0, "15"), (85.0, 100.0, "10+gusts") })
+                {
+                    double ce = 0, td = 0, we = 0; int n = 0;
+                    s.Every(0.1, a, b, "wind-probe", h =>
+                    {
+                        var r = h.Fbw.CurrentReference.Position;
+                        ce += System.Math.Pow((h.Fbw.EstimatedState.Position - r).HorizontalLength, 2);
+                        td += System.Math.Pow((h.World.Truth.Position - r).HorizontalLength, 2);
+                        we += System.Math.Pow((h.Fbw.WindEstimate - h.World.WindAtVehicle).HorizontalLength, 2);
+                        n++;
+                        s.Metrics[$"control error RMS m @{tag}"] = System.Math.Sqrt(ce / n);
+                        s.Metrics[$"true drift RMS m @{tag}"] = System.Math.Sqrt(td / n);
+                        s.Metrics[$"wind estimate error RMS m/s @{tag}"] = System.Math.Sqrt(we / n);
+                    });
+                    MaxProbe(s, $"max tilt deg @{tag}", a, b, h => h.World.Truth.Attitude.TiltAngle * MathUtil.Rad2Deg);
+                }
+            },
+            Checks =
+            [
+                MetricBelow("control error RMS m @5", 0.5, "m"),
+                MetricBelow("control error RMS m @10", 0.8, "m"),
+                MetricBelow("control error RMS m @15", 0.6, "m"),
+                MetricBelow("control error RMS m @10+gusts", 1.5, "m"),
+                MetricBelow("true drift RMS m @15", 3.0, "m"),
+                MetricBelow("max tilt deg @15", 32, "deg"),
+                MetricBelow("wind estimate error RMS m/s @5", 1.0, "m/s"),
+                MetricBelow("wind estimate error RMS m/s @10", 1.0, "m/s"),
+                MetricBelow("wind estimate error RMS m/s @15", 1.5, "m/s"),
+                new("still holding", r => CheckResult.Of("mode Hold at the end", r.Host.Fbw.Mode == FlightMode.Hold, r.Host.Fbw.Mode.ToString(), "Hold")),
+                NoCrash(),
+            ],
+        });
+
         // ===== shot presets ==========================================================================================
         list.Add(new Scenario
         {

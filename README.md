@@ -15,7 +15,7 @@ Requirements: .NET SDK 9 or newer (see "Target framework" below), Windows/Linux/
 
 ```powershell
 dotnet build
-dotnet test                                                       # 113 tests, including the full scenario suite
+dotnet test                                                       # unit tests plus the full scenario suite
 dotnet run --project src/Kite.Sandbox                             # interactive 3D sandbox, F1 = controls
 dotnet run --project src/Kite.Validation -c Release -- --monte-carlo 20   # validation report in validation-report/
 ```
@@ -34,7 +34,10 @@ Then try:
 * **Ctrl+1** to cut the laptop link;
 * **Ctrl+2** to cut the RC link;
 * **Ctrl+3** to lose GNSS;
-* **Ctrl+7** to make the AI ask for 200 m altitude.
+* **Ctrl+7** to make the AI ask for 200 m altitude;
+* the **WIND** panel: drag the compass and the speed/gust sliders to see the drift, the tilt margin and the drone's own
+  wind estimate;
+* **E** to toggle electronic image stabilisation in the camera view.
 
 Other ways to run the sandbox:
 

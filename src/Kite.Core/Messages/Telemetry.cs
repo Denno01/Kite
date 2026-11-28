@@ -158,4 +158,6 @@ public sealed record Telemetry
     public bool LowSpeedMode { get; init; }
     /// <summary>Ground speed limit currently enforced (m/s).</summary>
     public double SpeedLimit { get; init; }
+    /// <summary>Wind estimated on board from tilt, thrust and GNSS velocity (NED m/s, direction the air moves towards). Zero on the ground.</summary>
+    public Vec3 WindEstimate { get; init; }
 }

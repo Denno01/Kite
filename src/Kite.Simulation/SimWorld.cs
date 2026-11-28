@@ -94,6 +94,12 @@ public sealed class SimWorld
     public Vec3 WindAtVehicle { get; private set; }
     public IReadOnlyList<SimSubject> Subjects => Scene.Subjects;
 
+    /// <summary>Current wind field specification.</summary>
+    public WindSpec Wind => _wind.Spec;
+
+    /// <summary>Changes the wind while the simulation runs (sandbox wind panel, scenarios).</summary>
+    public void SetWind(WindSpec spec) => _wind.Spec = spec;
+
     /// <summary>Sets the battery state of charge (scenario setup / fault injection).</summary>
     public void ForceBatteryRemaining(double fraction) => _battery.ForceRemaining(fraction);
 

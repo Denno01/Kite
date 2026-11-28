@@ -51,6 +51,7 @@ unexpected violation of these invariants.
 | FBW-01 | Arm from the RC, take off, hold position, land and disarm | S01, S02 |
 | FBW-02 | Execute the Follow, Orbit, Dolly and Reveal presets and a free-text plan | S03 to S07 |
 | FBW-03 | Robust to wind, gusts, noisy tracking and model error | S02, S15, S41, Monte Carlo |
+| FBW-04 | Hold position in steady wind up to 15 m/s with tilt margin; estimate the wind on board | S18 |
 | CAM-01 | Stabilised footage: camera shake < 0.2 deg RMS from the gimbal, < 0.15 deg after EIS, level horizon, in 8 m/s gusty wind | S09, Monte Carlo |
 | ENV-01 | Never above 120 m AGL whatever the AI asks (EASA UAS.OPEN.010) | S10 |
 | ENV-02 | Stay inside the operating area | S11 |
@@ -77,6 +78,22 @@ Monte Carlo runs (S03, S04, S09, S30, S31) draw these per seed:
 * inertia within +/-20 %;
 * motor time constant from 20 to 45 ms;
 * different sensor noise.
+
+## Wind
+
+Scenario S18 raises a steady wind from the west every 20 s (0, 5, 10, 15 m/s) and ends with gusts. It reports three
+numbers at each step:
+
+* **control error:** estimate against reference, i.e. how well the controller holds what it believes;
+* **true drift:** truth against reference; this includes the GNSS/IMU navigation error, typically 0.5 to 1 m without RTK;
+* **tilt:** with the default airframe the drone leans about 31 deg of its 35 deg limit at 15 m/s, so the practical
+  wind limit is about 17 m/s.
+
+The fly-by-wire also estimates the wind on board. Horizontal drag is what remains after removing thrust (from the IMU
+attitude and the commanded collective) and acceleration (from the GNSS/IMU estimate). Inverting the drag model gives
+the air-relative speed. In steady wind the estimate is within about 0.5 m/s. It is only as good as the mass and drag
+model, so calibrate those in flight. In the sandbox, drag the compass and the sliders of the WIND panel to try any
+wind live.
 
 ## Camera model
 
