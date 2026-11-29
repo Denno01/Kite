@@ -18,7 +18,7 @@
     },
     "subjectId": {
       "type": "string",
-      "description": "tracker id of the subject (required unless every segment is 'hold')"
+      "description": "tracker id of the subject (required unless every segment is 'hold' or 'route')"
     },
     "segments": {
       "type": "array",
@@ -36,7 +36,8 @@
               "orbit",
               "dolly",
               "reveal",
-              "hold"
+              "hold",
+              "route"
             ]
           },
           "durationS": {
@@ -149,9 +150,104 @@
                 "description": "subject lost: keep following its last known direction for this long, then hold and wait"
               }
             }
+          },
+          "waypoints": {
+            "type": "array",
+            "minItems": 1,
+            "description": "route segments only: fly through these in order",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "north",
+                "east"
+              ],
+              "properties": {
+                "north": {
+                  "type": "number",
+                  "description": "metres north of the home pad"
+                },
+                "east": {
+                  "type": "number",
+                  "description": "metres east of the home pad"
+                },
+                "heightM": {
+                  "type": "number",
+                  "minimum": 2,
+                  "maximum": 115,
+                  "description": "height above the ground (default 30)"
+                },
+                "speedMps": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 19,
+                  "description": "ground speed on the leg that ends here (default 6)"
+                },
+                "holdS": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 600,
+                  "description": "hover time once reached"
+                },
+                "lookAt": {
+                  "type": "string",
+                  "description": "id of a target to keep in frame on the way here; omit to look ahead"
+                },
+                "record": {
+                  "type": "boolean",
+                  "description": "record footage on this leg (default true)"
+                },
+                "name": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }
+    },
+    "targets": {
+      "type": "array",
+      "description": "things to film, referenced by waypoint lookAt",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "subjectId": {
+            "type": "string",
+            "description": "tracker id of a moving subject; omit for a fixed point"
+          },
+          "north": {
+            "type": "number"
+          },
+          "east": {
+            "type": "number"
+          },
+          "heightM": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000,
+            "description": "aim height above the ground for a fixed point"
+          }
+        }
+      }
+    },
+    "endAction": {
+      "enum": [
+        "hold",
+        "returnHome",
+        "land"
+      ],
+      "description": "what the laptop asks the drone to do when the plan ends (default hold)"
     }
   }
 }

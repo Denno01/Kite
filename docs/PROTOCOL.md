@@ -132,3 +132,17 @@ The server's large model turns a preset or a free-text prompt into a **ShotPlan*
 (`Kite.Shots.ShotExecutor`, or your own) turns that plan into objectives. Schema:
 [samples/plans/shotplan.schema.json](../samples/plans/shotplan.schema.json). Examples, including the brief's Italian
 prompt: [samples/plans/](../samples/plans/).
+
+### 7.1 Routes and record targets
+
+A `route` segment flies through `waypoints` in order (metres north/east of the home pad, height above the ground,
+speed on the leg, optional hover). Each waypoint can name a `lookAt` target from the plan's `targets` list: either a
+tracked subject (`subjectId`, the laptop's tracker follows it) or a fixed point (`north`, `east`, `heightM`, e.g. the
+upper floors of a tower). Without `lookAt` the camera looks ahead, slightly down. `endAction` (`hold`, `returnHome`,
+`land`) is what the laptop asks for when the plan ends. Example:
+[samples/plans/citylife-tour.json](../samples/plans/citylife-tour.json).
+
+Routes are still flown as ordinary objectives, so the fly-by-wire validates and clips every one of them. Check a route
+before flight with `Kite.Shots.RoutePlanning.Check` (operating area, ceiling, no-fly zones with their height bands,
+VLOS distance, unknown targets, optionally obstacles from a map): a leg that crosses a no-fly zone would otherwise
+stop at its boundary.

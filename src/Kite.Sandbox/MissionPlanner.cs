@@ -1,0 +1,770 @@
+using System.Numerics;
+using Kite.Core;
+using Kite.Core.Geo;
+using Kite.Core.Math;
+using Kite.Core.Messages;
+using Kite.Shots;
+using Kite.Simulation;
+using Kite.Testbed.Scenarios;
+using Raylib_cs;
+
+namespace Kite.Sandbox;
+
+/// <summary>
+/// Full-screen 2D map of the loaded environment and of what the drone has in memory (operating area, ceiling,
+/// no-fly zones, VLOS ring), with a waypoint and record-target editor. The route is checked against the drone's
+/// memory and against the map's buildings, and flown as a <see cref="ShotPreset.Route"/> plan through the laptop:
+/// the fly-by-wire still validates every objective.
+/// </summary>
+internal sealed class MissionPlanner
+{
+    public enum Tool { Select, Waypoint, Target }
+
+    private const int SideW = 392, TopH = 54, BottomH = 30;
+
+    private readonly SandboxApp _app;
+    public MapView View { get; } = new();
+    public MapLayers Layers { get; } = new();
+    public Tool CurrentTool { get; private set; } = Tool.Waypoint;
+    public List<Waypoint> Waypoints { get; } = new();
+    public List<RecordTarget> Targets { get; } = new();
+    public PlanEndAction EndAction { get; private set; } = PlanEndAction.ReturnHome;
+    public string EnvironmentId { get; }
+
+    private int _sel = -1;
+    private string? _selTarget;
+    private int _dragWp = -1;
+    private string? _dragTarget;
+    private bool _panning, _moved;
+    private Vector2 _press;
+    private (Waypoint[] W, RecordTarget[] T, PlanEndAction E)? _pressSnapshot;
+    private readonly Stack<(Waypoint[] W, RecordTarget[] T, PlanEndAction E)> _undo = new();
+    private List<RouteIssue> _issues = new();
+    private RouteEstimate _est = new(0, 0, 0, 0);
+    private string _checkKey = "";
+    private bool _fitted;
+    private int _listScroll;
+    private Vec2? _hoverWorld;
+    private string _toast = "";
+    private double _toastUntil;
+
+    public MissionPlanner(SandboxApp app, string environmentId)
+    {
+        _app = app;
+        EnvironmentId = environmentId;
+    }
+
+    /// <summary>True when the mouse is over the map canvas (the app uses it to route scroll and clicks).</summary>
+    public IReadOnlyList<RouteIssue> Issues => _issues;
+    public bool HasErrors => _issues.Any(i => i.Level == RouteIssueLevel.Error);
+
+    private void Toast(string s) { _toast = s; _toastUntil = Raylib.GetTime() + 4; }
+
+    // ==================================================================================================================
+    // model
+    // ==================================================================================================================
+
+    private (Waypoint[], RecordTarget[], PlanEndAction) Snapshot() => (Waypoints.ToArray(), Targets.ToArray(), EndAction);
+
+    private void PushUndo() { _undo.Push(Snapshot()); if (_undo.Count > 100) { var keep = _undo.Take(60).Reverse().ToList(); _undo.Clear(); keep.ForEach(_undo.Push); } }
+
+    private void Restore((Waypoint[] W, RecordTarget[] T, PlanEndAction E) s)
+    {
+        Waypoints.Clear(); Waypoints.AddRange(s.W);
+        Targets.Clear(); Targets.AddRange(s.T);
+        EndAction = s.E;
+        _sel = System.Math.Min(_sel, Waypoints.Count - 1);
+        if (_selTarget is not null && Targets.All(t => t.Id != _selTarget)) _selTarget = null;
+    }
+
+    public void Clear() { PushUndo(); Waypoints.Clear(); Targets.Clear(); _sel = -1; _selTarget = null; }
+
+    public void Load(ShotPlan plan)
+    {
+        PushUndo();
+        var seg = plan.Segments.FirstOrDefault(s => s.Preset == ShotPreset.Route);
+        Waypoints.Clear(); Targets.Clear();
+        if (seg?.Waypoints is { } w) Waypoints.AddRange(w);
+        if (plan.Targets is { } t) Targets.AddRange(t);
+        EndAction = plan.EndAction;
+        _sel = Waypoints.Count > 0 ? 0 : -1;
+        _selTarget = null;
+    }
+
+    public ShotPlan ToPlan() => new()
+    {
+        Name = $"{_app.Host.Scene.Title} mission",
+        SubjectId = Targets.FirstOrDefault(t => t.SubjectId is not null)?.SubjectId,
+        Targets = Targets.ToArray(),
+        EndAction = EndAction,
+        Segments = [new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Description = "map planner route", Waypoints = Waypoints.ToArray() }],
+    };
+
+    public static ShotPlan? Example(string env) => env switch
+    {
+        "citylife" => ScenarioLibrary.CityLifeTour(),
+        "default" => new ShotPlan
+        {
+            Name = "Test field: lap of the road loop",
+            Targets = [new RecordTarget { Id = "car", Name = "red car", SubjectId = "red-car" }, new RecordTarget { Id = "farm", Name = "farmhouse", North = 150, East = -90, HeightM = 6 }],
+            EndAction = PlanEndAction.ReturnHome,
+            Segments =
+            [
+                new ShotSegment
+                {
+                    Preset = ShotPreset.Route, TransitionS = 0,
+                    Waypoints =
+                    [
+                        new Waypoint { North = 40, East = -40, HeightM = 25, LookAt = "car" },
+                        new Waypoint { North = 190, East = 10, HeightM = 35, LookAt = "car" },
+                        new Waypoint { North = 190, East = 170, HeightM = 35, LookAt = "car" },
+                        new Waypoint { North = 80, East = 60, HeightM = 40, LookAt = "farm", HoldS = 6, SpeedMps = 4 },
+                        new Waypoint { North = 20, East = 20, HeightM = 30 },
+                    ],
+                },
+            ],
+        },
+        _ => null,
+    };
+
+    private string MissionFile => Path.Combine(SandboxApp.RepoRoot, "missions", $"{EnvironmentId}.json");
+
+    private void Save()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(MissionFile)!);
+            File.WriteAllText(MissionFile, ShotPlanJson.Serialize(ToPlan()));
+            Toast($"Saved to missions/{EnvironmentId}.json");
+        }
+        catch (Exception ex) { Toast("Save failed: " + ex.Message); }
+    }
+
+    private void LoadFile()
+    {
+        try
+        {
+            if (!File.Exists(MissionFile)) { Toast($"No saved mission (missions/{EnvironmentId}.json)"); return; }
+            var plan = ShotPlanJson.Deserialize(File.ReadAllText(MissionFile));
+            Load(plan);
+            Toast($"Loaded missions/{EnvironmentId}.json");
+        }
+        catch (Exception ex) { Toast("Load failed: " + ex.Message); }
+    }
+
+    private Vec3 RouteStart()
+    {
+        var host = _app.Host;
+        double h = Waypoints.Count > 0 ? Waypoints[0].HeightM : 30;
+        return host.Airborne ? host.World.Truth.Position : new Vec3(0, 0, -System.Math.Min(h, 30));
+    }
+
+    /// <summary>Runs the pre-flight check now; true when the route has no errors.</summary>
+    public bool CheckNow() { _checkKey = ""; Recheck(); return Waypoints.Count > 0 && !HasErrors; }
+
+    private void Recheck()
+    {
+        var key = string.Join(";", Waypoints.Select(w => $"{w.North:F1},{w.East:F1},{w.HeightM},{w.SpeedMps},{w.HoldS},{w.LookAt}"))
+                  + "|" + string.Join(";", Targets.Select(t => t.Id)) + "|" + EndAction + "|" + (_app.Host.Airborne ? "air" : "ground");
+        if (key == _checkKey) return;
+        _checkKey = key;
+        var host = _app.Host;
+        var scene = host.Scene;
+        string? ObstacleAt(Vec3 p)
+        {
+            foreach (var o in scene.Obstacles)
+                if (o.Intersects(p, o.Kind == ObstacleKind.Tree ? 2.5 : 6)) return o.Label ?? (o.Kind == ObstacleKind.Tree ? "a tree" : $"a building ({o.Height:F0} m)");
+            return null;
+        }
+        _issues = Waypoints.Count == 0 ? new() : RoutePlanning.Check(Waypoints, Targets, host.FlightControlConfig.Site, host.FlightControlConfig.Limits, RouteStart(), ObstacleAt);
+        if (Waypoints.Count > 0)
+            foreach (var e in ShotPlanJson.Validate(ToPlan()))
+                _issues.Add(new RouteIssue(RouteIssueLevel.Error, -1, false, e));
+        _est = RoutePlanning.Estimate(Waypoints, host.FlightControlConfig.Limits, RouteStart(), EndAction);
+    }
+
+    // ==================================================================================================================
+    // frame
+    // ==================================================================================================================
+
+    /// <summary>Handles input and draws the whole map screen.</summary>
+    public void Frame(int w, int h)
+    {
+        var host = _app.Host;
+        View.Rect = new Rectangle(0, TopH, w - SideW, h - TopH - BottomH);
+        if (!_fitted) { View.FitScene(host.Scene, host.FlightControlConfig.Site); _fitted = true; }
+        if (Waypoints.Count == 0 && host.Laptop.ActivePlan is { } ap && ap.Segments.Any(s => s.Preset == ShotPreset.Route)) Load(ap);
+        Recheck();
+
+        Raylib.ClearBackground(Ui.Bg);
+        Keys();
+        CanvasInput();
+
+        MapRenderer.Begin(View);
+        MapRenderer.World(View, host.Scene, _app.AerialFor(host.Scene), Layers);
+        MapRenderer.Memory(View, host.FlightControlConfig.Site, host.FlightControlConfig.Limits, Layers, _hoverWorld);
+        DrawRoute();
+        MapRenderer.Live(View, host, _app.Trail, _app.TrackedId, Layers);
+        MapRenderer.End();
+        MapRenderer.ScaleAndNorth(View);
+        Legend();
+
+        TopBar(w);
+        Sidebar(w, h);
+        BottomBar(w, h);
+        if (Raylib.GetTime() < _toastUntil)
+        {
+            int tw = Ui.Measure(_toast, 15) + 30;
+            var r = new Rectangle(View.Rect.X + (View.Rect.Width - tw) / 2, View.Rect.Y + 14, tw, 32);
+            Ui.Box(r, new Color(24, 30, 42, 240));
+            Ui.Outline(r, Ui.Accent);
+            Ui.TextCentered(_toast, r, 15, Ui.Fg);
+        }
+    }
+
+    // ---- keyboard -----------------------------------------------------------------------------------------------
+
+    private void Keys()
+    {
+        bool ctrl = Raylib.IsKeyDown(KeyboardKey.LeftControl) || Raylib.IsKeyDown(KeyboardKey.RightControl);
+        bool P(KeyboardKey k) => Raylib.IsKeyPressed(k) || Raylib.IsKeyPressedRepeat(k);
+        if (ctrl)
+        {
+            if (P(KeyboardKey.Z) && _undo.Count > 0) Restore(_undo.Pop());
+            if (P(KeyboardKey.S)) Save();
+            if (P(KeyboardKey.O)) LoadFile();
+            return;
+        }
+        if (P(KeyboardKey.Q)) CurrentTool = Tool.Select;
+        if (P(KeyboardKey.W)) CurrentTool = Tool.Waypoint;
+        if (P(KeyboardKey.T)) CurrentTool = Tool.Target;
+        if (P(KeyboardKey.F)) FitRoute();
+        if (P(KeyboardKey.C)) View.Centre = _app.Host.World.Truth.Position.Horizontal;
+        if (P(KeyboardKey.Enter) || P(KeyboardKey.KpEnter)) Fly();
+        if (P(KeyboardKey.Delete) || P(KeyboardKey.Backspace)) DeleteSelected();
+        if (_sel >= 0 && _sel < Waypoints.Count)
+        {
+            var wp = Waypoints[_sel];
+            if (P(KeyboardKey.Up)) Edit(wp with { HeightM = System.Math.Min(115, wp.HeightM + 5) });
+            if (P(KeyboardKey.Down)) Edit(wp with { HeightM = System.Math.Max(5, wp.HeightM - 5) });
+            if (P(KeyboardKey.Right)) Edit(wp with { SpeedMps = System.Math.Min(12, wp.SpeedMps + 1) });
+            if (P(KeyboardKey.Left)) Edit(wp with { SpeedMps = System.Math.Max(1, wp.SpeedMps - 1) });
+        }
+    }
+
+    private void Edit(Waypoint w)
+    {
+        if (_sel < 0 || _sel >= Waypoints.Count || Waypoints[_sel] == w) return;
+        PushUndo();
+        Waypoints[_sel] = w;
+    }
+
+    private void DeleteSelected()
+    {
+        if (_sel >= 0 && _sel < Waypoints.Count)
+        {
+            PushUndo();
+            Waypoints.RemoveAt(_sel);
+            _sel = System.Math.Min(_sel, Waypoints.Count - 1);
+        }
+        else if (_selTarget is string id)
+        {
+            PushUndo();
+            Targets.RemoveAll(t => t.Id == id);
+            for (int i = 0; i < Waypoints.Count; i++) if (Waypoints[i].LookAt == id) Waypoints[i] = Waypoints[i] with { LookAt = null };
+            _selTarget = null;
+        }
+    }
+
+    private void FitRoute()
+    {
+        var pts = Waypoints.Select(w => new Vec2(w.North, w.East)).Concat(Targets.Where(t => t.SubjectId is null).Select(t => new Vec2(t.North, t.East))).Append(Vec2.Zero).ToList();
+        if (pts.Count < 2) { View.FitScene(_app.Host.Scene, _app.Host.FlightControlConfig.Site); return; }
+        View.Fit(new Vec2(pts.Min(p => p.X), pts.Min(p => p.Y)) - new Vec2(40, 40), new Vec2(pts.Max(p => p.X), pts.Max(p => p.Y)) + new Vec2(40, 40));
+    }
+
+    // ---- mouse on the canvas -----------------------------------------------------------------------------------
+
+    private Vector2 TargetScreen(RecordTarget t)
+    {
+        if (t.SubjectId is string id && _app.Host.World.Subjects.FirstOrDefault(s => s.Id == id) is { } s) return View.S(s.Position);
+        return View.S(new Vec2(t.North, t.East));
+    }
+
+    private int HitWaypoint(Vector2 m)
+    {
+        for (int i = Waypoints.Count - 1; i >= 0; i--)
+            if (Vector2.Distance(View.S(new Vec2(Waypoints[i].North, Waypoints[i].East)), m) < 13) return i;
+        return -1;
+    }
+
+    private RecordTarget? HitTarget(Vector2 m) => Targets.LastOrDefault(t => Vector2.Distance(TargetScreen(t), m) < 13);
+
+    private SimSubject? HitSubject(Vector2 m) => _app.Host.World.Subjects.FirstOrDefault(s => Vector2.Distance(View.S(s.Position), m) < 12);
+
+    private int HitLeg(Vector2 m)
+    {
+        for (int i = 1; i < Waypoints.Count; i++)
+        {
+            var a = View.S(new Vec2(Waypoints[i - 1].North, Waypoints[i - 1].East));
+            var b = View.S(new Vec2(Waypoints[i].North, Waypoints[i].East));
+            var ab = b - a;
+            float u = ab.LengthSquared() < 1 ? 0 : System.Math.Clamp(Vector2.Dot(m - a, ab) / ab.LengthSquared(), 0, 1);
+            if (u > 0.08f && u < 0.92f && Vector2.Distance(a + ab * u, m) < 7) return i;
+        }
+        return -1;
+    }
+
+    private Obstacle? BuildingAt(Vec2 p) => _app.Host.Scene.Obstacles.LastOrDefault(o => o.Kind == ObstacleKind.Building && new Polygon2 { Vertices = o.Footprint() }.Contains(p));
+
+    private void CanvasInput()
+    {
+        var m = Raylib.GetMousePosition();
+        bool over = View.Contains(m);
+        _hoverWorld = over ? View.W(m) : null;
+        if (over)
+        {
+            float wheel = Raylib.GetMouseWheelMove();
+            if (wheel != 0) View.ZoomAt(m, System.Math.Pow(1.18, wheel));
+            if (Raylib.IsMouseButtonDown(MouseButton.Right) || Raylib.IsMouseButtonDown(MouseButton.Middle)) View.Pan(Raylib.GetMouseDelta());
+        }
+
+        if (over && Raylib.IsMouseButtonPressed(MouseButton.Left))
+        {
+            _press = m;
+            _moved = false;
+            _pressSnapshot = Snapshot();
+            int wi = HitWaypoint(m);
+            var ti = HitTarget(m);
+            if (wi >= 0) { _sel = wi; _selTarget = null; _dragWp = wi; }
+            else if (ti is not null && CurrentTool != Tool.Waypoint) { _selTarget = ti.Id; _sel = -1; if (ti.SubjectId is null) _dragTarget = ti.Id; }
+            else
+            {
+                var world = View.W(m);
+                switch (CurrentTool)
+                {
+                    case Tool.Waypoint:
+                    {
+                        PushUndo();
+                        var prev = _sel >= 0 && _sel < Waypoints.Count ? Waypoints[_sel] : Waypoints.LastOrDefault();
+                        var wp = new Waypoint
+                        {
+                            North = System.Math.Round(world.X, 1), East = System.Math.Round(world.Y, 1),
+                            HeightM = prev?.HeightM ?? 30, SpeedMps = prev?.SpeedMps ?? 6, LookAt = prev?.LookAt,
+                        };
+                        int leg = HitLeg(m);
+                        if (leg > 0) { Waypoints.Insert(leg, wp); _sel = leg; }
+                        else { Waypoints.Add(wp); _sel = Waypoints.Count - 1; }
+                        _selTarget = null;
+                        _dragWp = _sel;
+                        break;
+                    }
+                    case Tool.Target:
+                        AddTargetAt(m, world);
+                        break;
+                    default:
+                        _panning = true;
+                        break;
+                }
+            }
+        }
+
+        if (Raylib.IsMouseButtonDown(MouseButton.Left) && Vector2.Distance(m, _press) > 3) _moved = true;
+        if (Raylib.IsMouseButtonDown(MouseButton.Left) && _moved)
+        {
+            var world = View.W(m);
+            if (_dragWp >= 0 && _dragWp < Waypoints.Count)
+            {
+                if (_pressSnapshot is { } s && !_undo.Contains(s)) { _undo.Push(s); _pressSnapshot = null; }
+                Waypoints[_dragWp] = Waypoints[_dragWp] with { North = System.Math.Round(world.X, 1), East = System.Math.Round(world.Y, 1) };
+            }
+            else if (_dragTarget is string id)
+            {
+                if (_pressSnapshot is { } s) { _undo.Push(s); _pressSnapshot = null; }
+                int k = Targets.FindIndex(t => t.Id == id);
+                if (k >= 0) Targets[k] = Targets[k] with { North = System.Math.Round(world.X, 1), East = System.Math.Round(world.Y, 1) };
+            }
+            else if (_panning) View.Pan(Raylib.GetMouseDelta());
+        }
+        if (Raylib.IsMouseButtonReleased(MouseButton.Left))
+        {
+            if (_panning && !_moved) { _sel = -1; _selTarget = null; }
+            _dragWp = -1; _dragTarget = null; _panning = false; _pressSnapshot = null;
+        }
+    }
+
+    private void AddTargetAt(Vector2 m, Vec2 world)
+    {
+        RecordTarget t;
+        if (HitSubject(m) is { } subj)
+        {
+            var existing = Targets.FirstOrDefault(x => x.SubjectId == subj.Id);
+            if (existing is not null) { _selTarget = existing.Id; _sel = -1; return; }
+            t = new RecordTarget { Id = UniqueId(subj.Id), Name = subj.DisplayName, SubjectId = subj.Id };
+        }
+        else if (BuildingAt(world) is { } b)
+        {
+            double hgt = System.Math.Round(System.Math.Min(b.Height * 0.85, 140));
+            t = new RecordTarget { Id = UniqueId(b.Label is null ? "building" : b.Name), Name = b.Label ?? $"building ({b.Height:F0} m)", North = System.Math.Round(world.X, 1), East = System.Math.Round(world.Y, 1), HeightM = hgt };
+        }
+        else t = new RecordTarget { Id = UniqueId("point"), Name = $"point {Targets.Count(x => x.SubjectId is null) + 1}", North = System.Math.Round(world.X, 1), East = System.Math.Round(world.Y, 1), HeightM = 1.5 };
+        PushUndo();
+        Targets.Add(t);
+        _selTarget = t.Id;
+        // handy: the selected waypoint starts filming the new target if it was filming nothing
+        if (_sel >= 0 && _sel < Waypoints.Count && Waypoints[_sel].LookAt is null) Waypoints[_sel] = Waypoints[_sel] with { LookAt = t.Id };
+        _sel = -1;
+        Toast($"Target added: {t.Name}. Assign it to waypoints in the sidebar.");
+    }
+
+    private string UniqueId(string baseId)
+    {
+        string id = baseId; int n = 2;
+        while (Targets.Any(t => t.Id == id)) id = $"{baseId}-{n++}";
+        return id;
+    }
+
+    // ---- route drawing -------------------------------------------------------------------------------------------
+
+    private void DrawRoute()
+    {
+        var host = _app.Host;
+        var running = host.Laptop.Shot is { } sh && sh.CurrentSegment?.Preset == ShotPreset.Route ? sh : null;
+        var errorWps = _issues.Where(i => i.Level == RouteIssueLevel.Error && !i.IsLeg).Select(i => i.Waypoint).ToHashSet();
+        var errorLegs = _issues.Where(i => i.Level == RouteIssueLevel.Error && i.IsLeg).Select(i => i.Waypoint).ToHashSet();
+
+        // look-at lines
+        for (int i = 0; i < Waypoints.Count; i++)
+        {
+            if (Waypoints[i].LookAt is not string id || Targets.FirstOrDefault(t => t.Id == id) is not { } t) continue;
+            float alpha = i == _sel ? 0.8f : 0.22f;
+            MapRenderer.Dashed(View.S(new Vec2(Waypoints[i].North, Waypoints[i].East)), TargetScreen(t), 1.5f, Ui.A(Ui.Magenta, alpha), 5);
+        }
+        if (Waypoints.Count > 0)
+        {
+            var start = View.S(RouteStart());
+            MapRenderer.Dashed(start, View.S(new Vec2(Waypoints[0].North, Waypoints[0].East)), 2, new Color(170, 200, 255, 150), 6);
+        }
+        for (int i = 1; i < Waypoints.Count; i++)
+        {
+            var a = View.S(new Vec2(Waypoints[i - 1].North, Waypoints[i - 1].East));
+            var b = View.S(new Vec2(Waypoints[i].North, Waypoints[i].East));
+            bool bad = errorLegs.Contains(i);
+            bool active = running is not null && running.WaypointIndex == i;
+            var c = bad ? Ui.Bad : active ? Ui.Good : new Color(92, 172, 255, 255);
+            Raylib.DrawLineEx(a, b, 6, new Color(0, 0, 0, 90));
+            Raylib.DrawLineEx(a, b, bad ? 3 : 3.5f, c);
+            // direction chevron and leg label
+            var mid = (a + b) / 2; var dir = Vector2.Normalize(b - a); var nrm = new Vector2(-dir.Y, dir.X);
+            if (Vector2.Distance(a, b) > 40)
+            {
+                Raylib.DrawTriangle(mid + dir * 7, mid - dir * 5 - nrm * 6, mid - dir * 5 + nrm * 6, c);
+                Raylib.DrawTriangle(mid + dir * 7, mid - dir * 5 + nrm * 6, mid - dir * 5 - nrm * 6, c);
+            }
+            if (Vector2.Distance(a, b) > 120 && Layers.Labels)
+            {
+                double len = (new Vec2(Waypoints[i].North, Waypoints[i].East) - new Vec2(Waypoints[i - 1].North, Waypoints[i - 1].East)).Length;
+                string s = $"{len:F0} m  {Waypoints[i].SpeedMps:F0} m/s";
+                var p = mid + nrm * 14;
+                Ui.Text(s, p.X - Ui.Measure(s, 11) / 2f + 1, p.Y - 6, 11, new Color(0, 0, 0, 200));
+                Ui.Text(s, p.X - Ui.Measure(s, 11) / 2f, p.Y - 7, 11, new Color(200, 220, 255, 230));
+            }
+        }
+        // targets
+        foreach (var t in Targets)
+        {
+            var p = TargetScreen(t);
+            bool sel = t.Id == _selTarget;
+            if (t.SubjectId is null)
+            {
+                float s = sel ? 11 : 9;
+                Raylib.DrawTriangle(p + new Vector2(0, -s), p + new Vector2(-s, 0), p + new Vector2(0, s), Ui.Magenta);
+                Raylib.DrawTriangle(p + new Vector2(0, -s), p + new Vector2(0, s), p + new Vector2(s, 0), Ui.Magenta);
+                Raylib.DrawCircleV(p, 2.5f, Color.White);
+            }
+            else Raylib.DrawRing(p, 15, sel ? 19 : 17.5f, 0, 360, 32, Ui.Magenta);
+            if (sel) Raylib.DrawCircleLinesV(p, 22, Color.White);
+            string label = t.Name ?? t.Id;
+            Ui.Text(label, p.X + 14, p.Y - 20, 12, new Color(0, 0, 0, 200));
+            Ui.Text(label, p.X + 13, p.Y - 21, 12, new Color(250, 190, 245, 255));
+        }
+        // waypoints
+        for (int i = 0; i < Waypoints.Count; i++)
+        {
+            var w = Waypoints[i];
+            var p = View.S(new Vec2(w.North, w.East));
+            bool sel = i == _sel, bad = errorWps.Contains(i);
+            bool active = running is not null && running.WaypointIndex == i;
+            if (active) Raylib.DrawRing(p, 16, 18 + 3 * MathF.Sin((float)Raylib.GetTime() * 6), 0, 360, 32, Ui.Good);
+            var fill = bad ? Ui.Bad : sel ? new Color(255, 255, 255, 255) : new Color(40, 116, 214, 255);
+            Raylib.DrawCircleV(p, 12, new Color(0, 0, 0, 110));
+            Raylib.DrawCircleV(p, 11, fill);
+            Raylib.DrawRing(p, 10, 12, 0, 360, 32, sel ? Ui.Accent : Color.White);
+            Ui.TextCentered((i + 1).ToString(), new Rectangle(p.X - 11, p.Y - 11, 22, 22), 13, sel ? new Color(20, 30, 50, 255) : Color.White);
+            if (Layers.Labels)
+            {
+                string tag = $"{w.HeightM:F0} m" + (w.HoldS > 0 ? $" · hold {w.HoldS:F0} s" : "") + (w.Record ? "" : " · no rec");
+                Ui.Text(tag, p.X + 15, p.Y + 3, 11, new Color(0, 0, 0, 200));
+                Ui.Text(tag, p.X + 14, p.Y + 2, 11, new Color(210, 226, 255, 255));
+            }
+        }
+    }
+
+    private void Legend()
+    {
+        var r = new Rectangle(View.Rect.X + View.Rect.Width - 236, View.Rect.Y + View.Rect.Height - 128, 224, 116);
+        Ui.Box(r, new Color(12, 14, 19, 215));
+        int x = (int)r.X + 12, y = (int)r.Y + 10;
+        Ui.Text("DRONE MEMORY", x, y, 11, Ui.Faint); y += 18;
+        void Row(Color c, string s, bool dashed = false)
+        {
+            if (dashed) MapRenderer.Dashed(new Vector2(x, y + 7), new Vector2(x + 22, y + 7), 2.5f, c, 5);
+            else { Raylib.DrawRectangle(x, y + 1, 22, 12, Ui.A(c, 0.3f)); Raylib.DrawRectangleLines(x, y + 1, 22, 12, c); }
+            Ui.Text(s, x + 30, y, 12, Ui.Dim); y += 18;
+        }
+        Row(new Color(90, 170, 255, 255), "operating area", true);
+        Row(MapRenderer.ZoneRed, "no-fly zone");
+        Row(MapRenderer.ZoneOrange, "no-fly below a height");
+        Row(new Color(255, 255, 255, 160), "VLOS limit around the pilot", true);
+        Ui.Text("Buildings: map only, no obstacle sensing", x, y + 1, 11, Ui.Faint);
+    }
+
+    // ---- chrome ----------------------------------------------------------------------------------------------------
+
+    private void TopBar(int w)
+    {
+        var host = _app.Host;
+        Raylib.DrawRectangle(0, 0, w, TopH, Ui.Panel);
+        Raylib.DrawLine(0, TopH, w, TopH, Ui.Line);
+        Ui.Text("MAP", 18, 10, 20, Ui.Fg);
+        Ui.Text(host.Scene.Title, 18, 32, 12, Ui.Dim);
+        int x = 190;
+        int tool = Ui.Segmented(new Rectangle(x, 11, 330, 32), ["Select  Q", "Waypoint  W", "Target  T"], (int)CurrentTool, 14);
+        CurrentTool = (Tool)tool;
+        x += 350;
+        Layers.Aerial = Ui.Toggle(new Rectangle(x, 14, 86, 26), "Aerial", Layers.Aerial && _app.AerialFor(host.Scene) is not null, _app.AerialFor(host.Scene) is not null); x += 92;
+        Layers.Zones = Ui.Toggle(new Rectangle(x, 14, 76, 26), "Zones", Layers.Zones); x += 82;
+        Layers.Buildings = Ui.Toggle(new Rectangle(x, 14, 96, 26), "Buildings", Layers.Buildings); x += 102;
+        Layers.People = Ui.Toggle(new Rectangle(x, 14, 82, 26), "People", Layers.People); x += 88;
+        Layers.Labels = Ui.Toggle(new Rectangle(x, 14, 78, 26), "Labels", Layers.Labels); x += 92;
+
+        string mode = host.Fbw.Mode.ToString().ToUpperInvariant();
+        int mx = w - SideW - 8 - Ui.Measure(mode, 13) - 14 - 140;
+        if (mx > x) Ui.Chip(mode, mx, 18, SandboxApp.ModeColor(host.Fbw.Mode), 13);
+        if (mx > x) Ui.Text($"t {host.Time:F0} s{(_app.Paused ? "  PAUSED" : "")}", mx + Ui.Measure(mode, 13) + 24, 19, 13, Ui.Dim);
+        if (Ui.Button(new Rectangle(w - 180, 11, 166, 32), "3D VIEW   Tab", Ui.Style.Normal)) _app.CloseMap();
+    }
+
+    private void BottomBar(int w, int h)
+    {
+        var host = _app.Host;
+        Raylib.DrawRectangle(0, h - BottomH, w - SideW, BottomH, Ui.Panel);
+        Raylib.DrawLine(0, h - BottomH, w - SideW, h - BottomH, Ui.Line);
+        int y = h - BottomH + 8;
+        if (_hoverWorld is Vec2 p)
+        {
+            string pos = $"N {p.X:F0}  E {p.Y:F0} m";
+            if (host.FlightControlConfig.Site.Origin is { } geo)
+            {
+                var g = geo.ToGeo(p.ToVec3(0));
+                pos += $"   {g.LatitudeDeg:F5}, {g.LongitudeDeg:F5}";
+            }
+            Ui.Text(pos, 14, y, 13, Ui.Dim);
+            var what = new List<string>();
+            if (BuildingAt(p) is { } b) what.Add($"{b.Label ?? "building"} · {b.Height:F0} m");
+            var e = host.FlightControlConfig.Site.Geofence;
+            foreach (var z in e.NoFlyZones) if (z.HorizontalClearance(p) < 0) what.Add($"no-fly: {z.Name}");
+            if (e.KeepIn is Polygon2 k && !k.Contains(p)) what.Add("outside the operating area");
+            if (what.Count > 0) Ui.Text(Ui.Clip(string.Join("   |   ", what), (int)View.Rect.Width - 560, 13), 330, y, 13, Ui.Fg);
+        }
+        string hint = CurrentTool switch
+        {
+            Tool.Waypoint => "click: add waypoint · click a leg: insert · drag: move · Del: delete",
+            Tool.Target => "click a car/person: track it · click a building or the ground: fixed target",
+            _ => "click: select · drag: pan · wheel: zoom · F: fit route · C: centre drone",
+        };
+        int hw = Ui.Measure(hint, 12);
+        Ui.Text(hint, w - SideW - hw - 14, y + 1, 12, Ui.Faint);
+    }
+
+    private void Sidebar(int w, int h)
+    {
+        var host = _app.Host;
+        int x0 = w - SideW, x = x0 + 18, cw = SideW - 36;
+        Raylib.DrawRectangle(x0, TopH, SideW, h - TopH, Ui.Panel);
+        Raylib.DrawLine(x0, TopH, x0, h, Ui.Line);
+        int y = TopH + 14;
+
+        // ---- header ----
+        Ui.Text("Mission", x, y, 20, Ui.Fg);
+        int errors = _issues.Count(i => i.Level == RouteIssueLevel.Error), warnings = _issues.Count - errors;
+        var (chip, cc) = Waypoints.Count == 0 ? ("EMPTY", Ui.Faint) : errors > 0 ? ($"{errors} ERROR{(errors > 1 ? "S" : "")}", Ui.Bad) : warnings > 0 ? ("READY · CHECK WARNINGS", Ui.Warn) : ("READY", Ui.Good);
+        Ui.Chip(chip, x0 + SideW - 18 - Ui.Measure(chip, 12) - 14, y + 4, cc);
+        y += 36;
+
+        // ---- route list ----
+        Ui.SectionTitle($"Route · {Waypoints.Count} waypoint{(Waypoints.Count == 1 ? "" : "s")}", x, y, x + cw); y += 20;
+        const int rowH = 24, rows = 6;
+        if (Waypoints.Count == 0)
+        {
+            y += Ui.Wrapped("Pick the Waypoint tool (W) and click on the map. Click on a leg to insert a waypoint, drag to move it. Load the example to see a finished mission.", x, y, cw, 13, Ui.Dim) + 6;
+        }
+        else
+        {
+            var listR = new Rectangle(x, y, cw, rows * rowH);
+            if (Ui.Hover(listR)) _listScroll = System.Math.Clamp(_listScroll - (int)Raylib.GetMouseWheelMove(), 0, System.Math.Max(0, Waypoints.Count - rows));
+            _listScroll = System.Math.Clamp(_listScroll, 0, System.Math.Max(0, Waypoints.Count - rows));
+            var bad = _issues.Where(i => i.Level == RouteIssueLevel.Error).Select(i => i.Waypoint).ToHashSet();
+            for (int k = 0; k < rows && k + _listScroll < Waypoints.Count; k++)
+            {
+                int i = k + _listScroll;
+                var wp = Waypoints[i];
+                var r = new Rectangle(x, y + k * rowH, cw, rowH - 2);
+                bool sel = i == _sel;
+                if (sel) Ui.Box(r, new Color(40, 72, 118, 255), 0.3f);
+                else if (Ui.Hover(r)) Ui.Box(r, new Color(34, 40, 54, 255), 0.3f);
+                if (Ui.Clicked(r)) { _sel = i; _selTarget = null; }
+                Raylib.DrawCircleV(new Vector2(r.X + 12, r.Y + 11), 9, bad.Contains(i) ? Ui.Bad : new Color(40, 116, 214, 255));
+                Ui.TextCentered((i + 1).ToString(), new Rectangle(r.X + 3, r.Y + 2, 18, 18), 11, Color.White);
+                Ui.Text($"{wp.HeightM:F0} m", r.X + 30, r.Y + 4, 13, Ui.Fg);
+                Ui.Text($"{wp.SpeedMps:F0} m/s", r.X + 82, r.Y + 4, 13, Ui.Dim);
+                Ui.Text(wp.HoldS > 0 ? $"hold {wp.HoldS:F0}s" : "", r.X + 140, r.Y + 4, 13, Ui.Dim);
+                string look = wp.LookAt is string id ? "→ " + (Targets.FirstOrDefault(t => t.Id == id)?.Name ?? id) : "→ ahead";
+                Ui.Text(Ui.Clip(look, (int)cw - 214, 13), r.X + 210, r.Y + 4, 13, wp.LookAt is null ? Ui.Faint : new Color(250, 190, 245, 255));
+            }
+            if (Waypoints.Count > rows) Ui.Text($"{_listScroll + 1}-{System.Math.Min(Waypoints.Count, _listScroll + rows)} of {Waypoints.Count} (scroll)", x, y + rows * rowH, 11, Ui.Faint);
+            y += System.Math.Min(rows, Waypoints.Count) * rowH + (Waypoints.Count > rows ? 16 : 4);
+        }
+        y += 6;
+
+        // ---- selection editor ----
+        if (_sel >= 0 && _sel < Waypoints.Count)
+        {
+            var wp = Waypoints[_sel];
+            Ui.SectionTitle($"Waypoint {_sel + 1}", x, y, x + cw); y += 20;
+            double hgt = Ui.Stepper(new Rectangle(x, y, cw, 26), "Height above ground", wp.HeightM, 5, 5, System.Math.Min(115, host.FlightControlConfig.Limits.MaxAltitudeAgl), "{0:F0} m"); y += 30;
+            double spd = Ui.Stepper(new Rectangle(x, y, cw, 26), "Speed on the leg", wp.SpeedMps, 1, 1, host.FlightControlConfig.Limits.MaxHorizontalSpeed, "{0:F0} m/s"); y += 30;
+            double hold = Ui.Stepper(new Rectangle(x, y, cw, 26), "Hover when reached", wp.HoldS, 5, 0, 120, "{0:F0} s"); y += 30;
+            Ui.Text("Camera", x, y + 6, 14, Ui.Dim);
+            var options = new List<string?> { null };
+            options.AddRange(Targets.Select(t => t.Id));
+            int cur = System.Math.Max(0, options.IndexOf(wp.LookAt));
+            float bx = x + cw - 220;
+            if (Ui.Button(new Rectangle(bx, y, 30, 26), "<", Ui.Style.Normal, true, 15)) cur = (cur + options.Count - 1) % options.Count;
+            string name = options[cur] is string sid ? Targets.First(t => t.Id == sid).Name ?? sid : "look ahead";
+            Ui.TextCentered(Ui.Clip(name, 150, 14), new Rectangle(bx + 30, y, 160, 26), 14, options[cur] is null ? Ui.Dim : new Color(250, 190, 245, 255));
+            if (Ui.Button(new Rectangle(bx + 190, y, 30, 26), ">", Ui.Style.Normal, true, 15)) cur = (cur + 1) % options.Count;
+            y += 32;
+            bool rec = Ui.Toggle(new Rectangle(x, y, 150, 26), "Record this leg", wp.Record);
+            if (Ui.Button(new Rectangle(x + cw - 110, y, 110, 26), "Delete", Ui.Style.Ghost, true, 13)) { DeleteSelected(); }
+            else Edit(wp with { HeightM = hgt, SpeedMps = spd, HoldS = hold, LookAt = options[cur], Record = rec });
+            y += 36;
+        }
+        else if (_selTarget is string tid && Targets.FirstOrDefault(t => t.Id == tid) is { } tg)
+        {
+            Ui.SectionTitle("Target", x, y, x + cw); y += 20;
+            Ui.Text(tg.Name ?? tg.Id, x, y, 16, new Color(250, 190, 245, 255)); y += 22;
+            Ui.Text(tg.SubjectId is null ? $"fixed point · N {tg.North:F0} E {tg.East:F0}" : $"tracked subject '{tg.SubjectId}' (the laptop's tracker follows it)", x, y, 13, Ui.Dim); y += 22;
+            if (tg.SubjectId is null)
+            {
+                double hh = Ui.Stepper(new Rectangle(x, y, cw, 26), "Aim height", tg.HeightM, 5, 0, 250, "{0:F0} m");
+                if (hh != tg.HeightM) { PushUndo(); Targets[Targets.IndexOf(tg)] = tg with { HeightM = hh }; }
+                y += 30;
+            }
+            var used = Waypoints.Select((wpt, i) => (wpt, i)).Where(p => p.wpt.LookAt == tid).Select(p => (p.i + 1).ToString()).ToList();
+            Ui.Text(used.Count > 0 ? $"filmed from waypoint {string.Join(", ", used)}" : "not used yet: pick it as Camera on a waypoint", x, y, 13, used.Count > 0 ? Ui.Fg : Ui.Warn);
+            if (Ui.Button(new Rectangle(x + cw - 110, y - 4, 110, 26), "Delete", Ui.Style.Ghost, true, 13)) DeleteSelected();
+            y += 34;
+        }
+
+        // ---- targets ----
+        Ui.SectionTitle($"Targets to record · {Targets.Count}", x, y, x + cw); y += 20;
+        if (Targets.Count == 0) { y += Ui.Wrapped("Target tool (T): click a car or a person to track it, or a building or the ground for a fixed point.", x, y, cw, 13, Ui.Dim) + 4; }
+        foreach (var t in Targets.Take(5))
+        {
+            var r = new Rectangle(x, y, cw, 22);
+            if (t.Id == _selTarget) Ui.Box(r, new Color(70, 40, 76, 255), 0.3f);
+            else if (Ui.Hover(r)) Ui.Box(r, new Color(34, 40, 54, 255), 0.3f);
+            if (Ui.Clicked(r)) { _selTarget = t.Id; _sel = -1; }
+            var ic = new Vector2(x + 11, y + 11);
+            if (t.SubjectId is null) { Raylib.DrawTriangle(ic + new Vector2(0, -6), ic + new Vector2(-6, 0), ic + new Vector2(0, 6), Ui.Magenta); Raylib.DrawTriangle(ic + new Vector2(0, -6), ic + new Vector2(0, 6), ic + new Vector2(6, 0), Ui.Magenta); }
+            else Raylib.DrawRing(ic, 4, 6.5f, 0, 360, 20, Ui.Magenta);
+            Ui.Text(Ui.Clip(t.Name ?? t.Id, 200, 13), x + 24, y + 3, 13, Ui.Fg);
+            double sec = _app.RecordedS.GetValueOrDefault(t.Id);
+            Ui.Text(sec > 0 ? $"in frame {sec:F0} s" : t.SubjectId is null ? $"{t.HeightM:F0} m" : "tracked", x + cw - 96, y + 3, 12, sec > 0 ? Ui.Good : Ui.Faint);
+            y += 24;
+        }
+        if (Targets.Count > 5) { Ui.Text($"+{Targets.Count - 5} more", x, y, 12, Ui.Faint); y += 16; }
+        y += 6;
+
+        // ---- checks ----
+        Ui.SectionTitle("Pre-flight check", x, y, x + cw); y += 20;
+        if (Waypoints.Count == 0) { Ui.Text("-", x, y, 13, Ui.Faint); y += 20; }
+        else if (_issues.Count == 0)
+        {
+            int nz = host.FlightControlConfig.Site.Geofence.NoFlyZones.Length;
+            y += Ui.Wrapped($"Route inside the operating area and the VLOS ring, under {host.FlightControlConfig.Limits.MaxAltitudeAgl:F0} m, clear of all {nz} no-fly zones and of the buildings on the map.", x + 14, y, cw - 14, 13, Ui.Good);
+            Raylib.DrawCircle(x + 4, y - 30, 4, Ui.Good);
+        }
+        else
+        {
+            int shown = 0;
+            foreach (var i in _issues.OrderBy(i => i.Level))
+            {
+                if (shown == 4 || y > h - 240) { Ui.Text($"+{_issues.Count - shown} more", x + 14, y, 12, Ui.Faint); y += 16; break; }
+                var c = i.Level == RouteIssueLevel.Error ? Ui.Bad : Ui.Warn;
+                Raylib.DrawCircle(x + 4, y + 8, 4, c);
+                y += Ui.Wrapped(i.Message, x + 14, y, cw - 14, 13, c, 2);
+                shown++;
+            }
+        }
+        y += 8;
+
+        // ---- estimate and end action ----
+        if (Waypoints.Count > 0)
+        {
+            var e = _est;
+            string dur = e.DurationS >= 60 ? $"{(int)(e.DurationS / 60)} min {e.DurationS % 60:00} s" : $"{e.DurationS:F0} s";
+            Ui.Text($"{(e.DistanceM >= 1000 ? $"{e.DistanceM / 1000:F2} km" : $"{e.DistanceM:F0} m")}   ·   {dur}   ·   ~{e.BatteryFraction * 100:F0} % battery", x, y, 14, e.BatteryFraction > 0.6 ? Ui.Warn : Ui.Fg);
+            y += 24;
+        }
+        Ui.Text("At the end", x, y + 6, 14, Ui.Dim);
+        int end = Ui.Segmented(new Rectangle(x + 90, y, cw - 90, 28), ["Hold", "Return home", "Land"], (int)EndAction, 13);
+        if (end != (int)EndAction) { PushUndo(); EndAction = (PlanEndAction)end; }
+
+        // ---- actions (anchored to the bottom) ----
+        int by = h - 104;
+        var shot = host.Laptop.Shot;
+        bool running = shot is not null && host.Laptop.ActivePlan?.Segments.Any(s => s.Preset == ShotPreset.Route) == true;
+        if (running || _app.LaunchPending)
+        {
+            Ui.Box(new Rectangle(x, by - 34, cw, 28), new Color(30, 60, 40, 255), 0.3f);
+            Ui.Text(Ui.Clip(_app.LaunchPending ? _app.LaunchStatus : "flying: " + host.Laptop.ShotStatus, cw - 16, 13), x + 8, by - 28, 13, Ui.Good);
+            if (Ui.Button(new Rectangle(x, by, cw / 2 - 4, 40), "STOP  (hold)", Ui.Style.Normal, true, 15)) _app.StopMission();
+            if (Ui.Button(new Rectangle(x + cw / 2 + 4, by, cw / 2 - 4, 40), "FORCE LAND", Ui.Style.Danger, true, 15)) _app.ForceLandPublic();
+        }
+        else
+        {
+            bool can = Waypoints.Count > 0 && errors == 0 && _app.Bridge is null;
+            if (Ui.Button(new Rectangle(x, by, cw, 40), can ? "FLY MISSION   Enter" : Waypoints.Count == 0 ? "ADD WAYPOINTS TO FLY" : _app.Bridge is not null ? "EXTERNAL AI MODE" : "FIX THE ERRORS TO FLY", Ui.Style.Primary, can, 16)) Fly();
+        }
+        by += 50;
+        float bw = (cw - 3 * 8) / 4f;
+        if (Ui.Button(new Rectangle(x, by, bw, 30), "Undo", Ui.Style.Normal, _undo.Count > 0, 13)) Restore(_undo.Pop());
+        if (Ui.Button(new Rectangle(x + (bw + 8), by, bw, 30), "Save", Ui.Style.Normal, Waypoints.Count > 0, 13)) Save();
+        if (Ui.Button(new Rectangle(x + 2 * (bw + 8), by, bw, 30), "Load", Ui.Style.Normal, true, 13)) LoadFile();
+        if (Waypoints.Count == 0 && Example(EnvironmentId) is { } ex)
+        {
+            if (Ui.Button(new Rectangle(x + 3 * (bw + 8), by, bw, 30), "Example", Ui.Style.Normal, true, 13)) { Load(ex); FitRoute(); Toast("Example mission loaded: press FLY MISSION"); }
+        }
+        else if (Ui.Button(new Rectangle(x + 3 * (bw + 8), by, bw, 30), "Clear", Ui.Style.Normal, Waypoints.Count + Targets.Count > 0, 13)) Clear();
+    }
+
+    private void Fly()
+    {
+        Recheck();
+        if (Waypoints.Count == 0) { Toast("Add waypoints first"); return; }
+        if (HasErrors) { Toast("Fix the errors in the pre-flight check first"); return; }
+        _app.LaunchMission(ToPlan());
+    }
+}

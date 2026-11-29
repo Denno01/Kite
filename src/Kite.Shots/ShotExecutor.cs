@@ -30,6 +30,9 @@ public sealed class ShotExecutor
     private Vec3 _transitionFrom;
     private bool _started;
     private double _moveStart = double.NaN;
+    private int _wp;
+    private double _wpArrivedAt = double.NaN;
+    private bool _routeDone;
 
     public ShotExecutor(ShotPlan plan, OperationalLimits limits, CameraSpec camera)
     {
@@ -52,6 +55,31 @@ public sealed class ShotExecutor
     /// <summary>True after the search time ran out: holding and waiting for the subject to be detected again.</summary>
     public bool WaitingForSubject { get; private set; }
     public bool IsPaused => !double.IsNaN(_pausedAt);
+
+    /// <summary>Route segments: index of the waypoint being flown to (0-based).</summary>
+    public int WaypointIndex => _wp;
+    /// <summary>Route segments: the target the camera should keep in frame now, if any.</summary>
+    public RecordTarget? ActiveTarget
+    {
+        get
+        {
+            var seg = CurrentSegment;
+            if (IsFinished || seg?.Preset != ShotPreset.Route || seg.Waypoints is not { } w || _wp >= w.Length) return null;
+            return w[_wp].LookAt is string id ? _plan.Targets?.FirstOrDefault(t => t.Id == id) : null;
+        }
+    }
+    /// <summary>Subject the tracker should follow now: the route's current subject target, else the plan's subject.</summary>
+    public string? ActiveSubjectId => CurrentSegment?.Preset == ShotPreset.Route ? ActiveTarget?.SubjectId : _plan.SubjectId;
+    /// <summary>True while the current route leg has recording enabled (and the plan is running).</summary>
+    public bool Recording => !IsFinished && !IsPaused && CurrentSegment is { Preset: ShotPreset.Route, Waypoints: { } w } && _wp < w.Length && w[_wp].Record;
+
+    /// <summary>Forgets the subject estimate (the tracker switched to another subject).</summary>
+    public void ResetSubject()
+    {
+        _fTime = double.NaN;
+        _subject = _subjectVel = null;
+        _lastSeen = double.NegativeInfinity;
+    }
 
     /// <summary>
     /// The drone left Shot mode (failsafe, pilot, operator): stop producing objectives and freeze the shot's clocks.
@@ -146,8 +174,11 @@ public sealed class ShotExecutor
         double segClockStart = seg.Preset is ShotPreset.Dolly or ShotPreset.Reveal
             ? (double.IsNaN(_moveStart) || !_segInitialised ? double.PositiveInfinity : _moveStart)
             : _segStart;
-        if (seg.DurationS > 0 && time - segClockStart >= seg.DurationS)
+        if ((seg.DurationS > 0 && time - segClockStart >= seg.DurationS) || _routeDone)
         {
+            _routeDone = false;
+            _wp = 0;
+            _wpArrivedAt = double.NaN;
             SegmentIndex++;
             if (SegmentIndex >= _plan.Segments.Length)
             {
@@ -168,7 +199,7 @@ public sealed class ShotExecutor
         Observe(time, track);
         double sinceSeen = time - _lastSeen;
         double search = System.Math.Max(0, p.LostSearchS);
-        bool needsSubject = seg.Preset != ShotPreset.Hold;
+        bool needsSubject = seg.Preset is not (ShotPreset.Hold or ShotPreset.Route);
         Searching = needsSubject && !double.IsNaN(_fTime) && sinceSeen > SubjectLostAfterS && sinceSeen <= SubjectLostAfterS + search;
         WaitingForSubject = needsSubject && (double.IsNaN(_fTime) || sinceSeen > SubjectLostAfterS + search);
         if (!double.IsNaN(_fTime))
@@ -209,6 +240,8 @@ public sealed class ShotExecutor
         double tMove = double.IsNaN(_moveStart) ? 0 : time - _moveStart;
 
         Vec3 pos, vel3;
+        double speedLimit = p.MaxSpeedMps;
+        Vec3? subjectForEnvelope = subj;
         GimbalTarget gimbal = GimbalTarget.Aim(subj + new Vec3(0, 0, -1), p.FrameOffsetX, p.FrameOffsetY);
         var heading = HeadingTarget.Towards(subj);
         switch (seg.Preset)
@@ -262,6 +295,56 @@ public sealed class ShotExecutor
                 Status = double.IsNaN(_moveStart) ? "moving to the start of the reveal" : $"reveal {u * 100:F0}%";
                 break;
             }
+            case ShotPreset.Route when seg.Waypoints is { Length: > 0 } wps:
+            {
+                if (_wp >= wps.Length) _wp = wps.Length - 1;
+                var w = wps[_wp];
+                var target = RoutePlanning.Pos(w);
+                double dH = (target - drone).HorizontalLength;
+                if (double.IsNaN(_wpArrivedAt) && dH < 2.5 && System.Math.Abs(target.Z - drone.Z) < 2.0) _wpArrivedAt = time;
+                if (!double.IsNaN(_wpArrivedAt) && time - _wpArrivedAt >= w.HoldS)
+                {
+                    if (_wp + 1 < wps.Length)
+                    {
+                        _wp++;
+                        _wpArrivedAt = double.NaN;
+                        w = wps[_wp];
+                        target = RoutePlanning.Pos(w);
+                        dH = (target - drone).HorizontalLength;
+                    }
+                    else _routeDone = true;
+                }
+                pos = target;
+                vel3 = Vec3.Zero;
+                speedLimit = w.SpeedMps;
+                subjectForEnvelope = null;
+
+                var look = ActiveTarget;
+                if (look is { SubjectId: not null } && _subject is Vec3 sp)
+                {
+                    heading = HeadingTarget.Towards(sp);
+                    gimbal = GimbalTarget.Aim(sp + new Vec3(0, 0, -1));
+                    subjectForEnvelope = sp;
+                }
+                else if (look is { SubjectId: null })
+                {
+                    var poi = new Vec3(look.North, look.East, -look.HeightM);
+                    heading = HeadingTarget.Towards(poi);
+                    gimbal = GimbalTarget.Aim(poi);
+                }
+                else
+                {
+                    // no target: look where we are going, camera slightly down
+                    heading = dH > 4 ? HeadingTarget.Towards(target) : HeadingTarget.Hold;
+                    gimbal = GimbalTarget.Angles(-15 * MathUtil.Deg2Rad, 0);
+                }
+                bool holding = !double.IsNaN(_wpArrivedAt);
+                string what = look is null ? "" : $", filming {look.Name ?? look.Id}";
+                Status = _routeDone ? "route complete"
+                    : holding ? $"WP {_wp + 1}/{wps.Length} reached, holding {System.Math.Max(0, w.HoldS - (time - _wpArrivedAt)):F0} s{what}"
+                    : $"to WP {_wp + 1}/{wps.Length}: {dH:F0} m{what}";
+                break;
+            }
             default:
                 pos = _segStartDrone;
                 vel3 = Vec3.Zero;
@@ -269,7 +352,7 @@ public sealed class ShotExecutor
                 break;
         }
 
-        if (seg.TransitionS > 0 && tSeg < seg.TransitionS && SegmentIndex > 0 && seg.Preset is not (ShotPreset.Dolly or ShotPreset.Reveal))
+        if (seg.TransitionS > 0 && tSeg < seg.TransitionS && SegmentIndex > 0 && seg.Preset is not (ShotPreset.Dolly or ShotPreset.Reveal or ShotPreset.Route))
         {
             double w = MathUtil.Clamp01(tSeg / seg.TransitionS);
             w = w * w * (3 - 2 * w);
@@ -285,8 +368,8 @@ public sealed class ShotExecutor
             Velocity = vel3,
             Heading = heading,
             Gimbal = gimbal,
-            SubjectPosition = subj,
-            SpeedLimit = p.MaxSpeedMps,
+            SubjectPosition = subjectForEnvelope,
+            SpeedLimit = speedLimit,
         };
     }
 }

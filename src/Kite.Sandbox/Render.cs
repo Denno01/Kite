@@ -39,13 +39,52 @@ internal static class WorldRenderer
     private static readonly Color Wall = new(205, 200, 190, 255);
     private static readonly Color Roof = new(150, 70, 55, 255);
 
-    public static void Ground(WorldScene scene)
+    public static void Ground(WorldScene scene, Texture2D? aerial = null)
     {
-        Raylib.DrawPlane(Vector3.Zero, new Vector2((float)scene.GroundSizeM, (float)scene.GroundSizeM), Grass);
-        Rlgl.PushMatrix();
-        Rlgl.Translatef(0, 0.02f, 0);
-        Raylib.DrawGrid((int)(scene.GroundSizeM / 20), 20f);
-        Rlgl.PopMatrix();
+        bool urban = scene.Style == SceneStyle.Urban;
+        Raylib.DrawPlane(Vector3.Zero, new Vector2((float)scene.GroundSizeM, (float)scene.GroundSizeM), urban ? new Color(118, 118, 114, 255) : Grass);
+        if (aerial is Texture2D tex && scene.Image is MapImage mi)
+        {
+            // aerial photo draped on the ground (north up); roads and areas are in the picture already
+            var tl = mi.ToNe(0, 0); var br = mi.ToNe(mi.WidthPx, mi.HeightPx);
+            Rlgl.DisableBackfaceCulling();
+            Rlgl.SetTexture(tex.Id);
+            Rlgl.Begin(DrawMode.Quads);
+            Rlgl.Color4ub(255, 255, 255, 255);
+            Rlgl.Normal3f(0, 1, 0);
+            Rlgl.TexCoord2f(0, 0); Rlgl.Vertex3f((float)tl.Y, 0.03f, (float)-tl.X);
+            Rlgl.TexCoord2f(0, 1); Rlgl.Vertex3f((float)tl.Y, 0.03f, (float)-br.X);
+            Rlgl.TexCoord2f(1, 1); Rlgl.Vertex3f((float)br.Y, 0.03f, (float)-br.X);
+            Rlgl.TexCoord2f(1, 0); Rlgl.Vertex3f((float)br.Y, 0.03f, (float)-tl.X);
+            Rlgl.End();
+            Rlgl.SetTexture(0);
+            Rlgl.DrawRenderBatchActive();
+            Rlgl.EnableBackfaceCulling();
+            HomePad(scene);
+            return;
+        }
+        if (!urban)
+        {
+            Rlgl.PushMatrix();
+            Rlgl.Translatef(0, 0.02f, 0);
+            Raylib.DrawGrid((int)(scene.GroundSizeM / 20), 20f);
+            Rlgl.PopMatrix();
+        }
+        foreach (var a in scene.Areas)
+        {
+            var c = a.Kind switch
+            {
+                AreaKind.Park or AreaKind.Field => new Color(92, 130, 70, 255),
+                AreaKind.Plaza => new Color(170, 166, 156, 255),
+                AreaKind.Sand => new Color(176, 156, 118, 255),
+                _ => new Color(70, 110, 160, 255),
+            };
+            Rlgl.DisableBackfaceCulling();
+            for (int i = 1; i < a.Polygon.Length - 1; i++)
+                Raylib.DrawTriangle3D(R.V(a.Polygon[0], 0.02), R.V(a.Polygon[i], 0.02), R.V(a.Polygon[i + 1], 0.02), c);
+            Rlgl.DrawRenderBatchActive();
+            Rlgl.EnableBackfaceCulling();
+        }
 
         foreach (var road in scene.Roads)
         {
@@ -59,6 +98,11 @@ internal static class WorldRenderer
             }
         }
 
+        HomePad(scene);
+    }
+
+    private static void HomePad(WorldScene scene)
+    {
         // home pad
         Raylib.DrawCylinder(R.V(scene.HomePad, 0.03), 2.5f, 2.5f, 0.04f, 24, new Color(220, 220, 220, 255));
         Raylib.DrawCube(R.V(scene.HomePad, 0.08), 0.4f, 0.02f, 2.6f, new Color(40, 40, 40, 255));
@@ -83,6 +127,7 @@ internal static class WorldRenderer
 
     public static void Obstacles(WorldScene scene)
     {
+        bool urban = scene.Style == SceneStyle.Urban;
         foreach (var o in scene.Obstacles)
         {
             if (o.Kind == ObstacleKind.Tree)
@@ -97,9 +142,11 @@ internal static class WorldRenderer
                 var c = R.V(o.CentreNE, o.Height / 2);
                 Rlgl.Translatef(c.X, c.Y, c.Z);
                 Rlgl.Rotatef((float)(-o.YawRad * MathUtil.Rad2Deg), 0, 1, 0);
-                Raylib.DrawCube(Vector3.Zero, (float)o.Size.Y, (float)o.Height, (float)o.Size.X, Wall);
-                Raylib.DrawCubeWires(Vector3.Zero, (float)o.Size.Y, (float)o.Height, (float)o.Size.X, new Color(120, 115, 105, 255));
-                Raylib.DrawCube(new Vector3(0, (float)o.Height / 2 + 0.3f, 0), (float)o.Size.Y + 0.6f, 0.6f, (float)o.Size.X + 0.6f, Roof);
+                var wall = !urban ? Wall : o.Height > 100 ? new Color(120, 150, 186, 255) : o.Label is not null ? new Color(196, 198, 204, 255) : new Color(186, 176, 160, 255);
+                var roof = !urban ? Roof : o.Height > 100 ? new Color(90, 112, 140, 255) : new Color(128, 124, 120, 255);
+                Raylib.DrawCube(Vector3.Zero, (float)o.Size.Y, (float)o.Height, (float)o.Size.X, wall);
+                Raylib.DrawCubeWires(Vector3.Zero, (float)o.Size.Y, (float)o.Height, (float)o.Size.X, Ui.Mix(wall, Color.Black, 0.35f));
+                Raylib.DrawCube(new Vector3(0, (float)o.Height / 2 + 0.3f, 0), (float)o.Size.Y + 0.6f, 0.6f, (float)o.Size.X + 0.6f, roof);
                 Rlgl.PopMatrix();
             }
         }

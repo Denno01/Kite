@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using Kite.Core;
+using Kite.Core.Geo;
 using Kite.Core.Math;
 using Kite.Core.Messages;
 using Kite.Core.Vehicle;
@@ -204,6 +205,117 @@ public class ExecutorTests
         var o = ex.Update(0, At(new Vec3(0, 0, -12)), new SubjectTrack(0, "red-car", new Vec3(40, 0, 0), new Vec3(5, 0, 0), 1, true))!;
         Assert.Equal(0.33, o.Gimbal!.FrameOffsetX);
     }
+
+    private static ShotPlan TwoWaypoints(string? look = null, RecordTarget[]? targets = null) => new()
+    {
+        Name = "route",
+        Targets = targets,
+        Segments =
+        [
+            new ShotSegment
+            {
+                Preset = ShotPreset.Route, TransitionS = 0,
+                Waypoints = [new Waypoint { North = 50, East = 0, HeightM = 20, HoldS = 2, SpeedMps = 5, LookAt = look }, new Waypoint { North = 50, East = 40, HeightM = 30, SpeedMps = 8 }],
+            },
+        ],
+    };
+
+    [Fact]
+    public void Route_FliesTheWaypointsInOrder_HoldsThenFinishes()
+    {
+        var ex = new ShotExecutor(TwoWaypoints(), OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        var o = ex.Update(0, At(new Vec3(0, 0, -20)), null)!;
+        Assert.Equal(new Vec3(50, 0, -20), o.Position);
+        Assert.Equal(5, o.SpeedLimit);
+        Assert.Null(o.SubjectPosition);
+        ex.Update(1, At(new Vec3(49, 0.5, -20)), null);           // arrived: hold 2 s
+        Assert.Equal(new Vec3(50, 0, -20), ex.Update(2.5, At(new Vec3(50, 0, -20)), null)!.Position);
+        o = ex.Update(3.1, At(new Vec3(50, 0, -20)), null)!;
+        Assert.Equal(new Vec3(50, 40, -30), o.Position);
+        Assert.Equal(8, o.SpeedLimit);
+        ex.Update(10, At(new Vec3(50, 39, -29.5)), null);        // last waypoint, no hold
+        Assert.Null(ex.Update(10.1, At(new Vec3(50, 40, -30)), null));
+        Assert.True(ex.IsFinished);
+    }
+
+    [Fact]
+    public void Route_KeepsAFixedTargetInFrame()
+    {
+        var poi = new RecordTarget { Id = "tower", North = 100, East = 100, HeightM = 120 };
+        var ex = new ShotExecutor(TwoWaypoints("tower", [poi]), OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        var o = ex.Update(0, At(new Vec3(0, 0, -20)), null)!;
+        Assert.Equal(HeadingMode.LookAt, o.Heading!.Mode);
+        Assert.Equal(new Vec3(100, 100, -120), o.Heading.LookAt);
+        Assert.Equal(new Vec3(100, 100, -120), o.Gimbal!.LookAt);
+        Assert.True(ex.Recording);
+        Assert.Equal("tower", ex.ActiveTarget!.Id);
+    }
+
+    [Fact]
+    public void Route_AsksTheTrackerForTheTargetSubject()
+    {
+        var car = new RecordTarget { Id = "car", SubjectId = "red-car" };
+        var ex = new ShotExecutor(TwoWaypoints("car", [car]), OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        Assert.Equal("red-car", ex.ActiveSubjectId);
+        var o = ex.Update(0, At(new Vec3(0, 0, -20)), new SubjectTrack(0, "red-car", new Vec3(80, 10, 0), Vec3.Zero, 1, true))!;
+        Assert.Equal(HeadingMode.LookAt, o.Heading!.Mode);
+        Assert.Equal(80, o.Gimbal!.LookAt.X, 0);
+        Assert.NotNull(o.SubjectPosition);
+    }
+}
+
+public class RoutePlanningTests
+{
+    private static readonly SiteConfig Site = new()
+    {
+        PilotPosition = Vec3.Zero,
+        Geofence = new Geofence
+        {
+            KeepIn = Polygon2.Rectangle(-200, -200, 200, 200),
+            NoFlyZones = [new NoFlyZone { Name = "tower", Centre = new Vec2(100, 0), Radius = 30 }, new NoFlyZone { Name = "low roof", Centre = new Vec2(-100, 0), Radius = 30, CeilingAgl = 40 }],
+        },
+    };
+
+    private static Waypoint W(double n, double e, double h = 30) => new() { North = n, East = e, HeightM = h };
+
+    [Fact]
+    public void CleanRoute_HasNoErrors()
+    {
+        var issues = RoutePlanning.Check([W(50, 50), W(-50, 50), W(-100, 0, 60)], null, Site, OperationalLimits.Default, new Vec3(0, 0, -30));
+        Assert.DoesNotContain(issues, i => i.Level == RouteIssueLevel.Error);
+    }
+
+    [Fact]
+    public void LegThroughANoFlyZone_AndWaypointInsideOne_AreErrors()
+    {
+        var issues = RoutePlanning.Check([W(50, -60), W(150, 0), W(-100, 0, 30)], null, Site, OperationalLimits.Default, new Vec3(0, 0, -30));
+        Assert.Contains(issues, i => i.Level == RouteIssueLevel.Error && i.IsLeg && i.Message.Contains("tower"));
+        Assert.Contains(issues, i => i.Level == RouteIssueLevel.Error && i.Waypoint == 2 && i.Message.Contains("low roof"));
+    }
+
+    [Fact]
+    public void BeyondVlos_UnknownTarget_AndObstacles_AreReported()
+    {
+        var far = new Waypoint { North = 0, East = 190, HeightM = 30, LookAt = "ghost" };
+        var lim = OperationalLimits.Default with { MaxDistanceFromPilot = 150 };
+        var issues = RoutePlanning.Check([W(0, 50), far], [], Site, lim, new Vec3(0, 0, -30), p => p.Y > 120 && p.Y < 130 ? "a building" : null);
+        Assert.Contains(issues, i => i.Message.Contains("VLOS"));
+        Assert.Contains(issues, i => i.Message.Contains("ghost"));
+        Assert.Contains(issues, i => i.IsLeg && i.Message.Contains("a building"));
+    }
+
+    [Fact]
+    public void Estimate_AddsLegsHoldsAndReturn()
+    {
+        var est = RoutePlanning.Estimate([W(60, 0) with { SpeedMps = 6, HoldS = 10 }], OperationalLimits.Default, new Vec3(0, 0, -30), PlanEndAction.ReturnHome);
+        Assert.Equal(120, est.DistanceM, 6);
+        Assert.InRange(est.DurationS, 30, 60);
+        Assert.True(est.BatteryFraction > 0);
+    }
+
 }
 
 public class PlanJsonTests
@@ -241,6 +353,21 @@ public class PlanJsonTests
             var plan = ShotPlanJson.Deserialize(File.ReadAllText(f));
             Assert.True(ShotPlanJson.Validate(plan).Count == 0, $"{Path.GetFileName(f)}: {string.Join("; ", ShotPlanJson.Validate(plan))}");
         }
+    }
+
+    [Fact]
+    public void RoutePlan_Validation()
+    {
+        var ok = new ShotPlan { Segments = [new ShotSegment { Preset = ShotPreset.Route, Waypoints = [new Waypoint { North = 10, HeightM = 20 }] }] };
+        Assert.Empty(ShotPlanJson.Validate(ok)); // no subjectId needed
+        Assert.Contains(ShotPlanJson.Validate(ok with { Segments = [new ShotSegment { Preset = ShotPreset.Route }] }), e => e.Contains("at least one waypoint"));
+        var badLook = ok with { Segments = [new ShotSegment { Preset = ShotPreset.Route, Waypoints = [new Waypoint { North = 10, HeightM = 20, LookAt = "x" }] }] };
+        Assert.Contains(ShotPlanJson.Validate(badLook), e => e.Contains("not in targets"));
+        var tooHigh = ok with { Segments = [new ShotSegment { Preset = ShotPreset.Route, Waypoints = [new Waypoint { North = 10, HeightM = 300 }] }] };
+        Assert.Contains(ShotPlanJson.Validate(tooHigh), e => e.Contains("heightM"));
+        var roundTrip = ShotPlanJson.Deserialize(ShotPlanJson.Serialize(ok with { EndAction = PlanEndAction.ReturnHome }));
+        Assert.Equal(PlanEndAction.ReturnHome, roundTrip.EndAction);
+        Assert.Contains("\"route\"", ShotPlanJson.Serialize(ok));
     }
 
     private static string FindSamples()

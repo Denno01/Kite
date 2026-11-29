@@ -247,3 +247,40 @@ public class GimbalTests
         Assert.True(stab.HorizonRmsDeg < 0.1, $"horizon {stab.HorizonRmsDeg:F2}");
     }
 }
+
+public class EnvironmentTests
+{
+    [Theory]
+    [InlineData("default")]
+    [InlineData("citylife")]
+    public void EverySceneHasASafeHomeAndPilot(string id)
+    {
+        var scene = Environments.Find(id)!.Create();
+        Assert.Equal(id, scene.Id);
+        var fence = scene.SuggestedSite.Geofence;
+        Assert.True(fence.IsAllowed(new Vec3(0, 0, -10)), "home must be inside the operating area and outside no-fly zones");
+        Assert.True(fence.KeepIn!.Contains(scene.SuggestedSite.PilotPosition.Horizontal));
+        Assert.DoesNotContain(scene.Obstacles, o => (o.CentreNE - scene.HomePad).Length < 12);
+        Assert.False(scene.CheckCollision(new Vec3(0, 0, -1), 1.0, out var hit), hit);
+        Assert.Contains(scene.Subjects, s => s.Id == "red-car");
+        Assert.Contains(scene.Subjects, s => s.Id == "hiker");
+    }
+
+    [Fact]
+    public void CityLife_TowersAreInsideNoFlyZones()
+    {
+        var scene = CityLifeScene.Create();
+        var fence = scene.SuggestedSite.Geofence;
+        foreach (var id in new[] { "torre-allianz", "torre-generali", "torre-pwc" })
+        {
+            var tower = scene.Obstacles.Single(o => o.Name == id);
+            Assert.True(tower.Height > 170);
+            foreach (var corner in tower.Footprint())
+                Assert.False(fence.IsAllowed(corner.ToVec3(-60)), $"{id} corner must be in a no-fly zone");
+        }
+        // roofs below 120 m are no-fly only below roof + margin
+        var oval = scene.Obstacles.Single(o => o.Name == "cityoval");
+        Assert.False(fence.IsAllowed(oval.CentreNE.ToVec3(-40)));
+        Assert.True(fence.Evaluate(oval.CentreNE.ToVec3(-60)).ViolatedNoFlyZone is null);
+    }
+}

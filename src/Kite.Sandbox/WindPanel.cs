@@ -77,7 +77,7 @@ internal sealed class WindPanel
         var dim = new Color(160, 165, 175, 255);
         _rect = new Rectangle(x - 4, y, Width, Height);
         Raylib.DrawRectangleRec(_rect, panel);
-        Raylib.DrawText("WIND  (drag the compass and the sliders)", x + 6, y + 8, 16, dim);
+        Ui.Text("WIND  (drag the compass and the sliders)", x + 6, y + 8, 16, dim);
 
         // ---- compass (map view, north up) ---------------------------------------------------------------------------
         _compass = new Vector2(x + 80, y + 112);
@@ -86,7 +86,7 @@ internal sealed class WindPanel
         foreach (var (label, deg) in new[] { ("N", 0.0), ("E", 90.0), ("S", 180.0), ("W", 270.0) })
         {
             var p = Dir(deg, CompassR + 2);
-            Raylib.DrawText(label, (int)(p.X - 4), (int)(p.Y - 7), 14, label == "N" ? new Color(255, 90, 80, 255) : dim);
+            Ui.Text(label, (int)(p.X - 4), (int)(p.Y - 7), 14, label == "N" ? new Color(255, 90, 80, 255) : dim);
         }
         for (int i = 0; i < 36; i++)
         {
@@ -115,7 +115,7 @@ internal sealed class WindPanel
 
         // ---- readouts --------------------------------------------------------------------------------------------------
         int ty = y + 112;
-        void Line(string s, Color c) { Raylib.DrawText(s, sx, ty, 14, c); ty += 17; }
+        void Line(string s, Color c) { Ui.Text(s, sx, ty, 14, c); ty += 17; }
         double tSpeed = truth.Length;
         Line($"at the drone   {tSpeed:F1} m/s from {FromOf(truth):F0} deg   (white)", text);
         Line(est is Vec2 ev ? $"drone estimate {ev.Length:F1} m/s from {FromOf(ev):F0} deg   (green)" : "drone estimate  n/a (needs flight + GNSS)", est is null ? dim : new Color(90, 220, 120, 255));
@@ -128,7 +128,7 @@ internal sealed class WindPanel
         Line($"drift {drift:F2} m  (control {ctl:F2}, GNSS/IMU nav {nav:F2})", drift > 2 ? new Color(255, 200, 60, 255) : text);
         double tilt = t.Attitude.TiltAngle * MathUtil.Rad2Deg, max = host.FlightControlConfig.Limits.MaxTiltDeg;
         Line($"tilt {tilt:F1} of {max:F0} deg   margin {System.Math.Max(0, 100 * (1 - tilt / max)):F0} %", tilt > max - 4 ? new Color(255, 80, 70, 255) : text);
-        Raylib.DrawText("blue = setting, white = actual wind, green = drone's estimate", x + 6, y + Height - 18, 12, dim);
+        Ui.Text("blue = setting, white = actual wind, green = drone's estimate", x + 6, y + Height - 18, 12, dim);
     }
 
     private Vector2 Dir(double bearingDeg, float r)
@@ -173,7 +173,7 @@ internal sealed class WindPanel
 
     private static void Bar(Rectangle r, double f, string label, int lx, int ly)
     {
-        Raylib.DrawText(label, lx, ly, 14, new Color(235, 235, 235, 255));
+        Ui.Text(label, lx, ly, 14, new Color(235, 235, 235, 255));
         Raylib.DrawRectangleRec(r, new Color(45, 50, 60, 255));
         Raylib.DrawRectangle((int)r.X, (int)r.Y, (int)(r.Width * MathUtil.Clamp01(f)), (int)r.Height, new Color(90, 140, 230, 255));
         Raylib.DrawCircle((int)(r.X + r.Width * MathUtil.Clamp01(f)), (int)(r.Y + r.Height / 2), 8, new Color(220, 225, 235, 255));

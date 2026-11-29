@@ -7,9 +7,23 @@ namespace Kite.Simulation;
 
 public enum ObstacleKind { Building, Tree }
 
-/// <summary>Static obstacle. Buildings are boxes (footprint Size, rotated by YawRad); trees are vertical cylinders (Radius).</summary>
-public sealed record Obstacle(string Name, ObstacleKind Kind, Vec2 CentreNE, Vec2 Size, double Radius, double Height, double YawRad = 0)
+/// <summary>
+/// Static obstacle. Buildings are boxes (footprint Size = north x east extent before rotation, rotated by YawRad, the
+/// heading of the Size.X axis); trees are vertical cylinders (Radius). <paramref name="Label"/> marks a landmark shown
+/// by name on maps.
+/// </summary>
+public sealed record Obstacle(string Name, ObstacleKind Kind, Vec2 CentreNE, Vec2 Size, double Radius, double Height, double YawRad = 0, string? Label = null)
 {
+    /// <summary>Footprint corners (N/E) of a building, or a 12-gon for a tree.</summary>
+    public Vec2[] Footprint()
+    {
+        if (Kind == ObstacleKind.Tree) return Polygon2.Circle(CentreNE, Radius, 12).Vertices;
+        double c = System.Math.Cos(YawRad), s = System.Math.Sin(YawRad);
+        Vec2 R(double n, double e) => CentreNE + new Vec2(c * n - s * e, s * n + c * e);
+        double hn = Size.X / 2, he = Size.Y / 2;
+        return [R(hn, -he), R(hn, he), R(-hn, he), R(-hn, -he)];
+    }
+
     /// <summary>Horizontal clearance of a sphere of radius r at position p (negative = intersecting), considering height.</summary>
     public bool Intersects(Vec3 p, double r)
     {
@@ -25,8 +39,25 @@ public sealed record Obstacle(string Name, ObstacleKind Kind, Vec2 CentreNE, Vec
     }
 }
 
-/// <summary>Road or path drawn on the ground.</summary>
-public sealed record Road(Vec2[] Points, double WidthM, bool Closed);
+/// <summary>Road or path drawn on the ground. <paramref name="Name"/> is shown on maps.</summary>
+public sealed record Road(Vec2[] Points, double WidthM, bool Closed, string? Name = null);
+
+public enum AreaKind { Park, Plaza, Sand, Field, Water }
+
+/// <summary>Coloured ground area (convex polygon, N/E vertices) drawn under roads and buildings.</summary>
+public sealed record GroundArea(AreaKind Kind, Vec2[] Polygon);
+
+public enum SceneStyle { Countryside, Urban }
+
+/// <summary>
+/// Optional aerial image of the scene, loaded by the sandbox from <c>assets/maps/{FileName}</c> when present (it is
+/// not shipped: use imagery you are licensed to use). Pixel (OriginPx) is the home pad; image up is north.
+/// </summary>
+public sealed record MapImage(string FileName, int WidthPx, int HeightPx, Vec2 OriginPx, double MetresPerPixel)
+{
+    /// <summary>N/E position of an image pixel (x right, y down).</summary>
+    public Vec2 ToNe(double x, double y) => new((OriginPx.Y - y) * MetresPerPixel, (x - OriginPx.X) * MetresPerPixel);
+}
 
 /// <summary>
 /// The synthetic world: ground, obstacles, roads, moving subjects and the suggested site configuration
@@ -34,6 +65,15 @@ public sealed record Road(Vec2[] Points, double WidthM, bool Closed);
 /// </summary>
 public sealed class WorldScene
 {
+    /// <summary>Short id used on the command line and for mission files ("default", "citylife").</summary>
+    public string Id { get; set; } = "default";
+    public string Title { get; set; } = "Test field";
+    public string Description { get; set; } = "";
+    public SceneStyle Style { get; set; } = SceneStyle.Countryside;
+    public List<GroundArea> Areas { get; } = new();
+    /// <summary>Free text labels for maps (district names, parks).</summary>
+    public List<(string Text, Vec2 At)> MapLabels { get; } = new();
+    public MapImage? Image { get; set; }
     public List<Obstacle> Obstacles { get; } = new();
     public List<Road> Roads { get; } = new();
     public List<SimSubject> Subjects { get; } = new();
@@ -59,7 +99,12 @@ public sealed class WorldScene
     /// </summary>
     public static WorldScene CreateDefault()
     {
-        var scene = new WorldScene();
+        var scene = new WorldScene
+        {
+            Id = "default",
+            Title = "Test field",
+            Description = "800 m of flat countryside: a road loop with the red car, a hiker on a footpath, a walker, a farmhouse and a village behind no-fly zones.",
+        };
 
         // --- road loop (rounded rectangle) N 0..200, E 20..140 -----------------------------------------------
         var loop = RoundedRectangle(new Vec2(100, 80), 100, 60, 30, 8);
@@ -162,6 +207,9 @@ public abstract class SimSubject
     }
 
     public string Id { get; }
+    /// <summary>Name shown on maps and menus (defaults to the id).</summary>
+    public string Label { get; set; } = "";
+    public string DisplayName => string.IsNullOrEmpty(Label) ? Id : Label;
     public SubjectKind Kind { get; }
     /// <summary>Length, width, height (m).</summary>
     public Vec3 Size { get; }

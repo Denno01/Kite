@@ -17,6 +17,55 @@ public enum ShotPreset
     Reveal,
     /// <summary>Hover in place, camera on the subject.</summary>
     Hold,
+    /// <summary>Fly through the segment's waypoints in order, camera on each waypoint's record target.</summary>
+    Route,
+}
+
+/// <summary>What the laptop asks the drone to do when the plan is finished.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<PlanEndAction>))]
+public enum PlanEndAction
+{
+    /// <summary>Leave Shot mode and hold position (default).</summary>
+    Hold,
+    /// <summary>Return to the home pad and land.</summary>
+    ReturnHome,
+    /// <summary>Land where the plan ended.</summary>
+    Land,
+}
+
+/// <summary>
+/// One waypoint of a <see cref="ShotPreset.Route"/> segment. Position in metres from the home pad (north, east), height
+/// above the ground. The leg towards this waypoint is flown at <see cref="SpeedMps"/>.
+/// </summary>
+public sealed record Waypoint
+{
+    public double North { get; init; }
+    public double East { get; init; }
+    public double HeightM { get; init; } = 30;
+    /// <summary>Ground speed on the leg that ends here (the fly-by-wire may impose a lower one).</summary>
+    public double SpeedMps { get; init; } = 6;
+    /// <summary>Hover time once the waypoint is reached.</summary>
+    public double HoldS { get; init; }
+    /// <summary>Id of a <see cref="ShotPlan.Targets"/> entry to keep in frame on the way here; null = look ahead.</summary>
+    public string? LookAt { get; init; }
+    /// <summary>Record footage on the leg that ends here.</summary>
+    public bool Record { get; init; } = true;
+    public string? Name { get; init; }
+}
+
+/// <summary>
+/// Something to film: a tracked subject (<see cref="SubjectId"/>, e.g. "red-car") or a fixed point of interest
+/// (north, east, height above the ground: a building top, a fountain, a stage).
+/// </summary>
+public sealed record RecordTarget
+{
+    public required string Id { get; init; }
+    public string? Name { get; init; }
+    /// <summary>Tracker id of a moving subject; null = fixed point.</summary>
+    public string? SubjectId { get; init; }
+    public double North { get; init; }
+    public double East { get; init; }
+    public double HeightM { get; init; }
 }
 
 /// <summary>Parameters of a shot segment. Distances in metres, angles in degrees, speeds in m/s.</summary>
@@ -66,6 +115,8 @@ public sealed record ShotSegment
     /// <summary>Blend time from the previous segment.</summary>
     public double TransitionS { get; init; } = 3;
     public string? Description { get; init; }
+    /// <summary>Waypoints of a <see cref="ShotPreset.Route"/> segment.</summary>
+    public Waypoint[]? Waypoints { get; init; }
 }
 
 /// <summary>A complete shot, as produced by the server from a preset or a free-text prompt.</summary>
@@ -77,6 +128,10 @@ public sealed record ShotPlan
     /// <summary>Tracker id of the subject to film.</summary>
     public string? SubjectId { get; init; }
     public ShotSegment[] Segments { get; init; } = [];
+    /// <summary>Points of interest and subjects referenced by route waypoints (<see cref="Waypoint.LookAt"/>).</summary>
+    public RecordTarget[]? Targets { get; init; }
+    /// <summary>What to do when the last segment ends.</summary>
+    public PlanEndAction EndAction { get; init; } = PlanEndAction.Hold;
 }
 
 /// <summary>JSON (de)serialisation and validation of shot plans (the contract with the server's large model).</summary>
@@ -120,9 +175,38 @@ public static class ShotPlanJson
                 if (s.Preset == ShotPreset.Orbit && p.OrbitRadiusM < 3) errors.Add($"{at}: orbit radius below 3 m");
                 if (p.LostSearchS > 60) errors.Add($"{at}: lostSearchS above 60 s");
                 if (p.MaxSpeedMps > 19) errors.Add($"{at}: maxSpeedMps above 19 m/s is never allowed");
+                if (s.Preset == ShotPreset.Route)
+                {
+                    if (s.Waypoints is not { Length: > 0 }) { errors.Add($"{at}: a route needs at least one waypoint"); continue; }
+                    for (int k = 0; k < s.Waypoints.Length; k++)
+                    {
+                        var w = s.Waypoints[k];
+                        string wat = $"{at} waypoint {k + 1}";
+                        if (w is null) { errors.Add($"{wat}: missing"); continue; }
+                        if (!double.IsFinite(w.North) || !double.IsFinite(w.East) || System.Math.Abs(w.North) > 10_000 || System.Math.Abs(w.East) > 10_000)
+                            errors.Add($"{wat}: position must be finite and within 10 km");
+                        if (!(w.HeightM >= 2) || w.HeightM > maxHeightM) errors.Add($"{wat}: heightM must be between 2 and {maxHeightM} m");
+                        if (!(w.SpeedMps > 0) || w.SpeedMps > 19) errors.Add($"{wat}: speedMps must be in (0, 19] m/s");
+                        if (!(w.HoldS >= 0) || w.HoldS > 600) errors.Add($"{wat}: holdS must be between 0 and 600 s");
+                        if (w.LookAt is string id && plan.Targets?.Any(t => t?.Id == id) != true) errors.Add($"{wat}: lookAt '{id}' is not in targets");
+                    }
+                }
+                else if (s.Waypoints is { Length: > 0 }) errors.Add($"{at}: waypoints are only used by the route preset");
             }
         }
-        if (plan.Segments is { Length: > 0 } && plan.Segments.Any(s => s.Preset != ShotPreset.Hold) && string.IsNullOrWhiteSpace(plan.SubjectId))
+        if (plan.Targets is not null)
+        {
+            var ids = new HashSet<string>();
+            foreach (var t in plan.Targets)
+            {
+                if (t is null || string.IsNullOrWhiteSpace(t.Id)) { errors.Add("every target needs an id"); continue; }
+                if (!ids.Add(t.Id)) errors.Add($"target '{t.Id}' is defined twice");
+                if (t.SubjectId is null && (!double.IsFinite(t.North) || !double.IsFinite(t.East) || !(t.HeightM >= 0) || t.HeightM > 1000))
+                    errors.Add($"target '{t.Id}': a fixed target needs a finite position and a height between 0 and 1000 m");
+            }
+        }
+        if (!Enum.IsDefined(plan.EndAction)) errors.Add("unknown endAction");
+        if (plan.Segments is { Length: > 0 } && plan.Segments.Any(s => s.Preset is not (ShotPreset.Hold or ShotPreset.Route)) && string.IsNullOrWhiteSpace(plan.SubjectId))
             errors.Add("subjectId is required for presets that track a subject");
         return errors;
     }

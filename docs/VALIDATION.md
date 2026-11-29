@@ -71,6 +71,7 @@ unexpected violation of these invariants.
 | FS-05 | Manned traffic: abandon the shot and descend to 10 m | S35 |
 | FS-06 | Return home plans around no-fly zones | S36 |
 | FS-07 | After a failsafe the laptop pauses; the operator can clear the warnings and resume the same plan only when the cause is gone and the pilot's switch is in SHOT; the AI cannot | S37 |
+| MIS-01 | Fly a waypoint route planned on the map, keep each leg's record target in frame (> 85 %), stay clear of the no-fly zones in the drone's memory, then return home | S50 |
 | FS-08 | Land in wind beyond the drone's capability (20 m/s, 5 m/s gusts) at a controlled sink rate (< 2.4 m/s), never stalling; operator forced landing that only the pilot can cancel | S38, S39 |
 | PRE-01 | Refuse to arm with an invalid operator registration string (EASA Opinion 06/2026 proposal) | S40 |
 

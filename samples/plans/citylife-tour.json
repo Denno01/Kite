@@ -1,0 +1,23 @@
+{
+  "name": "CityLife tour",
+  "prompt": "Fai un giro del Parco Tre Torri: riprendi il jogger nel parco, poi la parte alta della Torre Generali, e torna a casa.",
+  "targets": [
+    { "id": "jogger", "name": "jogger", "subjectId": "hiker" },
+    { "id": "generali", "name": "Torre Generali (upper floors)", "north": 115.5, "east": 79.2, "heightM": 120 }
+  ],
+  "endAction": "returnHome",
+  "segments": [
+    {
+      "preset": "route",
+      "transitionS": 0,
+      "description": "park tour (environment: citylife; positions in metres from the home pad)",
+      "waypoints": [
+        { "north": 66, "east": -88, "heightM": 30, "lookAt": "jogger" },
+        { "north": 220, "east": -143, "heightM": 40, "lookAt": "jogger" },
+        { "north": 275, "east": -33, "heightM": 55, "lookAt": "generali" },
+        { "north": 187, "east": 0, "heightM": 55, "lookAt": "generali", "holdS": 6 },
+        { "north": 33, "east": 0, "heightM": 40 }
+      ]
+    }
+  ]
+}

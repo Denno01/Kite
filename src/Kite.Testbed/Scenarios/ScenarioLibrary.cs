@@ -167,6 +167,43 @@ public static class ScenarioLibrary
         });
     }
 
+    /// <summary>The S50 tour, as the map planner would produce it (positions from the CityLife reference image).</summary>
+    public static ShotPlan CityLifeTour()
+    {
+        var img = CityLifeScene.Image;
+        Waypoint W(double x, double y, double h, string? look, double hold = 0, double speed = 6)
+        {
+            var p = img.ToNe(x, y);
+            return new Waypoint { North = System.Math.Round(p.X, 1), East = System.Math.Round(p.Y, 1), HeightM = h, LookAt = look, HoldS = hold, SpeedMps = speed };
+        }
+        var generali = img.ToNe(402, 395);
+        return new ShotPlan
+        {
+            Name = "CityLife tour",
+            Targets =
+            [
+                new RecordTarget { Id = "jogger", Name = "jogger", SubjectId = "hiker" },
+                new RecordTarget { Id = "generali", Name = "Torre Generali (upper floors)", North = generali.X, East = generali.Y, HeightM = 120 },
+            ],
+            EndAction = PlanEndAction.ReturnHome,
+            Segments =
+            [
+                new ShotSegment
+                {
+                    Preset = ShotPreset.Route, TransitionS = 0, Description = "park tour",
+                    Waypoints =
+                    [
+                        W(250, 440, 30, "jogger"),
+                        W(200, 300, 40, "jogger"),
+                        W(300, 250, 55, "generali"),
+                        W(330, 330, 55, "generali", hold: 6),
+                        W(330, 470, 40, null),
+                    ],
+                },
+            ],
+        };
+    }
+
     /// <summary>Probes for a landing that starts at <paramref name="from"/>: time to touch down, peak sink rate, tilt and drift.</summary>
     private static void LandingProbes(ScenarioScript s, double from, double to)
     {
@@ -780,6 +817,44 @@ public static class ScenarioLibrary
                 LandedAndDisarmed(), MetricBelow("time to touch down s", 35, "s"), MetricBelow("max sink rate m/s", 2.4, "m/s"), NoCrash(),
             ],
             EndWhen = r => r.Host.Time > 36 && Settled(r),
+        });
+
+        // ===== environments ==========================================================================================
+        list.Add(new Scenario
+        {
+            Id = "S50", Title = "CityLife: waypoint tour filming the jogger and Torre Generali", Category = "Nominal", Requirements = ["MIS-01", "ENV-03"], DurationS = 260,
+            Description = "Milan CityLife scene. The operator flies a five-waypoint route planned on the map: two legs keep the jogger in " +
+                          "frame, two keep the top of Torre Generali in frame, then the drone returns home. The route stays clear of the " +
+                          "towers, the residences and the height-limited zones in the drone's memory.",
+            Configure = c => c with { Scene = CityLifeScene.Create() },
+            Script = s =>
+            {
+                s.Preflight(30);
+                s.Shot(12, CityLifeTour());
+                var seen = new Dictionary<string, (int In, int All)>();
+                s.Every(0.1, 12, 260, "framing", h =>
+                {
+                    if (h.Laptop.Shot is not { } sh || sh.ActiveTarget is not { } t || h.Fbw.Mode != FlightMode.Shot) return;
+                    // count once the drone has had a few seconds to turn towards the new target
+                    if ((h.World.Truth.Velocity.HorizontalLength < 0.5 && sh.Status.StartsWith("to WP")) ) return;
+                    var point = t.SubjectId is string id ? h.World.Subjects.First(x => x.Id == id).Centre : new Vec3(t.North, t.East, -t.HeightM);
+                    bool inFrame = Frames.ProjectToImage(point, h.World.CameraPosition, h.World.CameraAttitude, h.World.Config.Camera, out double x, out double y)
+                                   && System.Math.Abs(x) <= 1 && System.Math.Abs(y) <= 1;
+                    var (i, a) = seen.GetValueOrDefault(t.Id);
+                    seen[t.Id] = (i + (inFrame ? 1 : 0), a + 1);
+                    s.Metrics[$"{t.Id} in frame %"] = 100.0 * seen[t.Id].In / seen[t.Id].All;
+                });
+                s.Every(0.5, 12, 260, "done", h => { if (h.Fbw.Mode == FlightMode.ReturnHome && !s.Metrics.ContainsKey("route done at s")) s.Metrics["route done at s"] = h.Time; });
+            },
+            Checks =
+            [
+                MetricAbove("route done at s", 20, "s"),
+                MetricAbove("jogger in frame %", 85, "%"),
+                MetricAbove("generali in frame %", 85, "%"),
+                new("no-fly margin", r => CheckResult.Of("min no-fly margin >= 2 m", r.Safety.Stats.MinNoFlyMargin >= 2, $"{r.Safety.Stats.MinNoFlyMargin:F1} m", ">= 2 m")),
+                LandedNearHome(3), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 60 && Settled(r),
         });
 
         // ===== pre-flight ============================================================================================

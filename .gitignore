@@ -11,3 +11,7 @@ __pycache__/
 *.pyc
 flightlogs/
 validation-report/
+
+# local aerial imagery (licensed per user, see assets/maps/README.md)
+assets/maps/*.png
+assets/maps/*.jpg

@@ -70,8 +70,8 @@ flowchart TB
 | `Kite.Core` | Math (double precision), frame conventions, HAL types, message contract, limits, geofence geometry | everywhere |
 | `Kite.FlightControl` | The FBW: estimator, control cascade, allocator, gimbal, supervision | drone |
 | `Kite.Link` | Wire format (JSON + HMAC-SHA256) and UDP transport | drone + laptop |
-| `Kite.Shots` | Reference shot executor (Follow, Orbit, Dolly, Reveal, Hold) and ShotPlan JSON | laptop |
-| `Kite.Simulation` | 6-DOF physics, motors, battery, wind, sensors, faults, world, subjects, tracker emulation, radio links | PC |
+| `Kite.Shots` | Reference shot executor (Follow, Orbit, Dolly, Reveal, Hold, Route), ShotPlan JSON, route checks | laptop |
+| `Kite.Simulation` | 6-DOF physics, motors, battery, wind, sensors, faults, environments (test field, Milano CityLife), subjects, tracker emulation, radio links | PC |
 | `Kite.Testbed` | Software-in-the-loop host, safety invariants, flight recorder, scenarios, report | PC |
 | `Kite.Validation` | Command-line validation campaign (CI-friendly exit code) | PC |
 | `Kite.Sandbox` | Interactive 3D sandbox (Raylib) | PC |
@@ -184,6 +184,19 @@ keeps the vehicle from running into any boundary.
    acceleration and jerk: smooth footage and no aggressive manoeuvres even if the tracker is noisy.
 4. **Position, attitude, rate control and allocation**.
 5. **Verdict** back to the laptop: Accepted, Modified (with flags) or Rejected (with reason).
+
+### 7.1 Environments and the drone's memory
+
+An environment (`Kite.Simulation.Environments`) is a world (`WorldScene`: buildings, trees, roads, ground areas,
+subjects) plus the **site configuration it loads into the drone** (`SiteConfig`: operating area, 120 m ceiling,
+no-fly zones with optional height bands, pilot position, geographic origin). The fly-by-wire only knows the site
+configuration; it has no obstacle sensing. So buildings must be covered by no-fly zones: in CityLife the three towers
+are full-height zones, roofs below 120 m (CityOval, MiCo, the shopping district, offices) are no-fly *below* roof +
+10-15 m, and the residences are full-height privacy zones.
+
+The sandbox's map planner shows the two layers separately (map knowledge vs. drone memory), checks a route against
+both, and flies it as a `route` ShotPlan through the laptop, after the same pilot steps as any shot (arm, take-off,
+switch to SHOT).
 
 ## 8. Path to hardware
 

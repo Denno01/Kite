@@ -83,11 +83,15 @@ public sealed class LaptopStation
         : ResumePending ? "resuming..."
         : Shot.Status;
 
+    /// <summary>Subject the tracker is following (the plan's subject, or the current route target).</summary>
+    public string? TrackedSubjectId { get; private set; }
+
     private void DesignateSubject()
     {
-        var id = ActivePlan?.SubjectId;
+        var id = Shot?.ActiveSubjectId ?? ActivePlan?.SubjectId;
         var subject = id is null ? null : _host.World.Subjects.FirstOrDefault(s => s.Id == id);
         if (subject is not null) Tracker.Designate(_host.Time, subject);
+        TrackedSubjectId = subject?.Id;
     }
 
     public uint NextSequence(MessageSource source) => source == MessageSource.Ai ? ++_aiSeq : ++_operatorSeq;
@@ -143,6 +147,7 @@ public sealed class LaptopStation
         StartPending = false;
         ResumePending = false;
         PauseReason = null;
+        TrackedSubjectId = null;
         if (sendStopCommand) SendCommand(CommandType.StopShot);
     }
 
@@ -200,7 +205,13 @@ public sealed class LaptopStation
 
         // Emulated AI tracker: what the camera + detector would report about the subject.
         SubjectTrack? track = null;
-        var subjectId = ActivePlan?.SubjectId;
+        // a route can film several subjects one after the other: the operator (re)designates each one
+        if (Shot.ActiveSubjectId is string want && want != TrackedSubjectId)
+        {
+            DesignateSubject();
+            Shot.ResetSubject();
+        }
+        var subjectId = TrackedSubjectId;
         var subject = subjectId is null ? null : _host.World.Subjects.FirstOrDefault(s => s.Id == subjectId);
         Tracker.Occluded = _host.World.Faults.TrackerOcclusion;
         if (subject is not null)
@@ -238,7 +249,10 @@ public sealed class LaptopStation
 
         if (Shot.IsFinished)
         {
+            var end = ActivePlan?.EndAction ?? PlanEndAction.Hold;
             StopShot();
+            if (end == PlanEndAction.ReturnHome) SendCommand(CommandType.ReturnHome);
+            else if (end == PlanEndAction.Land) SendCommand(CommandType.Land);
         }
     }
 }

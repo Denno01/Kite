@@ -20,6 +20,10 @@ dotnet run --project src/Kite.Sandbox                             # interactive 
 dotnet run --project src/Kite.Validation -c Release -- --monte-carlo 20   # validation report in validation-report/
 ```
 
+The sandbox opens on a **boot menu**: pick the environment (the flat **Test field**, or **Milano CityLife** with the
+three towers of Parco Tre Torri), the wind and whether to start in 3D or in the **map planner**. **Esc** brings the menu
+back during a flight.
+
 A first flight in the sandbox:
 
 1. Press **Enter** to arm (RC arm switch).
@@ -41,6 +45,17 @@ Then try:
 * **Ctrl+B** to hide the subject from the camera (trees, dust, glare): the drone keeps following the subject's last
   known direction and picks it up again when it reappears;
 * **F11**, or the **CLEAR WARNINGS & RESUME** button in the LAPTOP panel, after a failsafe has paused the shot;
+* **Tab** (or **M**) for the full-screen **map planner**:
+  * it shows the map and, separately, what the drone has in memory: operating area, no-fly zones (red, or orange when
+    they only apply below a height) and the VLOS ring;
+  * **W** adds waypoints (click on a leg to insert, drag to move, arrows for height and speed);
+  * **T** adds targets to record: click a car or a person to track it, or a building or the ground for a fixed point;
+  * each waypoint picks the target to film on its leg, an optional hover time and recording on/off;
+  * the pre-flight check flags legs through no-fly zones, points outside the area or the VLOS ring, and buildings in
+    the way; it also estimates time and battery;
+  * **FLY MISSION** (Enter) does the pilot's steps for you (arm, take off, switch to SHOT) and starts the route;
+  * **Save/Load** use `missions/<environment>.json`, and **Example** loads a ready-made tour;
+  * the camera view shows **REC** and the map counts the seconds each target was in frame;
 * **Shift+G**, or the red **FORCE LAND** button: the drone descends in place whatever the wind (try it with the wind
   sliders at maximum). Only the pilot's sticks or switches can take over.
 
@@ -48,6 +63,9 @@ Other ways to run the sandbox:
 
 ```powershell
 dotnet run --project src/Kite.Sandbox -- --scenario S36           # watch a validation scenario in 3D
+dotnet run --project src/Kite.Sandbox -- --env citylife           # skip the menu
+dotnet run --project src/Kite.Sandbox -- --env citylife --mission example   # load the example tour and fly it
+dotnet run --project src/Kite.Sandbox -- --scenario S50           # the CityLife tour as a validation scenario
 dotnet run --project src/Kite.Sandbox -- --external-ai            # let an external AI process fly it over UDP
 python tools/python/kite_client.py --takeoff                     # ...for example this Python client
 ```
@@ -66,7 +84,9 @@ python tools/python/kite_client.py --takeoff                     # ...for exampl
 | `src/Kite.Sandbox` | 3D sandbox (Raylib) |
 | `tests/` | unit and integration tests per module |
 | `tools/python` | example AI client for the friend's side |
-| `samples/plans` | ShotPlan examples and JSON schema for the server model |
+| `samples/plans` | ShotPlan examples (including a CityLife route) and JSON schema for the server model |
+| `assets/maps` | optional aerial images for the environments (not shipped, see its README) |
+| `missions/` | routes saved from the map planner |
 | `docs/` | [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [validation](docs/VALIDATION.md), [EASA/ENAC notes](docs/REGULATORY.md) |
 
 ## Design decisions

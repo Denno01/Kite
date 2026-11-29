@@ -24,9 +24,17 @@ public sealed record SandboxOptions
     public double WindMps { get; init; }
     /// <summary>Pilot arms automatically at 2.5 s and selects the given RC mode (unattended tests).</summary>
     public string? AutoArmMode { get; init; }
+    /// <summary>Environment id ("default", "citylife"); skips the boot menu.</summary>
+    public string? Env { get; init; }
+    /// <summary>Screen to start on / capture: boot, flight or map.</summary>
+    public string? Screen { get; init; }
+    /// <summary>Mission to load in the planner and fly: "example" or a ShotPlan JSON file.</summary>
+    public string? Mission { get; init; }
 }
 
 internal enum CamMode { Chase, Orbit, Pilot, TopDown, Gimbal }
+
+internal enum AppScreen { Boot, Flight, Map }
 
 /// <summary>Interactive 3D software-in-the-loop sandbox.</summary>
 internal sealed class SandboxApp : IDisposable
@@ -62,7 +70,55 @@ internal sealed class SandboxApp : IDisposable
     internal Rectangle ResumeButton { get; set; }
     internal Rectangle ForceLandButton { get; set; }
 
-    public SandboxApp(SandboxOptions options) => _opt = options;
+    private AppScreen _screen = AppScreen.Flight;
+    private string _envId = "default";
+    private int _windIdx;
+    private BootMenu? _boot;
+    private readonly Dictionary<string, MissionPlanner> _planners = new();
+    private bool _sessionStarted;
+    private ShotPlan? _launchPlan;
+    private bool _launchTakeoffSent;
+    private double _armOffUntil = double.NaN;
+    private readonly Dictionary<string, Texture2D?> _aerial = new();
+    /// <summary>Seconds each record target has been in frame while its leg was recording.</summary>
+    internal Dictionary<string, double> RecordedS { get; } = new();
+    private double _lastRecTime = double.NaN;
+
+    public SandboxApp(SandboxOptions options)
+    {
+        _opt = options;
+        _envId = options.Env ?? "default";
+        if (options.WindMps > 0) _windIdx = Array.FindLastIndex(BootMenu.WindSpeeds, v => v <= options.WindMps);
+    }
+
+    /// <summary>Repository root (for assets/ and missions/), or the working directory.</summary>
+    internal static string RepoRoot { get; } = FindRoot();
+
+    private static string FindRoot()
+    {
+        foreach (var start in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
+        {
+            for (var d = new DirectoryInfo(start); d is not null; d = d.Parent)
+                if (Directory.Exists(Path.Combine(d.FullName, "src", "Kite.Sandbox"))) return d.FullName;
+        }
+        return Directory.GetCurrentDirectory();
+    }
+
+    /// <summary>Aerial image of a scene from assets/maps (not shipped), loaded once; null if absent.</summary>
+    internal Texture2D? AerialFor(WorldScene scene)
+    {
+        if (scene.Image is not MapImage mi) return null;
+        if (_aerial.TryGetValue(mi.FileName, out var t)) return t;
+        var path = Path.Combine(RepoRoot, "assets", "maps", mi.FileName);
+        Texture2D? tex = null;
+        if (File.Exists(path))
+        {
+            var loaded = Raylib.LoadTexture(path);
+            if (loaded.Id != 0) { Raylib.GenTextureMipmaps(ref loaded); Raylib.SetTextureFilter(loaded, TextureFilter.Trilinear); tex = loaded; }
+        }
+        _aerial[mi.FileName] = tex;
+        return tex;
+    }
 
     // ==================================================================================================================
     public void Run()
@@ -72,8 +128,13 @@ internal sealed class SandboxApp : IDisposable
         Raylib.InitWindow(1600, 900, "Kite sandbox - fly-by-wire software-in-the-loop");
         Raylib.SetTargetFPS(60);
         Raylib.SetExitKey(KeyboardKey.Null);
+        Ui.Load();
         _pipTex = Raylib.LoadRenderTexture(480, 270);
+        bool skipBoot = _opt.ScenarioId is not null || _opt.Env is not null || _opt.ExternalAi || (shot && _opt.Screen != "boot");
         Reset();
+        _sessionStarted = skipBoot;
+        _screen = _opt.Screen switch { "map" => AppScreen.Map, "boot" => AppScreen.Boot, "flight" => AppScreen.Flight, _ => skipBoot ? AppScreen.Flight : AppScreen.Boot };
+        if (_opt.Mission is string mission) LoadMissionOption(mission);
 
         if (shot)
         {
@@ -81,30 +142,151 @@ internal sealed class SandboxApp : IDisposable
         }
         else
         {
-            while (!Raylib.WindowShouldClose())
+            bool quit = false;
+            while (!Raylib.WindowShouldClose() && !quit)
             {
                 double dt = System.Math.Min(Raylib.GetFrameTime(), 0.1);
+                Raylib.SetMouseCursor(MouseCursor.Default);
+                if (_screen == AppScreen.Boot)
+                {
+                    _boot ??= new BootMenu(this, _envId) { Wind = _windIdx };
+                    Raylib.BeginDrawing();
+                    var act = _boot.Frame(Raylib.GetScreenWidth(), Raylib.GetScreenHeight(), _sessionStarted);
+                    Raylib.EndDrawing();
+                    if (act == BootMenu.Action.Quit) quit = true;
+                    else if (act == BootMenu.Action.Resume) _screen = AppScreen.Flight;
+                    else if (act == BootMenu.Action.Start) StartFromBoot();
+                    continue;
+                }
                 HandleInput(dt);
                 AutoArm();
+                UpdateLaunch();
                 if (!_paused) Advance(dt * _timeScale);
-                RenderPip();
+                if (_screen == AppScreen.Flight) RenderPip();
                 Raylib.BeginDrawing();
-                DrawFrame();
+                if (_screen == AppScreen.Map) Planner.Frame(Raylib.GetScreenWidth(), Raylib.GetScreenHeight());
+                else DrawFrame();
                 Raylib.EndDrawing();
             }
         }
+        _boot?.Dispose();
+        foreach (var t in _aerial.Values) if (t is Texture2D tex) Raylib.UnloadTexture(tex);
         Raylib.UnloadRenderTexture(_pipTex);
+        Ui.Unload();
         Raylib.CloseWindow();
     }
+
+    /// <summary>Planner of the current environment (one draft per environment, kept across resets).</summary>
+    private MissionPlanner Planner => _planners.TryGetValue(_host.Scene.Id, out var p) ? p : (_planners[_host.Scene.Id] = new MissionPlanner(this, _host.Scene.Id));
+
+    private void StartFromBoot()
+    {
+        var boot = _boot!;
+        bool envChanged = boot.SelectedId != _envId || boot.Wind != _windIdx || !_sessionStarted;
+        _envId = boot.SelectedId;
+        _windIdx = boot.Wind;
+        if (envChanged) Reset();
+        _sessionStarted = true;
+        _screen = boot.StartInMap ? AppScreen.Map : AppScreen.Flight;
+    }
+
+    internal void OpenMap() { _screen = AppScreen.Map; }
+    internal void CloseMap() { _screen = AppScreen.Flight; }
+
+    private void LoadMissionOption(string mission)
+    {
+        ShotPlan? plan = mission == "example" ? MissionPlanner.Example(_host.Scene.Id)
+            : File.Exists(mission) ? ShotPlanJson.Deserialize(File.ReadAllText(mission)) : null;
+        if (plan is null) { Banner($"mission '{mission}' not found"); return; }
+        Planner.Load(plan);
+        if (Planner.CheckNow()) LaunchMission(plan);
+        else Banner($"mission '{mission}' not flown: {Planner.Issues.First(i => i.Level == RouteIssueLevel.Error).Message}", 12);
+    }
+
+    // ---- mission launch: the simulated pilot and operator do the steps a crew would do -----------------------------
+
+    internal bool LaunchPending => _launchPlan is not null;
+    internal string LaunchStatus { get; private set; } = "";
+
+    /// <summary>Arms (pilot), takes off (operator), enables AI authority (pilot switch to SHOT) and starts the route.</summary>
+    internal void LaunchMission(ShotPlan plan)
+    {
+        if (_bridge is not null) { Banner("External AI mode: missions come from the external process"); return; }
+        if (_host.Fbw.Mode is FlightMode.ReturnHome or FlightMode.Land or FlightMode.EmergencyLand)
+        {
+            Banner("The drone is returning or landing: wait until it is on the ground or take over first");
+            return;
+        }
+        _launchPlan = plan;
+        _launchTakeoffSent = false;
+        RecordedS.Clear();
+        LaunchStatus = "launching...";
+        Banner("Mission: the pilot arms and switches to SHOT, the operator takes off and starts the route");
+    }
+
+    private void UpdateLaunch()
+    {
+        if (_launchPlan is not { } plan) return;
+        var fbw = _host.Fbw;
+        var pilot = _host.Pilot;
+        if (fbw.Mode is FlightMode.ReturnHome or FlightMode.Land or FlightMode.EmergencyLand or FlightMode.Terminated)
+        {
+            _launchPlan = null;
+            Banner($"Mission launch cancelled: the drone is in {fbw.Mode}");
+            return;
+        }
+        if (!fbw.Armed)
+        {
+            var notReady = fbw.PreArmChecks().FirstOrDefault();
+            if (notReady is not null) { LaunchStatus = "waiting: " + notReady; return; }
+            LaunchStatus = "pilot arming...";
+            pilot.ModeSwitch = RcModeSwitch.Hold;
+            // the arm switch acts on its edge: if it is already on (auto-disarmed after a landing), cycle it
+            if (pilot.ArmSwitch && double.IsNaN(_armOffUntil)) { pilot.ArmSwitch = false; _armOffUntil = _host.Time + 0.2; }
+            else if (!double.IsNaN(_armOffUntil) && _host.Time >= _armOffUntil) { pilot.ArmSwitch = true; _armOffUntil = double.NaN; }
+            else if (double.IsNaN(_armOffUntil)) pilot.ArmSwitch = true;
+            return;
+        }
+        _armOffUntil = double.NaN;
+        if (fbw.Mode == FlightMode.Idle)
+        {
+            if (!_launchTakeoffSent)
+            {
+                double alt = plan.Segments.FirstOrDefault()?.Waypoints?.FirstOrDefault()?.HeightM ?? 20;
+                _host.Laptop.SendCommand(CommandType.Takeoff, System.Math.Clamp(alt, 5, 40));
+                _launchTakeoffSent = true;
+            }
+            LaunchStatus = "taking off...";
+            return;
+        }
+        if (fbw.Mode is FlightMode.Manual or FlightMode.ManualAltitude) { pilot.ModeSwitch = RcModeSwitch.Hold; LaunchStatus = "pilot hands over (HOLD)..."; return; }
+        if (fbw.Mode == FlightMode.Takeoff) { LaunchStatus = "climbing..."; return; }
+        pilot.ModeSwitch = RcModeSwitch.Shot;
+        // start only once the drone has actually received the SHOT switch position over the RC link
+        if (_host.LastRcFrameSeen.ModeSwitch != RcModeSwitch.Shot) { LaunchStatus = "pilot enables AI authority (SHOT)..."; return; }
+        _host.Laptop.StartShot(plan);
+        _launchPlan = null;
+        Banner($"Mission started: {plan.Segments.Sum(sg => sg.Waypoints?.Length ?? 0)} waypoints, then {plan.EndAction}");
+    }
+
+    internal void StopMission()
+    {
+        _launchPlan = null;
+        _host.Laptop.StopShot();
+        Banner("Operator: mission stopped, holding");
+    }
+
+    internal void ForceLandPublic() => ForceLand();
 
     private void RunScreenshot()
     {
         _cam = Enum.TryParse<CamMode>(_opt.ScreenshotCamera, true, out var c) ? c : CamMode.Chase;
         double target = _opt.ScreenshotAtS;
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        while (_host.Time < target && !(_scenario?.Finished ?? false))
+        while (_screen != AppScreen.Boot && _host.Time < target && !(_scenario?.Finished ?? false))
         {
             AutoArm();
+            UpdateLaunch();
             Advance(0.05);
             // with an external AI the simulation must run in real time
             if (_bridge is not null) { double ahead = _host.Time - clock.Elapsed.TotalSeconds; if (ahead > 0) Thread.Sleep((int)(ahead * 1000)); }
@@ -115,7 +297,9 @@ internal sealed class SandboxApp : IDisposable
         {
             RenderPip();
             Raylib.BeginTextureMode(rt);
-            DrawFrame(w, h);
+            if (_screen == AppScreen.Map) Planner.Frame(w, h);
+            else if (_screen == AppScreen.Boot) { _boot ??= new BootMenu(this, _envId) { Wind = _windIdx }; _boot.Frame(w, h, false); }
+            else DrawFrame(w, h);
             Raylib.EndTextureMode();
         }
         var img = Raylib.LoadImageFromTexture(rt.Texture);
@@ -137,6 +321,9 @@ internal sealed class SandboxApp : IDisposable
         _logSeen = 0;
         _scenarioChecks = null;
         _trackedId = null;
+        _launchPlan = null;
+        RecordedS.Clear();
+        _lastRecTime = double.NaN;
         if (_opt.ScenarioId is string id && ScenarioLibrary.Find(id) is Scenario sc)
         {
             var (host, _, exec) = ScenarioRunner.Prepare(sc, _opt.Seed);
@@ -146,11 +333,14 @@ internal sealed class SandboxApp : IDisposable
         }
         else
         {
-            var cfg = new HostConfig { Seed = _opt.Seed };
-            if (_opt.WindMps > 0) cfg = cfg with { Simulation = new SimulationConfig { Wind = WindSpec.From(_opt.WindMps, 250, _opt.WindMps / 4) } };
+            var env = Environments.Find(_envId) ?? Environments.All[0];
+            _envId = env.Id;
+            var cfg = new HostConfig { Seed = _opt.Seed, Scene = env.Create() };
+            double wind = _opt.WindMps > 0 && !_sessionStarted ? _opt.WindMps : BootMenu.WindSpeeds[System.Math.Clamp(_windIdx, 0, BootMenu.WindSpeeds.Length - 1)];
+            if (wind > 0) cfg = cfg with { Simulation = new SimulationConfig { Wind = WindSpec.From(wind, 250, wind / 4) } };
             _host = new SimulationHost(cfg);
             _scenario = null;
-            Banner("Free flight. F1 = help. Enter = arm, T = take off, 3 = AI authority, F5..F9 = shots.");
+            Banner($"{env.Title}. F1 = help, Tab = map planner, Esc = menu. Enter = arm, T = take off, 3 = AI authority, F5..F9 = shots.");
         }
         if (_opt.ExternalAi)
         {
@@ -196,7 +386,8 @@ internal sealed class SandboxApp : IDisposable
         {
             _host.Advance(seconds);
         }
-        _trackedId = _host.Laptop.ActivePlan?.SubjectId;
+        _trackedId = _host.Laptop.TrackedSubjectId ?? _host.Laptop.ActivePlan?.SubjectId;
+        UpdateRecording();
 
         var events = _host.Recorder.Events;
         for (; _logSeen < events.Count; _logSeen++) _log.Add(events[_logSeen]);
@@ -219,6 +410,27 @@ internal sealed class SandboxApp : IDisposable
         }
     }
 
+    /// <summary>Accumulates, per record target, the time it was in the camera frame while its route leg was recording.</summary>
+    private void UpdateRecording()
+    {
+        double now = _host.Time;
+        double dt = double.IsNaN(_lastRecTime) ? 0 : System.Math.Clamp(now - _lastRecTime, 0, 1);
+        _lastRecTime = now;
+        RecordingTarget = null;
+        if (_host.Laptop.Shot is not { Recording: true } sh || _host.Fbw.Mode != FlightMode.Shot) return;
+        var t = sh.ActiveTarget;
+        RecordingTarget = t?.Name ?? t?.Id ?? "ahead";
+        if (t is null) return;
+        var point = t.SubjectId is string id ? _host.World.Subjects.FirstOrDefault(x => x.Id == id)?.Centre : new Vec3(t.North, t.East, -t.HeightM);
+        if (point is not Vec3 pt) return;
+        var w = _host.World;
+        if (Frames.ProjectToImage(pt, w.CameraPosition, w.CameraAttitude, w.Config.Camera, out double x, out double y) && System.Math.Abs(x) <= 1 && System.Math.Abs(y) <= 1)
+            RecordedS[t.Id] = RecordedS.GetValueOrDefault(t.Id) + dt;
+    }
+
+    /// <summary>Name of the target being recorded now (null = not recording).</summary>
+    internal string? RecordingTarget { get; private set; }
+
     // ==================================================================================================================
     // input
     // ==================================================================================================================
@@ -232,6 +444,16 @@ internal sealed class SandboxApp : IDisposable
         var pilot = _host.Pilot;
         var laptop = _host.Laptop;
         bool P(KeyboardKey k) => Raylib.IsKeyPressed(k);
+
+        // ---- screens ----------------------------------------------------------------------------------------------
+        if (_screen == AppScreen.Map)
+        {
+            if (P(KeyboardKey.Tab) || P(KeyboardKey.M) || P(KeyboardKey.Escape)) CloseMap();
+            if (P(KeyboardKey.P)) _paused = !_paused;
+            return;
+        }
+        if (P(KeyboardKey.Tab) || (P(KeyboardKey.M) && !ctrl)) { OpenMap(); return; }
+        if (P(KeyboardKey.Escape)) { if (_help) _help = false; else { _screen = AppScreen.Boot; return; } }
 
         // ---- simulation -----------------------------------------------------------------------------------------
         if (P(KeyboardKey.F1)) _help = !_help;
@@ -420,10 +642,11 @@ internal sealed class SandboxApp : IDisposable
     private void DrawScene(bool overlays)
     {
         var scene = _host.Scene;
-        WorldRenderer.Ground(scene);
+        WorldRenderer.Ground(scene, AerialFor(scene));
         WorldRenderer.Obstacles(scene);
         WorldRenderer.Subjects(_host.World.Subjects, overlays ? _trackedId : null);
-        WorldRenderer.Drone(_host.World, overlays ? _droneScale : 1, ModeColor(_host.Fbw.Mode));
+        // the gimbal camera does not draw its own airframe
+        if (overlays) WorldRenderer.Drone(_host.World, _droneScale, ModeColor(_host.Fbw.Mode));
         if (!overlays) return;
 
         // trail, reference, target, return path
@@ -456,6 +679,28 @@ internal sealed class SandboxApp : IDisposable
                     Raylib.DrawSphere(v, 0.6f, Color.Lime);
                     last = v;
                 }
+            }
+        }
+        if (_planners.GetValueOrDefault(_host.Scene.Id) is { } pl && pl.Waypoints.Count > 0)
+        {
+            var routeC = new Color(90, 170, 255, 255);
+            Vector3? last = null;
+            int active = _host.Laptop.Shot?.CurrentSegment?.Preset == ShotPreset.Route ? _host.Laptop.Shot.WaypointIndex : -1;
+            for (int i = 0; i < pl.Waypoints.Count; i++)
+            {
+                var wp = pl.Waypoints[i];
+                var v = R.V(new Vec2(wp.North, wp.East), wp.HeightM);
+                if (last is Vector3 lv) Raylib.DrawLine3D(lv, v, routeC);
+                Raylib.DrawSphere(v, i == active ? 1.4f : 0.9f, i == active ? Color.Lime : routeC);
+                Raylib.DrawLine3D(v, R.V(new Vec2(wp.North, wp.East), 0.1), R.A(routeC, 0.35f));
+                last = v;
+            }
+            foreach (var t in pl.Targets)
+            {
+                if (t.SubjectId is not null) continue;
+                var v = R.V(new Vec2(t.North, t.East), t.HeightM);
+                Raylib.DrawSphereWires(v, 2.5f, 6, 8, new Color(236, 92, 220, 255));
+                Raylib.DrawLine3D(v, R.V(new Vec2(t.North, t.East), 0.1), new Color(236, 92, 220, 120));
             }
         }
         var wind = _host.World.WindAtVehicle;
@@ -500,6 +745,9 @@ internal sealed class SandboxApp : IDisposable
     internal ScenarioExecutor? Scenario => _scenario;
     internal IReadOnlyList<CheckResult>? ScenarioChecks => _scenarioChecks;
     internal UdpBridge? Bridge => _bridge;
+    internal IEnumerable<Vec3> Trail => _trail;
+    internal string? TrackedId => _trackedId;
+    internal string? EnvironmentTitle => _host.Scene.Title;
 
     public void Dispose() => _bridge?.Dispose();
 }

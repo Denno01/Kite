@@ -16,7 +16,7 @@ internal static class Hud
     private static readonly Color Bad = new(255, 80, 70, 255);
     private static readonly Color Warn = new(255, 200, 60, 255);
 
-    private static void T(string s, int x, int y, int size = 16, Color? c = null) => Raylib.DrawText(s, x, y, size, c ?? Text);
+    private static void T(string s, int x, int y, int size = 16, Color? c = null) => Ui.Text(s, x, y, size, c ?? Text);
 
     public static void Draw(SandboxApp app, int w, int h)
     {
@@ -27,7 +27,7 @@ internal static class Hud
 
         // ---- top bar ---------------------------------------------------------------------------------------------
         Raylib.DrawRectangle(0, 0, w, 30, Panel);
-        string sim = $"KITE SANDBOX   t = {host.Time:F1} s   x{app.TimeScale:0.###}{(app.Paused ? "   PAUSED" : "")}   camera: {app.Cam}   (F1 help)";
+        string sim = $"KITE  ·  {host.Scene.Title}   t = {host.Time:F1} s   x{app.TimeScale:0.###}{(app.Paused ? "   PAUSED" : "")}   camera: {app.Cam}   (F1 help · Tab map · Esc menu)";
         if (app.Scenario is { } sc) sim += $"   scenario {sc.Run.Scenario.Id}: {sc.LastActionLabel}";
         if (app.Bridge is { } br) sim += $"   external AI: rx {br.Received} rej {br.Rejected} tx {br.Sent}";
         T(sim, 10, 7, 16);
@@ -79,6 +79,13 @@ internal static class Hud
             var tex = app.PipTexture.Texture;
             Raylib.DrawRectangle(rx - 4, ry - 4, tex.Width + 8, tex.Height + 44, Panel);
             Raylib.DrawTextureRec(tex, new Rectangle(0, 0, tex.Width, -tex.Height), new Vector2(rx, ry), Color.White);
+            if (app.RecordingTarget is string rec)
+            {
+                bool blink = ((int)(Raylib.GetTime() * 2) & 1) == 0;
+                Raylib.DrawRectangle(rx + 6, ry + 6, Ui.Measure("REC  " + rec, 14) + 30, 24, new Color(0, 0, 0, 150));
+                if (blink) Raylib.DrawCircle(rx + 17, ry + 18, 6, new Color(240, 40, 40, 255));
+                T("REC  " + rec, rx + 28, ry + 10, 14, Color.White);
+            }
             var gs = host.World.Gimbal;
             T($"gimbal  pitch {gs.PitchRad * MathUtil.Rad2Deg:F0}  pan {gs.YawRelRad * MathUtil.Rad2Deg:F0}  roll {gs.RollRad * MathUtil.Rad2Deg:F1} deg{(host.World.GimbalModel.AtLimit ? "  AT LIMIT" : "")}   (C hide)", rx, ry + tex.Height + 4, 14, host.World.GimbalModel.AtLimit ? Bad : Dim);
             var (rs, rh) = app.FootageRaw;
@@ -175,6 +182,7 @@ internal static class Hud
             "OPERATOR (dashboard)          T take off   G land   Shift+G FORCE LAND   H return home   Space hold   Y traffic",
             "  F5 follow car   F6 orbit hiker   F7 dolly   F8 reveal   F9 brief example   F10 stop shot",
             "  F11 (or the button) clear warnings and resume the paused shot",
+            "MAP PLANNER     Tab or M: full-screen map, waypoints and targets to record, FLY MISSION.  Esc: boot menu",
             "FAULTS (Ctrl+)  1 laptop link  2 RC link  3 GNSS  4 gust  5 battery 20%  6 motor damage",
             "                7 AI asks 200 m  8 AI target outside fence  9 mag disturbance  B hide subject  0 clear all",
             "SIMULATION      P pause   +/- time scale   V camera (chase, orbit, pilot view, top, gimbal)   E image stabilisation",
