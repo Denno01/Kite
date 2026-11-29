@@ -119,6 +119,18 @@ public enum CommandType
     /// (EASA GM1 UAS.OPEN.060(2)(b)). Accepted from the operator and from the AI.
     /// </summary>
     TrafficAvoid,
+    /// <summary>
+    /// Operator only: acknowledge the warnings that stopped the shot and go back to Shot mode, so the laptop can resume
+    /// its last plan. Accepted in flight from Hold (or from a return home the operator or the laptop link caused), with
+    /// the pilot's switch in SHOT and no blocking failsafe still active.
+    /// </summary>
+    ResumeShot,
+    /// <summary>
+    /// Operator only: forced landing in place (FlightMode.EmergencyLand). The drone descends at its normal landing rates
+    /// whatever the wind, brakes against the drift but never flies back to a spot, and accepts no further mode change
+    /// from the operator or the AI: only the pilot (sticks, mode switch, kill switch) can take over.
+    /// </summary>
+    ForceLand,
 }
 
 /// <summary>Discrete command. Param meaning depends on the type (Takeoff: altitude AGL in m, 0 = default).</summary>

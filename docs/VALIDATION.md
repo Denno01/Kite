@@ -52,6 +52,7 @@ unexpected violation of these invariants.
 | FBW-02 | Execute the Follow, Orbit, Dolly and Reveal presets and a free-text plan | S03 to S07 |
 | FBW-03 | Robust to wind, gusts, noisy tracking and model error | S02, S15, S41, Monte Carlo |
 | FBW-04 | Hold position in steady wind up to 15 m/s with tilt margin; estimate the wind on board | S18 |
+| SHOT-02 | Subject lost by the tracker: keep following its last known direction, aim the camera there, reacquire it | S19, Monte Carlo |
 | CAM-01 | Stabilised footage: camera shake < 0.2 deg RMS from the gimbal, < 0.15 deg after EIS, level horizon, in 8 m/s gusty wind | S09, Monte Carlo |
 | ENV-01 | Never above 120 m AGL whatever the AI asks (EASA UAS.OPEN.010) | S10 |
 | ENV-02 | Stay inside the operating area | S11 |
@@ -69,6 +70,8 @@ unexpected violation of these invariants.
 | FS-04 | GNSS loss: altitude-assisted manual flight, or emergency landing without RC | S33, S34 |
 | FS-05 | Manned traffic: abandon the shot and descend to 10 m | S35 |
 | FS-06 | Return home plans around no-fly zones | S36 |
+| FS-07 | After a failsafe the laptop pauses; the operator can clear the warnings and resume the same plan only when the cause is gone and the pilot's switch is in SHOT; the AI cannot | S37 |
+| FS-08 | Land in wind beyond the drone's capability (20 m/s, 5 m/s gusts) at a controlled sink rate (< 2.4 m/s), never stalling; operator forced landing that only the pilot can cancel | S38, S39 |
 | PRE-01 | Refuse to arm with an invalid operator registration string (EASA Opinion 06/2026 proposal) | S40 |
 
 Monte Carlo runs (S03, S04, S09, S30, S31) draw these per seed:

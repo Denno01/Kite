@@ -65,9 +65,22 @@ public sealed class LaptopStation
     public bool StartPending { get; private set; }
     private double _nextStartRetry;
 
+    /// <summary>
+    /// True when the drone left Shot mode on its own (failsafe, pilot switch or sticks, operator hold) while a plan was
+    /// running. The laptop then stops streaming objectives the drone would only reject, keeps tracking the subject, and
+    /// waits for the operator to clear the warnings and resume (<see cref="ResumeShot"/>).
+    /// </summary>
+    public bool Paused => Shot?.IsPaused == true;
+    /// <summary>Why the drone left Shot mode (its status text at that moment).</summary>
+    public string? PauseReason { get; private set; }
+    /// <summary>True after <see cref="ResumeShot"/> until the drone answers.</summary>
+    public bool ResumePending { get; private set; }
+    private double _resumeDeadline;
+
     /// <summary>Human-readable state of the laptop side (for the HUD).</summary>
     public string ShotStatus => Shot is null ? "no shot"
         : StartPending ? (LastTelemetry?.Mode == FlightMode.Hold ? "starting the shot..." : $"waiting: the drone must be holding in flight (now {LastTelemetry?.Mode})")
+        : ResumePending ? "resuming..."
         : Shot.Status;
 
     private void DesignateSubject()
@@ -107,12 +120,29 @@ public sealed class LaptopStation
         if (sendStartCommand) SendCommand(CommandType.StartShot);
     }
 
+    /// <summary>
+    /// Operator "clear warnings and resume": asks the drone to acknowledge the warnings and go back to Shot mode, and
+    /// continues the paused plan where it stopped. If the tracker has lost the subject, the operator re-designates it
+    /// (in the real dashboard: clicks it on the video). Returns false when there is nothing to resume.
+    /// </summary>
+    public bool ResumeShot()
+    {
+        if (Shot is null || !Paused || StartPending) return false;
+        if (Shot.SinceSeen(_host.Time) > 2.0) DesignateSubject();
+        ResumePending = true;
+        _resumeDeadline = _host.Time + 2.0;
+        SendCommand(CommandType.ResumeShot);
+        return true;
+    }
+
     /// <summary>Stops the executor and asks the drone to leave Shot mode.</summary>
     public void StopShot(bool sendStopCommand = true)
     {
         Shot = null;
         ActivePlan = null;
         StartPending = false;
+        ResumePending = false;
+        PauseReason = null;
         if (sendStopCommand) SendCommand(CommandType.StopShot);
     }
 
@@ -172,11 +202,37 @@ public sealed class LaptopStation
         SubjectTrack? track = null;
         var subjectId = ActivePlan?.SubjectId;
         var subject = subjectId is null ? null : _host.World.Subjects.FirstOrDefault(s => s.Id == subjectId);
+        Tracker.Occluded = _host.World.Faults.TrackerOcclusion;
         if (subject is not null)
             track = Tracker.Observe(time, subject, _host.World.CameraPosition, _host.World.CameraAttitude, _host.World.Config.Camera);
         if (track is not null) LastTrack = track;
 
         if (LastTelemetry is null) return;
+
+        // The drone left Shot mode by itself: pause instead of streaming objectives it can only reject. Continue as
+        // soon as the drone is back in Shot mode (after ResumeShot, or a StartShot sent by someone else).
+        var mode = LastTelemetry.Mode;
+        if (mode == FlightMode.Shot)
+        {
+            if (Shot.IsPaused) { Shot.Resume(time); PauseReason = null; }
+            ResumePending = false;
+        }
+        else
+        {
+            if (!Shot.IsPaused)
+            {
+                PauseReason = LastTelemetry.StatusText ?? mode.ToString();
+                Shot.Pause(time, $"drone in {mode} ({PauseReason})");
+            }
+            bool refused = LastVerdict is { Kind: VerdictKind.Rejected, Source: MessageSource.Operator } v && v.Time >= _resumeDeadline - 2.0;
+            if (ResumePending && (time > _resumeDeadline || refused)) ResumePending = false;
+        }
+        if (Shot.IsPaused)
+        {
+            Shot.Observe(time, track);
+            return;
+        }
+
         var objective = Shot.Update(time, LastTelemetry, track);
         if (objective is not null) SendObjective(objective);
 

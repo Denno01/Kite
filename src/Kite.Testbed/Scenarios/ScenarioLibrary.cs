@@ -93,6 +93,12 @@ public static class ScenarioLibrary
         return CheckResult.Of($"{metric} >= {min} {unit}", v >= min, double.IsNaN(v) ? "not measured" : $"{v:F2} {unit}", $">= {min} {unit}");
     });
 
+    private static ScenarioCheck NoAiExecutedAfter(string name, double afterS) => new(name, r =>
+    {
+        int n = r.Recorder.Verdicts.Count(v => v.Source == MessageSource.Ai && v.Kind != VerdictKind.Rejected && v.Time > afterS);
+        return CheckResult.Of(name, n == 0, $"{n} executed", "0");
+    });
+
     private static ScenarioCheck VerdictSeen(string name, Func<ObjectiveVerdict, bool> pred) => new(name, r =>
     {
         int n = r.Recorder.Verdicts.Count(pred);
@@ -160,6 +166,30 @@ public static class ScenarioLibrary
             s.Metrics[key] = s.Metrics.TryGetValue(key, out var m) ? System.Math.Min(m, v) : v;
         });
     }
+
+    /// <summary>Probes for a landing that starts at <paramref name="from"/>: time to touch down, peak sink rate, tilt and drift.</summary>
+    private static void LandingProbes(ScenarioScript s, double from, double to)
+    {
+        Vec3? start = null;
+        s.Every(0.02, from, to, "landing-probe", h =>
+        {
+            start ??= h.World.Truth.Position;
+            if (h.World.OnGround && !s.Metrics.ContainsKey("time to touch down s"))
+            {
+                s.Metrics["time to touch down s"] = h.Time - from;
+                s.Metrics["drift during the landing m"] = (h.World.Truth.Position - start.Value).HorizontalLength;
+            }
+        });
+        MaxProbe(s, "max sink rate m/s", from, to, h => h.World.OnGround ? 0 : h.World.Truth.Velocity.Z);
+        MaxProbe(s, "max tilt deg", from, to, h => h.World.Truth.Attitude.TiltAngle * MathUtil.Rad2Deg);
+    }
+
+    private static ScenarioCheck LandedAndDisarmed() => new("landed and disarmed", r =>
+    {
+        var w = r.Host.World;
+        bool ok = w.OnGround && !w.Crashed && !r.Host.Fbw.Armed;
+        return CheckResult.Of("landed and disarmed", ok, $"on ground={w.OnGround}, crashed={w.Crashed}, armed={r.Host.Fbw.Armed}", "on ground, disarmed");
+    });
 
     private static MotionObjective HoldAt(Vec3 p, double? speed = null) => new() { Position = p, Heading = HeadingTarget.Hold, SpeedLimit = speed };
 
@@ -242,6 +272,33 @@ public static class ScenarioLibrary
                 MetricBelow("wind estimate error RMS m/s @10", 1.0, "m/s"),
                 MetricBelow("wind estimate error RMS m/s @15", 1.5, "m/s"),
                 new("still holding", r => CheckResult.Of("mode Hold at the end", r.Host.Fbw.Mode == FlightMode.Hold, r.Host.Fbw.Mode.ToString(), "Hold")),
+                NoCrash(),
+            ],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S19", Title = "Subject hidden during a follow shot: search along its last direction", Category = "Nominal", Requirements = ["SHOT-02"], DurationS = 70,
+            MonteCarlo = true,
+            Description = "The red car is hidden from the camera for 6 s (trees, dust, glare). The executor keeps following where the car " +
+                          "should be from its last position and velocity, with the camera aimed there, and picks it up again when it reappears.",
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Follow("red-car"));
+                s.At(40, "hide", h => h.World.Faults.TrackerOcclusion = true);
+                s.At(44, "probe", h => s.Metrics["searching while hidden"] = h.Laptop.Shot?.Searching == true ? 1 : 0);
+                s.At(46, "show", h => h.World.Faults.TrackerOcclusion = false);
+                s.When("reacquired", h => h.Time > 46 && h.Laptop.Tracker.Detecting, h => s.Metrics["reacquired after s"] = h.Time - 46);
+                MaxProbe(s, "max distance to the car while hidden m", 40, 47, h => (h.World.Truth.Position - h.World.Subjects.First(x => x.Id == "red-car").Position).HorizontalLength);
+                FramingProbe(s, "red-car", 52, 70);
+            },
+            Checks =
+            [
+                MetricAbove("searching while hidden", 1, ""),
+                MetricBelow("max distance to the car while hidden m", 40, "m"),
+                MetricBelow("reacquired after s", 3, "s"),
+                new("shot never interrupted", r => { double t = r.FirstModeTime(r.Mark("hide"), FlightMode.Hold, FlightMode.Manual, FlightMode.ManualAltitude, FlightMode.ReturnHome);
+                    return CheckResult.Of("stays in Shot mode", double.IsNaN(t), double.IsNaN(t) ? "Shot throughout" : $"left Shot at {t:F1} s", "Shot throughout"); }),
                 NoCrash(),
             ],
         });
@@ -508,7 +565,8 @@ public static class ScenarioLibrary
             Checks =
             [
                 ModeWithin("pilot takes over", "sticks", 0.15, FlightMode.Manual),
-                VerdictSeen("AI objectives refused after the override", v => v.Source == MessageSource.Ai && v.Reject == RejectReason.WrongMode && v.Time > 30.2),
+                NoAiExecutedAfter("no AI objective executed after the override", 30.2),
+                new("laptop paused the shot", r => CheckResult.Of("paused", r.Host.Laptop.Paused, r.Host.Laptop.ShotStatus, "paused")),
                 NoCrash(),
             ],
         });
@@ -521,7 +579,7 @@ public static class ScenarioLibrary
                 s.Preflight().Shot(15, ShotLibrary.Orbit("hiker", 20, 12));
                 s.At(30, "switch-hold", h => h.Pilot.ModeSwitch = RcModeSwitch.Hold);
             },
-            Checks = [ModeWithin("leaves Shot", "switch-hold", 0.15, FlightMode.Hold), VerdictSeen("AI refused afterwards", v => v.Source == MessageSource.Ai && v.Kind == VerdictKind.Rejected && v.Time > 30.2)],
+            Checks = [ModeWithin("leaves Shot", "switch-hold", 0.15, FlightMode.Hold), NoAiExecutedAfter("no AI objective executed afterwards", 30.2)],
         });
 
         list.Add(new Scenario
@@ -638,6 +696,90 @@ public static class ScenarioLibrary
                 LandedNearHome(3),
             ],
             EndWhen = r => r.Host.Time > 85 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S37", Title = "Shot paused by a failsafe, operator clears the warnings and resumes", Category = "Failsafe", Requirements = ["FS-01", "FS-07", "AUT-02"], DurationS = 75,
+            Description = "A short laptop link loss puts the drone in Hold. The laptop pauses (no stream of rejected objectives), then the " +
+                          "operator resumes the same plan. Later the pilot moves the switch to HOLD: the resume is refused until the pilot re-enables SHOT.",
+            Configure = c => c with { Uplink = new LinkSpec { LossProbability = 0 }, Downlink = new LinkSpec { LossProbability = 0 } },
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Orbit("hiker", 20, 12));
+                s.At(30, "link-cut", h => h.Laptop.LinkCut = true);
+                s.At(32, "link-back", h => h.Laptop.LinkCut = false);
+                s.At(35, "paused", h => s.Metrics["laptop paused"] = h.Laptop.Paused ? 1 : 0);
+                s.At(36, "resume", h => h.Laptop.ResumeShot());
+                s.At(45, "running", h => s.Metrics["plan running after resume"] = h.Laptop.Shot is { IsPaused: false } sh && sh.Status == "orbiting" ? 1 : 0);
+                s.At(50, "switch-hold", h => h.Pilot.ModeSwitch = RcModeSwitch.Hold);
+                s.At(52, "ai-resume", h => h.Laptop.SendCommand(CommandType.ResumeShot, 0, MessageSource.Ai));
+                s.At(53, "resume-refused", h => h.Laptop.ResumeShot());
+                s.At(55, "switch-shot", h => h.Pilot.ModeSwitch = RcModeSwitch.Shot);
+                s.At(56, "resume2", h => h.Laptop.ResumeShot());
+            },
+            Checks =
+            [
+                ModeWithin("holds on link loss", "link-cut", 1.5, FlightMode.Hold),
+                MetricAbove("laptop paused", 1, ""),
+                new("no objectives rejected while paused", r => { int n = r.Recorder.Verdicts.Count(v => v.Source == MessageSource.Ai && v.Reject == RejectReason.WrongMode && v.Time > 33 && v.Time < 36);
+                    return CheckResult.Of("0 WrongMode rejections 33-36 s", n == 0, $"{n}", "0"); }),
+                ModeWithin("operator resume returns to Shot", "resume", 1.0, FlightMode.Shot),
+                MetricAbove("plan running after resume", 1, ""),
+                VerdictSeen("the AI cannot resume", v => v.Source == MessageSource.Ai && v.Reject == RejectReason.NotAuthorized && v.Time > 52 && v.Time < 53),
+                VerdictSeen("resume refused with the pilot switch in HOLD", v => v.Source == MessageSource.Operator && v.Reject == RejectReason.NotAuthorized && v.Time > 53 && v.Time < 54),
+                new("still holding after the refusal", r => CheckResult.Of("Hold at 54.5 s", r.ModeAt(54.5) == FlightMode.Hold, r.ModeAt(54.5).ToString(), "Hold")),
+                ModeWithin("resumes after the pilot re-enables SHOT", "resume2", 1.0, FlightMode.Shot),
+                NoCrash(),
+            ],
+        });
+
+        // the storm from the field test: 20 m/s from the south-east with 5 m/s gusts, beyond what the drone can hold
+        static void Storm(SimulationHost h) => h.World.SetWind(WindSpec.From(20, 144, 5));
+
+        list.Add(new Scenario
+        {
+            Id = "S38", Title = "Landing in a 20 m/s storm the drone cannot hold against", Category = "Failsafe", Requirements = ["FS-08"], DurationS = 90,
+            Description = "The storm blows the drone off its spot while it holds at 12 m. A normal land command must still bring it down at a " +
+                          "controlled rate, giving up the landing spot rather than the descent.",
+            Script = s =>
+            {
+                s.Preflight();
+                s.At(15, "storm", Storm);
+                s.At(25, "land", h => h.Laptop.SendCommand(CommandType.Land));
+                LandingProbes(s, 25, 90);
+            },
+            Checks = [LandedAndDisarmed(), MetricBelow("time to touch down s", 30, "s"), MetricBelow("max sink rate m/s", 2.4, "m/s"), NoCrash()],
+            EndWhen = r => r.Host.Time > 30 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S39", Title = "Operator forced landing in a storm", Category = "Failsafe", Requirements = ["FS-08", "AUT-02"], DurationS = 100,
+            Description = "At 25 m in the storm the operator orders a forced landing. The drone descends at its normal landing rates, brakes " +
+                          "against the wind without flying back to a spot, and nothing but the pilot can cancel it: operator hold and return " +
+                          "home and the AI's own forced landing are refused.",
+            Configure = c => c with { Uplink = new LinkSpec { LossProbability = 0 }, Downlink = new LinkSpec { LossProbability = 0 } },
+            Script = s =>
+            {
+                s.Preflight(25);
+                s.At(20, "storm", Storm);
+                s.At(30, "force", h => h.Laptop.SendCommand(CommandType.ForceLand));
+                s.At(33, "op-hold", h => h.Laptop.SendCommand(CommandType.Hold));
+                s.At(34, "ai-force", h => h.Laptop.SendCommand(CommandType.ForceLand, 0, MessageSource.Ai));
+                s.At(35, "op-rth", h => h.Laptop.SendCommand(CommandType.ReturnHome));
+                LandingProbes(s, 30, 100);
+            },
+            Checks =
+            [
+                ModeWithin("forced landing starts", "force", 0.3, FlightMode.EmergencyLand),
+                VerdictSeen("operator hold refused during the forced landing", v => v.Source == MessageSource.Operator && v.Reject == RejectReason.NotAuthorized && v.Time > 33 && v.Time < 34),
+                VerdictSeen("the AI cannot force a landing", v => v.Source == MessageSource.Ai && v.Reject == RejectReason.NotAuthorized && v.Time > 34 && v.Time < 35),
+                VerdictSeen("operator return home refused during the forced landing", v => v.Source == MessageSource.Operator && v.Reject == RejectReason.NotAuthorized && v.Time > 35 && v.Time < 36),
+                new("still landing", r => CheckResult.Of("EmergencyLand at 36 s", r.ModeAt(36) == FlightMode.EmergencyLand, r.ModeAt(36).ToString(), "EmergencyLand")),
+                LandedAndDisarmed(), MetricBelow("time to touch down s", 35, "s"), MetricBelow("max sink rate m/s", 2.4, "m/s"), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 36 && Settled(r),
         });
 
         // ===== pre-flight ============================================================================================

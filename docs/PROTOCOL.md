@@ -89,7 +89,9 @@ drone brakes to a hover. It stays in Shot mode, so the stream can resume.
 | `takeoff` | yes | no | vehicle armed on the ground, RC link up. `param` = altitude (m) |
 | `startShot` | yes | no | only in flight, from Hold, with the pilot's RC switch in SHOT |
 | `stopShot` | yes | yes | back to Hold |
-| `hold`, `land`, `returnHome` | yes | yes | not while the pilot is flying manually (`hold`) |
+| `resumeShot` | yes | no | clear warnings and go back to Shot after a failsafe, pilot or operator hold: in flight, from Hold (or a return home not caused by the pilot's switch), RC switch in SHOT, no blocking failsafe active. The laptop then continues its paused plan |
+| `hold`, `land`, `returnHome` | yes | yes | not while the pilot is flying manually (`hold`), not during a forced landing |
+| `forceLand` | yes | no | forced landing in place whatever the wind: descends at the landing rates, accepts wind drift. Afterwards no laptop command can change the mode; only the pilot can take over |
 | `trafficAvoid` | yes | yes | manned aircraft seen: abort the shot, descend to 10 m, hold |
 | `arm`, `disarm` | only if `AllowOperatorArm` | no | arming is from the RC by default |
 | `terminate` | no | no | flight termination only from the pilot's RC kill switch |
@@ -98,7 +100,8 @@ drone brakes to a hover. It stays in Shot mode, so the stream can resume.
 
 Send at least **5 Hz**, also when idle. Any valid message keeps the link alive. After **1 s** of silence the drone
 declares the laptop link lost. In Shot mode it brakes and holds, and after **10 s** more it returns home. Regaining the
-link never resumes a shot automatically: the operator must send `startShot` again.
+link never resumes a shot automatically: the operator must send `resumeShot` (or `startShot`). While the drone is
+not in Shot mode the laptop should stop streaming objectives (they are only rejected) and keep tracking.
 
 ## 5. Drone to laptop
 

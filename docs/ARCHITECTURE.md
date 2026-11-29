@@ -102,7 +102,7 @@ stateDiagram-v2
   [*] --> Idle
   Idle --> Takeoff: armed (RC) + Takeoff command
   Takeoff --> Hold: altitude reached
-  Hold --> Shot: RC switch in Shot + operator StartShot
+  Hold --> Shot: RC switch in Shot + operator StartShot / ResumeShot (no blocking failsafe)
   Shot --> Hold: StopShot / switch out of Shot / laptop link lost / tracking lost
   Hold --> ReturnHome: command / return switch / failsafe
   Shot --> ReturnHome: RC lost / battery low / link lost > delay
@@ -114,6 +114,10 @@ stateDiagram-v2
   ReturnHome --> Manual: stick override
   Manual --> ManualAltitude: GNSS lost
   Shot --> EmergencyLand: battery critical / no position and no RC
+  Hold --> EmergencyLand: operator ForceLand
+  Land --> EmergencyLand: no descent progress for 6 s
+  EmergencyLand --> Manual: pilot sticks / switch (only the pilot)
+  EmergencyLand --> Idle: landed (auto-disarm)
   Manual --> Terminated: kill switch
   Shot --> Terminated: kill switch
 ```
@@ -126,15 +130,44 @@ stateDiagram-v2
 | Objective stream stops | active objective TTL expired | brake to a hover, stay in Shot | yes |
 | RC link lost | receiver failsafe or no frames for 0.5 s | return home (emergency land without position); arming blocked | n/a |
 | Battery low | fuel gauge < 25 % | return home once | yes |
-| Battery critical | fuel gauge < 12 % | land in place | yes |
+| Battery critical | fuel gauge < 12 % | forced landing in place | yes |
+| Operator forced landing | operator `forceLand` | forced landing in place, whatever the wind | yes (only the pilot) |
+| Landing stalled | normal landing has not descended 0.5 m in 6 s | forced landing in place | yes |
 | Geofence / ceiling / VLOS breach | estimated position outside the envelope | hold at a point projected inside, descend below ceiling | Manual is fenced too |
 | GNSS lost | no 3D fix for 1 s | with RC: altitude-assist manual; without RC: emergency land | yes |
-| Tracking lost | > 15 m from reference for 3 s | Shot to Hold | yes |
+| Tracking lost | > 15 m from reference for 3 s (the reference waits for the vehicle beyond 5 m, so this means the vehicle cannot reach it, e.g. wind beyond its capability) | Shot to Hold | yes |
+| Subject lost by the tracker | no detection for 2 s (laptop side) | executor follows the subject's last known direction and speed for `lostSearchS` (10 s), camera aimed at the prediction; then holds and keeps looking | yes |
 | Attitude upset | tilt > 60 deg for 0.5 s | critical event; crash on the ground disarms | - |
 | Manned traffic | operator or AI `trafficAvoid` | leave the shot, descend to 10 m, hold | yes |
 | Uninvolved person | `bystanders` in objectives | target and velocity kept max(30 m, height, 2 s x vmax) away | - |
 | Pilot low-speed switch | RC switch | ground speed capped (3 m/s default) in every mode | - |
 | Pilot kill switch | RC switch | motors off immediately | - |
+
+**Leaving and resuming a shot.** Whenever the drone leaves Shot mode on its own (failsafe, pilot, operator hold) the
+laptop pauses the plan: it stops streaming objectives and keeps tracking. The operator's `resumeShot` command
+acknowledges the warnings and continues the same plan where it stopped. The drone accepts it only in flight, from Hold
+(or from a return home that the pilot's switch did not cause), with the pilot's switch in SHOT and none of these still
+active: RC loss, battery low/critical, geofence/ceiling/VLOS breach, GNSS loss, estimator failure, tracking loss,
+attitude upset. The AI cannot send it, and after a stick override the pilot must move the switch to HOLD and back to
+SHOT first. `startShot` is refused under the same failsafes.
+
+**Landing in wind beyond the drone's capability.** A landing never waits for the horizontal position:
+
+* The trajectory shaper leashes horizontal and vertical lag separately, so a drone blown sideways still descends.
+* The position controller gives vertical thrust priority over tilt.
+* A normal `land` holds its spot, but when the wind pushes the drone more than 5 m away the spot follows it, so it
+  never flies a long way back low over the ground.
+
+The **forced landing** (`EmergencyLand`; operator `forceLand`, battery critical, stalled landing, or no position and
+no RC):
+
+* descends at the normal landing rates (2 m/s, then 0.7 m/s below 8 m);
+* brakes against the drift (zero ground speed set point, full tilt available) but never flies back to a spot;
+* refuses `land`, `hold`, `returnHome`, `startShot`, `resumeShot` and `trafficAvoid`; only the pilot can take over
+  (sticks, mode switch, return switch, kill switch).
+
+It never stops the motors in the air. Touchdown is also detected by ground contact (thrust held far below hover while
+descending), because strong wind upsets the barometer and the velocity estimate.
 
 Every automatic path (Hold, Shot, Manual position-assist, Return home) goes through the same envelope. Return home
 climbs to 30 m, then flies a route planned around no-fly zones (visibility graph). The braking-distance limiter

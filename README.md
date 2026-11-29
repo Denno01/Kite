@@ -37,7 +37,12 @@ Then try:
 * **Ctrl+7** to make the AI ask for 200 m altitude;
 * the **WIND** panel: drag the compass and the speed/gust sliders to see the drift, the tilt margin and the drone's own
   wind estimate;
-* **E** to toggle electronic image stabilisation in the camera view.
+* **E** to toggle electronic image stabilisation in the camera view;
+* **Ctrl+B** to hide the subject from the camera (trees, dust, glare): the drone keeps following the subject's last
+  known direction and picks it up again when it reappears;
+* **F11**, or the **CLEAR WARNINGS & RESUME** button in the LAPTOP panel, after a failsafe has paused the shot;
+* **Shift+G**, or the red **FORCE LAND** button: the drone descends in place whatever the wind (try it with the wind
+  sliders at maximum). Only the pilot's sticks or switches can take over.
 
 Other ways to run the sandbox:
 

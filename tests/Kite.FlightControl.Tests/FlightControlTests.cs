@@ -247,6 +247,54 @@ public class ShaperTests
         Assert.True(maxX < 80.5, $"overshoot to {maxX}");
         Assert.Equal(80, shaper.Position.X, 1);
     }
+
+    [Fact]
+    public void Descent_ContinuesWhenTheWindHasBlownTheVehicleFarAway()
+    {
+        // regression: a 3D leash froze the whole reference, so a drone blown 150 m off its spot never landed
+        var lim = OperationalLimits.Default;
+        var env = new EnvelopeProtection(lim, new SiteConfig());
+        var shaper = new TrajectoryShaper(lim);
+        shaper.Reset(VehicleState.AtRest(0, new Vec3(0, 0, -12), 0));
+        var input = new ShaperInput { Target = Vec3.Zero, VerticalVelocityOnly = true, FeedForward = new Vec3(0, 0, 2), MaxHorizontalSpeed = 10, MaxClimbRate = 3, MaxDescentRate = 2 };
+        for (int i = 0; i < 250; i++)
+            shaper.Update(input, VehicleState.AtRest(0, new Vec3(150, 0, shaper.Position.Z), 0), env, 0.02);
+        Assert.True(shaper.Position.Z > -5, $"reference still at {-shaper.Position.Z:F1} m");
+    }
+
+    [Fact]
+    public void KeepNear_PullsTheHorizontalReferenceToTheVehicle()
+    {
+        var shaper = new TrajectoryShaper(OperationalLimits.Default);
+        shaper.Reset(VehicleState.AtRest(0, new Vec3(0, 0, -10), 0));
+        shaper.KeepNear(VehicleState.AtRest(0, new Vec3(30, 0, -10), 0), 5);
+        Assert.Equal(25, shaper.Position.X, 6);
+        Assert.Equal(-10, shaper.Position.Z, 6);
+    }
+}
+
+public class LandDetectorTests
+{
+    [Fact]
+    public void GroundContact_IsDetectedDespiteAPhantomDescentEstimate()
+    {
+        // strong wind upsets the baro: the estimate shows 0.6 m and a slow descent while the drone sits on the ground
+        var d = new LandDetector();
+        d.Force(false);
+        var s = VehicleState.AtRest(0, new Vec3(0, 0, -0.6), 0) with { Velocity = new Vec3(0.2, 0, 0.4) };
+        for (int i = 0; i < 100; i++) d.Update(i * 0.02, s, 3, 15, descentCommanded: true, armed: true);
+        Assert.True(d.Landed);
+    }
+
+    [Fact]
+    public void NoGroundContact_WhileThrustIsNearHover()
+    {
+        var d = new LandDetector();
+        d.Force(false);
+        var s = VehicleState.AtRest(0, new Vec3(0, 0, -1.5), 0) with { Velocity = new Vec3(0, 0, 0.7) };
+        for (int i = 0; i < 200; i++) d.Update(i * 0.02, s, 14, 15, descentCommanded: true, armed: true);
+        Assert.False(d.Landed);
+    }
 }
 
 public class ValidatorAndAuthorityTests
@@ -278,6 +326,8 @@ public class ValidatorAndAuthorityTests
     [InlineData(CommandType.StartShot)]
     [InlineData(CommandType.Terminate)]
     [InlineData(CommandType.Disarm)]
+    [InlineData(CommandType.ResumeShot)]
+    [InlineData(CommandType.ForceLand)]
     public void Ai_CannotSendPrivilegedCommands(CommandType type)
     {
         var fc = new FlightComputer(new FlightControlConfig());
@@ -292,6 +342,22 @@ public class ValidatorAndAuthorityTests
         var fc = new FlightComputer(new FlightControlConfig());
         var v = fc.OnCommand(new CommandMessage(new MessageHeader(MessageSource.Operator, 1, 0, 1), new VehicleCommand(CommandType.Terminate)), 0);
         Assert.Equal(RejectReason.NotAuthorized, v.Reject);
+    }
+
+    [Fact]
+    public void ResumeShotOnTheGround_IsWrongMode()
+    {
+        var fc = new FlightComputer(new FlightControlConfig());
+        var v = fc.OnCommand(new CommandMessage(new MessageHeader(MessageSource.Operator, 1, 0, 1), new VehicleCommand(CommandType.ResumeShot)), 0);
+        Assert.Equal(RejectReason.WrongMode, v.Reject);
+    }
+
+    [Fact]
+    public void ForceLandOnTheGround_IsWrongMode()
+    {
+        var fc = new FlightComputer(new FlightControlConfig());
+        var v = fc.OnCommand(new CommandMessage(new MessageHeader(MessageSource.Operator, 1, 0, 1), new VehicleCommand(CommandType.ForceLand)), 0);
+        Assert.Equal(RejectReason.WrongMode, v.Reject);
     }
 
     [Fact]

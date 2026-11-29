@@ -48,6 +48,12 @@ public sealed record ShotParameters
     public double MaxSpeedMps { get; init; } = 12;
     /// <summary>The subject position is predicted this far ahead to compensate tracking and control latency.</summary>
     public double LeadTimeS { get; init; } = 0.3;
+    /// <summary>
+    /// When the tracker loses the subject, keep flying the shot towards where the subject should be (last position plus
+    /// last velocity) for this long, so it comes back into frame. After that, hold and keep looking at the last
+    /// predicted position until the subject is detected again. 0 = hold as soon as the subject is lost.
+    /// </summary>
+    public double LostSearchS { get; init; } = 10;
 }
 
 /// <summary>One step of a shot plan.</summary>
@@ -106,12 +112,13 @@ public static class ShotPlanJson
                 if (s.DurationS < 0 || !double.IsFinite(s.DurationS)) errors.Add($"{at}: duration must be >= 0");
                 if (s.TransitionS < 0 || !double.IsFinite(s.TransitionS)) errors.Add($"{at}: transition must be >= 0");
                 foreach (var (name, v) in new[] { ("distanceM", p.DistanceM), ("orbitRadiusM", p.OrbitRadiusM), ("dollyStartDistanceM", p.DollyStartDistanceM),
-                             ("dollyEndDistanceM", p.DollyEndDistanceM), ("dollySpeedMps", p.DollySpeedMps), ("revealPullbackM", p.RevealPullbackM), ("maxSpeedMps", p.MaxSpeedMps) })
+                             ("dollyEndDistanceM", p.DollyEndDistanceM), ("dollySpeedMps", p.DollySpeedMps), ("revealPullbackM", p.RevealPullbackM), ("maxSpeedMps", p.MaxSpeedMps), ("lostSearchS", p.LostSearchS) })
                     if (!(v >= 0) || !double.IsFinite(v)) errors.Add($"{at}: {name} must be a non-negative number");
                 foreach (var (name, v) in new[] { ("heightM", p.HeightM), ("revealStartHeightM", p.RevealStartHeightM), ("revealEndHeightM", p.RevealEndHeightM) })
                     if (!(v >= 0) || v > maxHeightM) errors.Add($"{at}: {name} must be between 0 and {maxHeightM} m");
                 if (System.Math.Abs(p.FrameOffsetX) > 1 || System.Math.Abs(p.FrameOffsetY) > 1) errors.Add($"{at}: frame offsets must be within [-1, 1]");
                 if (s.Preset == ShotPreset.Orbit && p.OrbitRadiusM < 3) errors.Add($"{at}: orbit radius below 3 m");
+                if (p.LostSearchS > 60) errors.Add($"{at}: lostSearchS above 60 s");
                 if (p.MaxSpeedMps > 19) errors.Add($"{at}: maxSpeedMps above 19 m/s is never allowed");
             }
         }

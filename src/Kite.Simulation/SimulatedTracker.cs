@@ -45,6 +45,9 @@ public sealed class SimulatedTracker
     /// <summary>True when the last observation was an actual detection.</summary>
     public bool Detecting { get; private set; }
 
+    /// <summary>Fault injection: the subject is hidden from the camera (trees, a building, dust, sun glare).</summary>
+    public bool Occluded { get; set; }
+
     /// <summary>
     /// The operator designates the subject (clicks it on the dashboard map/video): the tracker starts from this
     /// position even before the camera sees it.
@@ -62,7 +65,7 @@ public sealed class SimulatedTracker
         double range = (subject.Centre - cameraPosition).Length;
         bool inFrame = Frames.ProjectToImage(subject.Centre, cameraPosition, cameraAttitude, camera, out double x, out double y)
                        && System.Math.Abs(x) < Spec.FrameMargin && System.Math.Abs(y) < Spec.FrameMargin;
-        Detecting = inFrame && range < Spec.MaxRangeM && _rng.NextDouble() < Spec.DetectionProbability;
+        Detecting = !Occluded && inFrame && range < Spec.MaxRangeM && _rng.NextDouble() < Spec.DetectionProbability;
         if (Detecting)
         {
             double sigma = Spec.PositionNoiseM + Spec.RangeNoiseFraction * range;

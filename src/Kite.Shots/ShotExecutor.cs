@@ -22,6 +22,7 @@ public sealed class ShotExecutor
     private double _orbitAngle0, _bearing0;
     private Vec3 _segStartDrone;
     private Vec3? _subject, _subjectVel;
+    private double _pausedAt = double.NaN;
     private double _subjectHeading;
     private double _lastSeen = double.NegativeInfinity;
     private Vec3? _lostHold;
@@ -44,6 +45,51 @@ public sealed class ShotExecutor
     public string Status { get; private set; } = "not started";
     /// <summary>Last subject estimate used (after prediction).</summary>
     public Vec3? SubjectEstimate => _subject;
+    /// <summary>Seconds since the tracker last actually detected the subject (infinite if never).</summary>
+    public double SinceSeen(double time) => time - _lastSeen;
+    /// <summary>True while the subject is not detected and the executor is flying towards its predicted position.</summary>
+    public bool Searching { get; private set; }
+    /// <summary>True after the search time ran out: holding and waiting for the subject to be detected again.</summary>
+    public bool WaitingForSubject { get; private set; }
+    public bool IsPaused => !double.IsNaN(_pausedAt);
+
+    /// <summary>
+    /// The drone left Shot mode (failsafe, pilot, operator): stop producing objectives and freeze the shot's clocks.
+    /// The tracker should still be fed through <see cref="Observe"/> so the subject estimate stays current.
+    /// </summary>
+    public void Pause(double time, string reason)
+    {
+        if (!IsPaused) _pausedAt = time;
+        Status = "paused: " + reason;
+    }
+
+    /// <summary>Continues the plan where it was paused: same segment, its elapsed time not counting the pause.</summary>
+    public void Resume(double time)
+    {
+        if (!IsPaused) return;
+        double paused = System.Math.Max(0, time - _pausedAt);
+        _segStart += paused;
+        if (!double.IsNaN(_moveStart)) _moveStart += paused;
+        _pausedAt = double.NaN;
+        _lostHold = null;
+        Status = "resumed";
+    }
+
+    /// <summary>
+    /// Feeds one tracker output. Only real detections update the subject filter; while the subject is not visible its
+    /// position is dead-reckoned from the last filtered position and velocity (see <see cref="Update"/>).
+    /// </summary>
+    public void Observe(double time, SubjectTrack? track)
+    {
+        if (track is not SubjectTrack tr || !tr.Visible || !tr.Position.IsFinite) return;
+        var vel = FilterSubject(time, tr.Position, tr.Velocity.IsFinite ? tr.Velocity : Vec3.Zero, out _);
+        if (vel.HorizontalLength > 0.5)
+        {
+            double h = System.Math.Atan2(vel.Y, vel.X);
+            _subjectHeading = _lastSeen == double.NegativeInfinity ? h : _subjectHeading + 0.3 * MathUtil.WrapPi(h - _subjectHeading);
+        }
+        _lastSeen = time;
+    }
 
     // Alpha-beta filter on the subject: detections are noisy (about 0.3 m), and every centimetre of noise would
     // become camera shake. Tuned for ~1 Hz bandwidth at 10-20 Hz updates.
@@ -91,7 +137,7 @@ public sealed class ShotExecutor
     public MotionObjective? Update(double time, Telemetry telemetry, SubjectTrack? track)
     {
         if (!_started) Start(time);
-        if (IsFinished) return null;
+        if (IsFinished || IsPaused) return null;
         var drone = telemetry.Position;
 
         // ---- segment sequencing ----------------------------------------------------------------------------
@@ -116,24 +162,25 @@ public sealed class ShotExecutor
         var p = seg.Parameters;
 
         // ---- subject estimate --------------------------------------------------------------------------------
-        if (track is SubjectTrack tr && tr.Position.IsFinite)
-        {
-            var vel = FilterSubject(time, tr.Position, tr.Velocity.IsFinite ? tr.Velocity : Vec3.Zero, out var filtered);
-            _subject = filtered + vel * p.LeadTimeS;
-            _subjectVel = vel;
-            if (vel.HorizontalLength > 0.5)
-            {
-                double h = System.Math.Atan2(vel.Y, vel.X);
-                _subjectHeading = _lastSeen == double.NegativeInfinity ? h : _subjectHeading + 0.3 * MathUtil.WrapPi(h - _subjectHeading);
-            }
-            if (tr.Visible) _lastSeen = time;
-        }
+        // Lost subject (wind pushed the camera off it, occlusion, glare...): for LostSearchS seconds keep flying the shot
+        // around where the subject should be by now, following its last known direction and speed, with the camera
+        // aimed there so the tracker can pick it up again. Then stop extrapolating, hold, and keep looking.
+        Observe(time, track);
+        double sinceSeen = time - _lastSeen;
+        double search = System.Math.Max(0, p.LostSearchS);
         bool needsSubject = seg.Preset != ShotPreset.Hold;
-        bool lost = needsSubject && (_subject is null || time - _lastSeen > SubjectLostAfterS);
-        if (lost)
+        Searching = needsSubject && !double.IsNaN(_fTime) && sinceSeen > SubjectLostAfterS && sinceSeen <= SubjectLostAfterS + search;
+        WaitingForSubject = needsSubject && (double.IsNaN(_fTime) || sinceSeen > SubjectLostAfterS + search);
+        if (!double.IsNaN(_fTime))
+        {
+            double coast = MathUtil.Clamp(time - _fTime, 0, SubjectLostAfterS + search);
+            _subjectVel = WaitingForSubject ? Vec3.Zero : _fVel;
+            _subject = _fPos + _fVel * (coast + (WaitingForSubject ? 0 : p.LeadTimeS));
+        }
+        if (WaitingForSubject)
         {
             _lostHold ??= drone;
-            Status = "subject lost: holding";
+            Status = _subject is null ? "no subject detected: holding" : "subject lost: holding, looking where it was expected";
             var lookAt = _subject ?? drone + Frames.HeadingVector(telemetry.Attitude.Yaw) * 20;
             return new MotionObjective
             {
@@ -230,6 +277,7 @@ public sealed class ShotExecutor
             vel3 *= w;
         }
         _lastOutput = pos;
+        if (Searching) Status = $"subject lost: following its last direction ({SubjectLostAfterS + search - sinceSeen:F0} s left)";
 
         return new MotionObjective
         {

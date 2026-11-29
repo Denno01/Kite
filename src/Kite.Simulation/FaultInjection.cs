@@ -39,10 +39,13 @@ public sealed class FaultInjection
     /// <summary>When true the barometer keeps reporting the last value it measured before the fault (stuck sensor).</summary>
     public bool BaroFrozen { get; set; }
 
+    /// <summary>The tracked subject is hidden from the camera (occlusion, dust, glare): the AI tracker cannot detect it.</summary>
+    public bool TrackerOcclusion { get; set; }
+
     /// <summary>True when no fault is active.</summary>
     public bool IsHealthy =>
         !GnssOutage && GnssOffset == Vec3.Zero && BatteryDrainMultiplier == 1.0 && ExtraWind == Vec3.Zero &&
-        MagDisturbance == Vec3.Zero && ImuGyroBias == Vec3.Zero && !BaroFrozen &&
+        MagDisturbance == Vec3.Zero && ImuGyroBias == Vec3.Zero && !BaroFrozen && !TrackerOcclusion &&
         MotorEfficiency[0] == 1.0 && MotorEfficiency[1] == 1.0 && MotorEfficiency[2] == 1.0 && MotorEfficiency[3] == 1.0;
 
     /// <summary>Removes every fault.</summary>
@@ -56,6 +59,7 @@ public sealed class FaultInjection
         MagDisturbance = Vec3.Zero;
         ImuGyroBias = Vec3.Zero;
         BaroFrozen = false;
+        TrackerOcclusion = false;
     }
 
     /// <summary>Sanitised efficiency of motor <paramref name="index"/>, in [0, 1.5].</summary>

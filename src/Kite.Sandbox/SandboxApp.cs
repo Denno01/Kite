@@ -56,6 +56,11 @@ internal sealed class SandboxApp : IDisposable
     private IReadOnlyList<CheckResult>? _scenarioChecks;
     private string? _trackedId;
     internal WindPanel Wind { get; } = new();
+    /// <summary>Verdicts and events older than this were dismissed by the operator (F11 / CLEAR button).</summary>
+    internal double WarningsClearedAt { get; private set; } = double.NegativeInfinity;
+    /// <summary>Screen rectangle of the "clear warnings and resume" button, set by the HUD.</summary>
+    internal Rectangle ResumeButton { get; set; }
+    internal Rectangle ForceLandButton { get; set; }
 
     public SandboxApp(SandboxOptions options) => _opt = options;
 
@@ -252,7 +257,8 @@ internal sealed class SandboxApp : IDisposable
 
             // ---- operator dashboard -------------------------------------------------------------------------------
             if (P(KeyboardKey.T)) { laptop.SendCommand(CommandType.Takeoff, 12); Banner("Operator: take off to 12 m"); }
-            if (P(KeyboardKey.G)) { laptop.SendCommand(CommandType.Land); Banner("Operator: land"); }
+            if (P(KeyboardKey.G) && !shift) { laptop.SendCommand(CommandType.Land); Banner("Operator: land"); }
+            if (P(KeyboardKey.G) && shift) ForceLand();
             if (P(KeyboardKey.H)) { laptop.SendCommand(CommandType.ReturnHome); Banner("Operator: return home"); }
             if (P(KeyboardKey.Space)) { laptop.SendCommand(CommandType.Hold); Banner("Operator: hold"); }
             if (P(KeyboardKey.Y)) { laptop.SendCommand(CommandType.TrafficAvoid); Banner("Operator: manned traffic, descend"); }
@@ -262,6 +268,7 @@ internal sealed class SandboxApp : IDisposable
             if (P(KeyboardKey.F8)) StartPlan(ShotLibrary.Reveal("hiker", 25));
             if (P(KeyboardKey.F9)) StartPlan(ShotLibrary.ExampleFromBrief());
             if (P(KeyboardKey.F10)) { laptop.StopShot(); Banner("Operator: stop shot"); }
+            if (P(KeyboardKey.F11)) ClearWarningsAndResume();
         }
         else
         {
@@ -275,6 +282,7 @@ internal sealed class SandboxApp : IDisposable
             if (P(KeyboardKey.Six)) { f.MotorEfficiency[0] = f.MotorEfficiency[0] < 1 ? 1 : 0.7; Banner("FAULT motor 1 efficiency " + f.MotorEfficiency[0]); }
             if (P(KeyboardKey.Seven)) { laptop.SendObjective(new MotionObjective { Position = new Vec3(0, 0, -200) }); Banner("HOSTILE: AI asks for 200 m altitude"); }
             if (P(KeyboardKey.Eight)) { laptop.SendObjective(new MotionObjective { Position = new Vec3(0, -400, -20) }); Banner("HOSTILE: AI target outside the geofence"); }
+            if (P(KeyboardKey.B)) { f.TrackerOcclusion = !f.TrackerOcclusion; Banner("FAULT subject " + (f.TrackerOcclusion ? "HIDDEN from the camera (occlusion)" : "visible again")); }
             if (P(KeyboardKey.Nine)) { f.MagDisturbance = f.MagDisturbance == Vec3.Zero ? new Vec3(0.2, 0.1, 0) : Vec3.Zero; Banner("FAULT magnetometer disturbance"); }
             if (P(KeyboardKey.Zero)) { f.Clear(); laptop.LinkCut = false; pilot.LinkCut = false; Banner("All faults cleared"); }
         }
@@ -299,7 +307,14 @@ internal sealed class SandboxApp : IDisposable
         if (_scenario is null || System.Math.Max(System.Math.Max(System.Math.Abs(roll), System.Math.Abs(pitch)), System.Math.Max(System.Math.Abs(yaw), System.Math.Abs(thr))) > 0.01)
             pilot.SetSticks(roll, pitch, yaw, thr);
 
-        // ---- wind panel (mouse) --------------------------------------------------------------------------------------
+        // ---- dashboard button and wind panel (mouse) ------------------------------------------------------------------
+        var mouse = Raylib.GetMousePosition();
+        var rb = ResumeButton;
+        if (Raylib.IsMouseButtonPressed(MouseButton.Left) && mouse.X >= rb.X && mouse.X <= rb.X + rb.Width && mouse.Y >= rb.Y && mouse.Y <= rb.Y + rb.Height)
+            ClearWarningsAndResume();
+        var fb = ForceLandButton;
+        if (Raylib.IsMouseButtonPressed(MouseButton.Left) && mouse.X >= fb.X && mouse.X <= fb.X + fb.Width && mouse.Y >= fb.Y && mouse.Y <= fb.Y + fb.Height)
+            ForceLand();
         Wind.HandleInput(_host);
 
         // ---- orbit camera -------------------------------------------------------------------------------------------
@@ -312,6 +327,23 @@ internal sealed class SandboxApp : IDisposable
         }
         float wheel = Raylib.GetMouseWheelMove();
         if (wheel != 0) _orbitDist = System.Math.Clamp(_orbitDist * (1 - wheel * 0.1f), 4, 600);
+    }
+
+    /// <summary>Operator dashboard: dismiss the warnings on screen and resume the paused shot, if any.</summary>
+    private void ClearWarningsAndResume()
+    {
+        _log.Clear();
+        WarningsClearedAt = _host.Time;
+        if (_bridge is not null) { Banner("Warnings cleared (external AI mode: the external process resumes its shot)"); return; }
+        bool resuming = _host.Laptop.ResumeShot();
+        Banner(resuming ? "Operator: warnings cleared, resuming the shot (needs RC switch in SHOT)" : "Operator: warnings cleared (no paused shot to resume)");
+    }
+
+    /// <summary>Operator dashboard: forced landing in place, whatever the wind. Only the pilot can take over afterwards.</summary>
+    private void ForceLand()
+    {
+        _host.Laptop.SendCommand(CommandType.ForceLand);
+        Banner("Operator: FORCED LANDING - descending in place, drifting with the wind if needed (pilot sticks take over)");
     }
 
     private void StartPlan(ShotPlan plan)

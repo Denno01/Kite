@@ -76,6 +76,11 @@ public sealed class FlightComputer : IFlightComputer
     private List<Vec2> _rthPath = new();
     private int _rthIndex;
     private Vec2 _landXY;
+    /// <summary>How far the landing spot may stay from the drone when the wind pushes it away (m).</summary>
+    private const double LandSpotDriftM = 5.0;
+    /// <summary>A normal landing that has not descended 0.5 m in this time becomes a forced landing (s).</summary>
+    private const double LandStallS = 6.0;
+    private double _landProgressZ, _landProgressSince;
     private bool _manualHHold = true, _manualVHold = true, _manualYawHold = true;
     private double _altHoldZ;
     private double _manualAltYaw;
@@ -362,6 +367,11 @@ public sealed class FlightComputer : IFlightComputer
 
     private bool Airborne => !_landDet.Landed;
 
+    /// <summary>Failsafes that forbid starting or resuming a shot while they are active.</summary>
+    private const FailsafeFlags BlockingShot = FailsafeFlags.RcLinkLost | FailsafeFlags.BatteryLow | FailsafeFlags.BatteryCritical
+        | FailsafeFlags.GeofenceBreach | FailsafeFlags.PilotDistanceExceeded | FailsafeFlags.AltitudeCeilingBreach | FailsafeFlags.GnssLost
+        | FailsafeFlags.EstimatorFailure | FailsafeFlags.PositionTrackingLost | FailsafeFlags.AttitudeUpset;
+
     private void EvaluateFailsafes(double t)
     {
         var fs = FailsafeFlags.None;
@@ -588,6 +598,8 @@ public sealed class FlightComputer : IFlightComputer
             case FlightMode.EmergencyLand:
                 if (_est.HorizontalPositionValid && needsShaperReset) { _shaper.Reset(_s); _shaperValid = true; }
                 _landXY = (_shaperValid ? StoppingPoint() : _s.Position).Horizontal;
+                _landProgressZ = _s.Position.Z;
+                _landProgressSince = _time;
                 if (mode == FlightMode.EmergencyLand && !_est.HorizontalPositionValid) { _shaperValid = false; _altHoldZ = _s.Position.Z; }
                 break;
             case FlightMode.Terminated:
@@ -677,16 +689,41 @@ public sealed class FlightComputer : IFlightComputer
 
             case FlightMode.Land:
             case FlightMode.EmergencyLand:
+                // GNSS lost during a forced landing: keep descending level, without a position
+                if (_shaperValid && !_est.HorizontalPositionValid) { _shaperValid = false; _altHoldZ = _s.Position.Z; }
                 if (!_shaperValid)
                 {
                     double vl = _s.AltitudeAgl > _lim.LandingSlowdownAltitude ? _lim.MaxDescentRate : _lim.LandingSpeed;
                     _attSp = _posCtl.UpdateAltitudeOnly(0, 0, _s.Yaw, 0, _s.Position.Z, vl, false, _s, dt);
                     return;
                 }
-                input.Target = _landXY.ToVec3(0);
+                // The descent never waits for the horizontal position: the shaper leashes vertical and horizontal lag
+                // separately, and the vertical axis has thrust priority in the position controller.
                 input.VerticalVelocityOnly = true;
                 input.FeedForward = new Vec3(0, 0, _shaper.Position.Z < -_lim.LandingSlowdownAltitude ? _lim.MaxDescentRate : _lim.LandingSpeed);
                 input.ApplyEnvelope = false;
+                if (_mode == FlightMode.Land)
+                {
+                    // hold the landing spot, but if the wind pushes the drone away let the spot follow it (at most
+                    // LandSpotDriftM upwind) so it never flies a long way back low over the ground
+                    var off = _landXY - _s.Position.Horizontal;
+                    if (off.Length > LandSpotDriftM) _landXY = _s.Position.Horizontal + off * (LandSpotDriftM / off.Length);
+                    _shaper.KeepNear(_s, LandSpotDriftM);
+                    input.Target = _landXY.ToVec3(0);
+
+                    if (_s.Position.Z >= _landProgressZ + 0.5) { _landProgressZ = _s.Position.Z; _landProgressSince = t; }
+                    else if (t - _landProgressSince > LandStallS && _s.AltitudeAgl > 1.0)
+                    {
+                        SetMode(FlightMode.EmergencyLand, $"landing not descending for {LandStallS:F0} s: forced landing", EventSeverity.Critical);
+                        return;
+                    }
+                }
+                else
+                {
+                    // forced landing: brake against the drift (zero ground speed) but never fly back to a spot
+                    input.HorizontalVelocityOnly = true;
+                    _shaper.KeepNear(_s, 0);
+                }
                 break;
 
             case FlightMode.Terminated:
@@ -834,9 +871,17 @@ public sealed class FlightComputer : IFlightComputer
             return v;
         }
 
+        // ResumeShot and ForceLand are deliberately operator-only: a human acknowledges the warnings, and a human decides to
+        // give up the landing spot over ground the AI cannot judge.
         bool aiAllowed = cmd.Type is CommandType.Hold or CommandType.Land or CommandType.ReturnHome or CommandType.StopShot or CommandType.TrafficAvoid;
         if (src == MessageSource.Ai && !aiAllowed) return Reject(src, seq, RejectReason.NotAuthorized, $"the AI may not send {cmd.Type}", receivedAt);
         bool hasPos = _est.HorizontalPositionValid;
+
+        // A forced landing (operator ForceLand, battery critical, stalled landing, no position and no RC) can only be
+        // taken over by the pilot: sticks, mode switch, return switch or kill switch.
+        if (_mode == FlightMode.EmergencyLand && Airborne && cmd.Type is CommandType.Land or CommandType.ReturnHome or CommandType.Hold
+                or CommandType.StartShot or CommandType.ResumeShot or CommandType.TrafficAvoid)
+            return Reject(src, seq, RejectReason.NotAuthorized, "forced landing in progress: only the pilot can take over", receivedAt);
 
         switch (cmd.Type)
         {
@@ -878,8 +923,33 @@ public sealed class FlightComputer : IFlightComputer
                     return Reject(src, seq, RejectReason.WrongMode, "start a shot from Hold, in flight", receivedAt);
                 if (!_rcOk || _rc.ModeSwitch != RcModeSwitch.Shot)
                     return Reject(src, seq, RejectReason.NotAuthorized, "the pilot's mode switch must be in Shot", receivedAt);
+                if (_mode != FlightMode.Shot && (_fs & BlockingShot) != 0)
+                    return Reject(src, seq, RejectReason.Unsafe, $"still active: {_fs & BlockingShot}", receivedAt);
                 if (_mode != FlightMode.Shot) SetMode(FlightMode.Shot, "operator started a shot");
                 return Ok("shot mode");
+            case CommandType.ResumeShot:
+            {
+                if (_mode == FlightMode.Shot) return Ok("already in Shot mode");
+                if (!Airborne || !hasPos) return Reject(src, seq, RejectReason.WrongMode, "not flying or no position", receivedAt);
+                if (_mode is FlightMode.Manual or FlightMode.ManualAltitude)
+                    return Reject(src, seq, RejectReason.NotAuthorized, "the pilot is flying: the pilot must switch to HOLD, then SHOT", receivedAt);
+                bool resumable = _mode == FlightMode.Hold || (_mode == FlightMode.ReturnHome && !_rc.ReturnSwitch);
+                if (!resumable) return Reject(src, seq, RejectReason.WrongMode, $"cannot resume from {_mode}", receivedAt);
+                if (!_rcOk || _rc.ModeSwitch != RcModeSwitch.Shot)
+                    return Reject(src, seq, RejectReason.NotAuthorized, "the pilot's mode switch must be in Shot", receivedAt);
+                if ((_fs & BlockingShot) != 0)
+                    return Reject(src, seq, RejectReason.Unsafe, $"still active: {_fs & BlockingShot}", receivedAt);
+                // the operator has seen the warnings: restart the tracking-error timer from zero
+                _trackErrSince = double.NaN;
+                SetMode(FlightMode.Shot, "operator cleared the warnings and resumed the shot");
+                return Ok("shot resumed");
+            }
+            case CommandType.ForceLand:
+                if (!Airborne) return Reject(src, seq, RejectReason.WrongMode, "on the ground", receivedAt);
+                if (_mode == FlightMode.EmergencyLand) return Ok("already landing");
+                if (_mode is FlightMode.Manual or FlightMode.ManualAltitude) return Reject(src, seq, RejectReason.NotAuthorized, "the pilot is flying", receivedAt);
+                SetMode(FlightMode.EmergencyLand, $"{src} forced landing: descending in place, accepting wind drift", EventSeverity.Warning);
+                return Ok("forced landing");
             case CommandType.StopShot:
                 if (_mode == FlightMode.Shot) SetMode(FlightMode.Hold, $"{src} stopped the shot");
                 return Ok("shot stopped");

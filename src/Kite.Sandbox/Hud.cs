@@ -90,18 +90,38 @@ internal static class Hud
         Raylib.DrawRectangle(rx - 4, ry, 488, 150, Panel);
         T("LAPTOP / AI", rx + 6, ry + 8, 18, Dim);
         var laptop = host.Laptop;
+        {
+            // operator dashboard button: dismiss warnings and resume the paused shot
+            var btn = new Rectangle(rx + 206, ry + 5, 272, 22);
+            app.ResumeButton = btn;
+            bool hot = laptop.Paused && !laptop.ResumePending;
+            var mp = Raylib.GetMousePosition();
+            bool hover = mp.X >= btn.X && mp.X <= btn.X + btn.Width && mp.Y >= btn.Y && mp.Y <= btn.Y + btn.Height;
+            Raylib.DrawRectangleRec(btn, hot ? new Color(200, 120, 30, hover ? 255 : 220) : new Color(55, 60, 72, hover ? 255 : 220));
+            T(laptop.ResumePending ? "RESUMING..." : "CLEAR WARNINGS & RESUME [F11]", (int)btn.X + 8, (int)btn.Y + 4, 14, hot ? Color.White : Text);
+        }
         string plan = laptop.ActivePlan is { } ap ? $"{ap.Name} [{laptop.Shot?.SegmentIndex + 1}/{ap.Segments.Length}] {laptop.ShotStatus}" : (app.Bridge is null ? "no shot (F5-F9)" : "external AI");
-        T("shot: " + plan, rx + 6, ry + 32, 16);
-        string track = laptop.LastTrack is { } tr ? $"{tr.SubjectId} {(host.Laptop.Tracker.Detecting ? "DETECTED" : "predicted")} conf {tr.Confidence:F2}" : "-";
+        T(Clip("shot: " + plan, 56), rx + 6, ry + 32, 16, laptop.Paused ? Warn : laptop.Shot?.Searching == true ? Warn : Text);
+        string track = laptop.LastTrack is { } tr ? $"{tr.SubjectId} {(host.Laptop.Tracker.Detecting ? "DETECTED" : host.Laptop.Tracker.Occluded ? "HIDDEN (occlusion fault)" : "not detected")} conf {tr.Confidence:F2}" : "-";
         T("tracker: " + track, rx + 6, ry + 54, 16, host.Laptop.Tracker.Detecting ? Good : Dim);
-        if (tel.LastVerdict is { } v)
+        if (tel.LastVerdict is { } v && v.Time > app.WarningsClearedAt)
         {
             var c = v.Kind switch { VerdictKind.Accepted => Good, VerdictKind.Modified => Warn, _ => Bad };
             string detail = v.Kind == VerdictKind.Rejected ? $"{v.Reject} {v.Detail}" : v.Constraints == ConstraintFlags.None ? "executed as requested" : "clipped: " + v.Constraints;
             T($"last verdict: {v.Source} #{v.Sequence} {v.Kind}", rx + 6, ry + 76, 16, c);
             T(Clip(detail, 60), rx + 6, ry + 96, 14, c);
         }
-        T(Clip(tel.StatusText ?? "", 64), rx + 6, ry + 122, 14, Dim);
+        T(Clip(tel.StatusText ?? "", 40), rx + 6, ry + 122, 14, tel.Mode == FlightMode.EmergencyLand ? Bad : Dim);
+        {
+            // operator dashboard button: forced landing in place
+            var fl = new Rectangle(rx + 318, ry + 117, 160, 24);
+            app.ForceLandButton = fl;
+            var mp = Raylib.GetMousePosition();
+            bool hover = mp.X >= fl.X && mp.X <= fl.X + fl.Width && mp.Y >= fl.Y && mp.Y <= fl.Y + fl.Height;
+            bool active = tel.Mode == FlightMode.EmergencyLand;
+            Raylib.DrawRectangleRec(fl, new Color(active ? 120 : 190, 40, 40, hover ? 255 : 215));
+            T(active ? "FORCED LANDING" : "FORCE LAND [Shift+G]", (int)fl.X + 8, (int)fl.Y + 5, 14, Color.White);
+        }
         app.Wind.Draw(host, rx, ry + 158);
 
         // ---- event log ---------------------------------------------------------------------------------------------
@@ -152,10 +172,11 @@ internal static class Hud
             "  Enter      arm switch (arm only on the ground; disarm only when landed)",
             "  R          return-home switch     L   low-speed switch (3 m/s)     Shift+K   KILL switch",
             "  Moving any stick in an automatic mode gives control to the pilot.",
-            "OPERATOR (dashboard)          T take off   G land   H return home   Space hold   Y manned traffic",
+            "OPERATOR (dashboard)          T take off   G land   Shift+G FORCE LAND   H return home   Space hold   Y traffic",
             "  F5 follow car   F6 orbit hiker   F7 dolly   F8 reveal   F9 brief example   F10 stop shot",
+            "  F11 (or the button) clear warnings and resume the paused shot",
             "FAULTS (Ctrl+)  1 laptop link  2 RC link  3 GNSS  4 gust  5 battery 20%  6 motor damage",
-            "                7 AI asks 200 m  8 AI target outside fence  9 mag disturbance  0 clear all",
+            "                7 AI asks 200 m  8 AI target outside fence  9 mag disturbance  B hide subject  0 clear all",
             "SIMULATION      P pause   +/- time scale   V camera (chase, orbit, pilot view, top, gimbal)   E image stabilisation",
             "                right mouse drag = orbit camera, wheel = zoom   C picture-in-picture   F2 drone size",
             "                Backspace reset   Esc/close window to quit",

@@ -76,9 +76,14 @@ public sealed class TrajectoryShaper
 
         if (input.ApplyEnvelope) vCmd = env.LimitVelocity(_p, vCmd, aH * 0.6, aV * 0.6);
 
-        // leash: do not run away from the vehicle
-        double lag = (_p - actual.Position).Length;
-        if (lag > LeashM) vCmd *= System.Math.Max(0.2, LeashM / lag);
+        // leash: do not run away from the vehicle. Beyond LeashM the reference slows down, and it stops at 3 x LeashM, so a
+        // vehicle that cannot keep up (strong headwind, fast subject) falls behind gracefully instead of tripping the
+        // tracking-loss failsafe. That failsafe now means "cannot even reach a reference that waits for it".
+        // Horizontal and vertical lag are leashed separately: a drone blown sideways by the wind must still be able to
+        // climb or descend (a landing must never stall because the wind pushed the vehicle off its spot).
+        var lagV = _p - actual.Position;
+        double kH = Leash(lagV.HorizontalLength), kV = Leash(System.Math.Abs(lagV.Z));
+        vCmd = new Vec3(vCmd.X * kH, vCmd.Y * kH, vCmd.Z * kV);
 
         // first-order velocity tracking with acceleration and jerk limits
         var aDes = (vCmd - _v) / VelocityTimeConstant;
@@ -97,6 +102,25 @@ public sealed class TrajectoryShaper
         _yaw = MathUtil.WrapPi(_yaw + _yawRate * dt);
 
         return new PositionReference(_p, _v, _a, _yaw, _yawRate);
+    }
+
+    private static double Leash(double lag) => lag <= LeashM ? 1 : System.Math.Max(0, System.Math.Min(LeashM / lag, (3 * LeashM - lag) / (2 * LeashM)));
+
+    /// <summary>
+    /// Pulls the horizontal reference to within <paramref name="maxLag"/> of the vehicle (0 = on the vehicle), dropping
+    /// the velocity component that points away from it. Used by the landing modes: when the wind has pushed the drone
+    /// off its spot, the landing continues where the drone is instead of flying back low over the ground.
+    /// </summary>
+    public void KeepNear(in VehicleState actual, double maxLag)
+    {
+        var d = (_p - actual.Position).Horizontal;
+        double l = d.Length;
+        if (l <= maxLag) return;
+        var u = d / l;
+        var p = actual.Position.Horizontal + u * maxLag;
+        _p = new Vec3(p.X, p.Y, _p.Z);
+        double away = _v.X * u.X + _v.Y * u.Y;
+        if (away > 0) _v = new Vec3(_v.X - away * u.X, _v.Y - away * u.Y, _v.Z);
     }
 }
 
@@ -232,6 +256,7 @@ public static class PathPlanner
 public sealed class LandDetector
 {
     private double _candidateSince = double.NaN;
+    private double _contactSince = double.NaN;
 
     public bool Landed { get; private set; } = true;
 
@@ -239,6 +264,7 @@ public sealed class LandDetector
     {
         Landed = landed;
         _candidateSince = double.NaN;
+        _contactSince = double.NaN;
     }
 
     public void Update(double time, in VehicleState s, double thrustN, double hoverThrustN, bool descentCommanded, bool armed)
@@ -252,8 +278,19 @@ public sealed class LandDetector
         }
         bool cond = alt < 0.8 && System.Math.Abs(s.Velocity.Z) < 0.35 && s.Velocity.HorizontalLength < 0.6
                     && (thrustN < 0.8 * hoverThrustN || descentCommanded);
-        if (!cond) { _candidateSince = double.NaN; return; }
-        if (double.IsNaN(_candidateSince)) _candidateSince = time;
-        if (time - _candidateSince > 0.8) Force(true);
+        if (!cond) _candidateSince = double.NaN;
+        else
+        {
+            if (double.IsNaN(_candidateSince)) _candidateSince = time;
+            if (time - _candidateSince > 0.8) { Force(true); return; }
+        }
+
+        // Ground contact: a descent is commanded and the controller has held the thrust far below hover for a while.
+        // A vehicle in the air at that thrust would be falling fast, so this test still works when strong wind upsets
+        // the barometer and the velocity estimate (which then shows a slow phantom descent on the ground).
+        bool contact = descentCommanded && alt < 2.0 && thrustN < 0.5 * hoverThrustN && System.Math.Abs(s.Velocity.Z) < 1.0;
+        if (!contact) { _contactSince = double.NaN; return; }
+        if (double.IsNaN(_contactSince)) _contactSince = time;
+        if (time - _contactSince > 1.5) Force(true);
     }
 }

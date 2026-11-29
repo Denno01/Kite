@@ -141,6 +141,12 @@
                 "type": "number",
                 "minimum": 0,
                 "maximum": 2
+              },
+              "lostSearchS": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 60,
+                "description": "subject lost: keep following its last known direction for this long, then hold and wait"
               }
             }
           }

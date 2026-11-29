@@ -127,15 +127,72 @@ public class ExecutorTests
         Assert.Equal(20, o2.Position.Value.HorizontalLength, 6);
     }
 
-    [Fact]
-    public void LostSubject_HoldsPosition()
+    /// <summary>Car seen driving north at 10 m/s for 1 s, then lost.</summary>
+    private static ShotExecutor SeenThenLost(out Vec3 lastSeen)
     {
         var ex = new ShotExecutor(ShotLibrary.Follow("car"), OperationalLimits.Default, CameraSpec.Default);
         ex.Start(0);
-        ex.Update(0, At(new Vec3(5, 5, -12)), new SubjectTrack(0, "car", new Vec3(30, 0, 0), Vec3.Zero, 1, true));
-        var o = ex.Update(5, At(new Vec3(5, 5, -12)), null)!;
+        lastSeen = Vec3.Zero;
+        for (int i = 0; i <= 10; i++)
+        {
+            double t = i * 0.1;
+            lastSeen = new Vec3(10 * t, 0, 0);
+            ex.Update(t, At(new Vec3(lastSeen.X - 15, 0, -12)), new SubjectTrack(t, "car", lastSeen, new Vec3(10, 0, 0), 1, true));
+        }
+        return ex;
+    }
+
+    [Fact]
+    public void LostSubject_FollowsItsLastKnownDirection()
+    {
+        var ex = SeenThenLost(out var last);
+        var o = ex.Update(6, At(new Vec3(20, 0, -12)), null)!;
+        Assert.True(ex.Searching);
+        Assert.Contains("last direction", ex.Status);
+        // 5 s after the last detection the car should be about 50 m further north: the drone follows 15 m behind that
+        double predicted = last.X + 10 * (5 + ex.Plan.Segments[0].Parameters.LeadTimeS);
+        Assert.Equal(predicted - 15, o.Position!.Value.X, 0);
+        Assert.Equal(10, o.Velocity!.Value.X, 1);
+        Assert.Equal(predicted, o.Gimbal!.LookAt.X, 0);
+    }
+
+    [Fact]
+    public void LostSubject_HoldsAfterTheSearchTime()
+    {
+        var ex = SeenThenLost(out _);
+        double end = 1 + 2 + ex.Plan.Segments[0].Parameters.LostSearchS;
+        var o = ex.Update(end + 1, At(new Vec3(5, 5, -12)), null)!;
+        Assert.False(ex.Searching);
+        Assert.True(ex.WaitingForSubject);
         Assert.Equal(new Vec3(5, 5, -12), o.Position);
         Assert.Contains("lost", ex.Status);
+    }
+
+    [Fact]
+    public void LostSubject_ReacquiredResumesTheShot()
+    {
+        var ex = SeenThenLost(out _);
+        ex.Update(20, At(new Vec3(5, 5, -12)), null);
+        Assert.True(ex.WaitingForSubject);
+        ex.Update(20.1, At(new Vec3(5, 5, -12)), new SubjectTrack(20.1, "car", new Vec3(120, 0, 0), new Vec3(10, 0, 0), 1, true));
+        Assert.False(ex.WaitingForSubject);
+        Assert.Equal("following", ex.Status);
+    }
+
+    [Fact]
+    public void Pause_FreezesTheSegmentClock()
+    {
+        var plan = new ShotPlan { Name = "hold", Segments = [new ShotSegment { Preset = ShotPreset.Hold, DurationS = 10 }] };
+        var ex = new ShotExecutor(plan, OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        Assert.NotNull(ex.Update(1, At(Vec3.Zero), null));
+        ex.Pause(5, "test");
+        Assert.Null(ex.Update(6, At(Vec3.Zero), null));
+        ex.Resume(20);                                   // 15 s paused: 5 s of the segment remain
+        Assert.NotNull(ex.Update(24, At(Vec3.Zero), null));
+        Assert.False(ex.IsFinished);
+        Assert.Null(ex.Update(25.5, At(Vec3.Zero), null));
+        Assert.True(ex.IsFinished);
     }
 
     [Fact]
