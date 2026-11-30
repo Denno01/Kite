@@ -29,6 +29,11 @@ internal sealed class MissionPlanner
     public List<Waypoint> Waypoints { get; } = new();
     public List<RecordTarget> Targets { get; } = new();
     public PlanEndAction EndAction { get; private set; } = PlanEndAction.ReturnHome;
+    /// <summary>Camera aimed by the gimbal independently of the nose (see <see cref="ShotPlan.IndependentCamera"/>).</summary>
+    public bool IndependentCamera { get; private set; }
+
+    private sealed record Draft(Waypoint[] W, RecordTarget[] T, PlanEndAction E, bool Ind);
+    private const string FixedDirection = "@direction";
     public string EnvironmentId { get; }
 
     private int _sel = -1;
@@ -37,8 +42,8 @@ internal sealed class MissionPlanner
     private string? _dragTarget;
     private bool _panning, _moved;
     private Vector2 _press;
-    private (Waypoint[] W, RecordTarget[] T, PlanEndAction E)? _pressSnapshot;
-    private readonly Stack<(Waypoint[] W, RecordTarget[] T, PlanEndAction E)> _undo = new();
+    private Draft? _pressSnapshot;
+    private readonly Stack<Draft> _undo = new();
     private List<RouteIssue> _issues = new();
     private RouteEstimate _est = new(0, 0, 0, 0);
     private string _checkKey = "";
@@ -64,15 +69,16 @@ internal sealed class MissionPlanner
     // model
     // ==================================================================================================================
 
-    private (Waypoint[], RecordTarget[], PlanEndAction) Snapshot() => (Waypoints.ToArray(), Targets.ToArray(), EndAction);
+    private Draft Snapshot() => new(Waypoints.ToArray(), Targets.ToArray(), EndAction, IndependentCamera);
 
     private void PushUndo() { _undo.Push(Snapshot()); if (_undo.Count > 100) { var keep = _undo.Take(60).Reverse().ToList(); _undo.Clear(); keep.ForEach(_undo.Push); } }
 
-    private void Restore((Waypoint[] W, RecordTarget[] T, PlanEndAction E) s)
+    private void Restore(Draft s)
     {
         Waypoints.Clear(); Waypoints.AddRange(s.W);
         Targets.Clear(); Targets.AddRange(s.T);
         EndAction = s.E;
+        IndependentCamera = s.Ind;
         _sel = System.Math.Min(_sel, Waypoints.Count - 1);
         if (_selTarget is not null && Targets.All(t => t.Id != _selTarget)) _selTarget = null;
     }
@@ -87,6 +93,7 @@ internal sealed class MissionPlanner
         if (seg?.Waypoints is { } w) Waypoints.AddRange(w);
         if (plan.Targets is { } t) Targets.AddRange(t);
         EndAction = plan.EndAction;
+        IndependentCamera = plan.IndependentCamera;
         _sel = Waypoints.Count > 0 ? 0 : -1;
         _selTarget = null;
     }
@@ -97,6 +104,7 @@ internal sealed class MissionPlanner
         SubjectId = Targets.FirstOrDefault(t => t.SubjectId is not null)?.SubjectId,
         Targets = Targets.ToArray(),
         EndAction = EndAction,
+        IndependentCamera = IndependentCamera,
         Segments = [new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Description = "map planner route", Waypoints = Waypoints.ToArray() }],
     };
 
@@ -164,7 +172,7 @@ internal sealed class MissionPlanner
 
     private void Recheck()
     {
-        var key = string.Join(";", Waypoints.Select(w => $"{w.North:F1},{w.East:F1},{w.HeightM},{w.SpeedMps},{w.HoldS},{w.LookAt}"))
+        var key = string.Join(";", Waypoints.Select(w => $"{w.North:F1},{w.East:F1},{w.HeightM},{w.SpeedMps},{w.HoldS},{w.LookAt},{w.Camera}"))
                   + "|" + string.Join(";", Targets.Select(t => t.Id)) + "|" + EndAction + "|" + (_app.Host.Airborne ? "air" : "ground");
         if (key == _checkKey) return;
         _checkKey = key;
@@ -488,6 +496,31 @@ internal sealed class MissionPlanner
             Ui.Text(label, p.X + 14, p.Y - 20, 12, new Color(0, 0, 0, 200));
             Ui.Text(label, p.X + 13, p.Y - 21, 12, new Color(250, 190, 245, 255));
         }
+        // fixed camera directions: an arrow, plus an arc for the pan
+        for (int i = 0; i < Waypoints.Count; i++)
+        {
+            if (Waypoints[i].Camera is not { } cam) continue;
+            var p = View.S(new Vec2(Waypoints[i].North, Waypoints[i].East));
+            float a0 = (float)cam.BearingDeg, alpha = i == _sel ? 1f : 0.6f;
+            if (System.Math.Abs(cam.SweepDeg) > 1)
+            {
+                float sweep = (float)System.Math.Clamp(cam.SweepDeg, -359.9, 359.9);
+                // raylib angles: 0 = +x (east on the map), clockwise on screen = compass clockwise
+                float s0 = a0 - 90, s1 = a0 - 90 + sweep;
+                Raylib.DrawRing(p, 22, 25, System.Math.Min(s0, s1), System.Math.Max(s0, s1), 36, Ui.A(CamColor, 0.55f * alpha));
+            }
+            foreach (var (ang, len) in new[] { (a0, 40f), (a0 + (float)cam.SweepDeg, System.Math.Abs(cam.SweepDeg) > 1 ? 30f : 0f) })
+            {
+                if (len <= 0) continue;
+                double r = ang * MathUtil.Deg2Rad;
+                var d = new Vector2((float)System.Math.Sin(r), (float)-System.Math.Cos(r));
+                var tip = p + d * len; var nrm = new Vector2(-d.Y, d.X);
+                Raylib.DrawLineEx(p + d * 12, tip, 2.5f, Ui.A(CamColor, alpha));
+                Raylib.DrawTriangle(tip + d * 6, tip - nrm * 5, tip + nrm * 5, Ui.A(CamColor, alpha));
+                Raylib.DrawTriangle(tip + d * 6, tip + nrm * 5, tip - nrm * 5, Ui.A(CamColor, alpha));
+            }
+        }
+
         // waypoints
         for (int i = 0; i < Waypoints.Count; i++)
         {
@@ -603,7 +636,10 @@ internal sealed class MissionPlanner
         y += 36;
 
         // ---- route list ----
-        Ui.SectionTitle($"Route · {Waypoints.Count} waypoint{(Waypoints.Count == 1 ? "" : "s")}", x, y, x + cw); y += 20;
+        Ui.SectionTitle($"Route · {Waypoints.Count} waypoint{(Waypoints.Count == 1 ? "" : "s")}", x, y, x + cw - 178);
+        bool ind = Ui.Toggle(new Rectangle(x + cw - 170, y - 6, 170, 24), "Independent camera", IndependentCamera, true, 12);
+        if (ind != IndependentCamera) { PushUndo(); IndependentCamera = ind; Toast(ind ? "Independent camera: the nose follows the route, the gimbal aims the camera" : "Coupled camera: the drone turns to point the camera"); }
+        y += 24;
         const int rowH = 24, rows = 6;
         if (Waypoints.Count == 0)
         {
@@ -629,8 +665,9 @@ internal sealed class MissionPlanner
                 Ui.Text($"{wp.HeightM:F0} m", r.X + 30, r.Y + 4, 13, Ui.Fg);
                 Ui.Text($"{wp.SpeedMps:F0} m/s", r.X + 82, r.Y + 4, 13, Ui.Dim);
                 Ui.Text(wp.HoldS > 0 ? $"hold {wp.HoldS:F0}s" : "", r.X + 140, r.Y + 4, 13, Ui.Dim);
-                string look = wp.LookAt is string id ? "→ " + (Targets.FirstOrDefault(t => t.Id == id)?.Name ?? id) : "→ ahead";
-                Ui.Text(Ui.Clip(look, (int)cw - 214, 13), r.X + 210, r.Y + 4, 13, wp.LookAt is null ? Ui.Faint : new Color(250, 190, 245, 255));
+                string look = wp.LookAt is string id ? "→ " + (Targets.FirstOrDefault(t => t.Id == id)?.Name ?? id)
+                    : wp.Camera is { } ca ? $"→ {Mod360(ca.BearingDeg):000}°" + (ca.SweepDeg != 0 ? $" pan {ca.SweepDeg:+0;-0}°" : "") : "→ ahead";
+                Ui.Text(Ui.Clip(look, (int)cw - 214, 13), r.X + 210, r.Y + 4, 13, wp.LookAt is not null ? new Color(250, 190, 245, 255) : wp.Camera is not null ? CamColor : Ui.Faint);
             }
             if (Waypoints.Count > rows) Ui.Text($"{_listScroll + 1}-{System.Math.Min(Waypoints.Count, _listScroll + rows)} of {Waypoints.Count} (scroll)", x, y + rows * rowH, 11, Ui.Faint);
             y += System.Math.Min(rows, Waypoints.Count) * rowH + (Waypoints.Count > rows ? 16 : 4);
@@ -646,18 +683,30 @@ internal sealed class MissionPlanner
             double spd = Ui.Stepper(new Rectangle(x, y, cw, 26), "Speed on the leg", wp.SpeedMps, 1, 1, host.FlightControlConfig.Limits.MaxHorizontalSpeed, "{0:F0} m/s"); y += 30;
             double hold = Ui.Stepper(new Rectangle(x, y, cw, 26), "Hover when reached", wp.HoldS, 5, 0, 120, "{0:F0} s"); y += 30;
             Ui.Text("Camera", x, y + 6, 14, Ui.Dim);
-            var options = new List<string?> { null };
+            var options = new List<string?> { null, FixedDirection };
             options.AddRange(Targets.Select(t => t.Id));
-            int cur = System.Math.Max(0, options.IndexOf(wp.LookAt));
+            int cur = System.Math.Max(0, options.IndexOf(wp.Camera is not null ? FixedDirection : wp.LookAt));
             float bx = x + cw - 220;
             if (Ui.Button(new Rectangle(bx, y, 30, 26), "<", Ui.Style.Normal, true, 15)) cur = (cur + options.Count - 1) % options.Count;
-            string name = options[cur] is string sid ? Targets.First(t => t.Id == sid).Name ?? sid : "look ahead";
-            Ui.TextCentered(Ui.Clip(name, 150, 14), new Rectangle(bx + 30, y, 160, 26), 14, options[cur] is null ? Ui.Dim : new Color(250, 190, 245, 255));
+            string name = options[cur] switch { null => "look ahead", FixedDirection => "fixed direction", string sid => Targets.First(t => t.Id == sid).Name ?? sid };
+            Ui.TextCentered(Ui.Clip(name, 150, 14), new Rectangle(bx + 30, y, 160, 26), 14, options[cur] is null ? Ui.Dim : options[cur] == FixedDirection ? CamColor : new Color(250, 190, 245, 255));
             if (Ui.Button(new Rectangle(bx + 190, y, 30, 26), ">", Ui.Style.Normal, true, 15)) cur = (cur + 1) % options.Count;
             y += 32;
+            string? lookAt = options[cur] is string o && o != FixedDirection ? o : null;
+            CameraAim? camAim = null;
+            if (options[cur] == FixedDirection)
+            {
+                var c = wp.Camera ?? new CameraAim { BearingDeg = System.Math.Round(LegCourseDeg(_sel) / 15) * 15 % 360, PitchDeg = -10 };
+                float mw = (cw - 16) / 3f;
+                double b = Ui.MiniStepper(new Rectangle(x, y, mw, 40), "direction", Mod360(c.BearingDeg), 15, 0, 360, "{0:000}°", wrap: true);
+                double p = Ui.MiniStepper(new Rectangle(x + mw + 8, y, mw, 40), "tilt", c.PitchDeg, 5, -90, 30, "{0:+0;-0;0}°");
+                double sw = Ui.MiniStepper(new Rectangle(x + 2 * (mw + 8), y, mw, 40), wp.HoldS > 0 ? "pan while hovering" : "pan along the leg", c.SweepDeg, 45, -720, 720, "{0:+0;-0;0}°");
+                camAim = new CameraAim { BearingDeg = b, PitchDeg = p, SweepDeg = sw };
+                y += 46;
+            }
             bool rec = Ui.Toggle(new Rectangle(x, y, 150, 26), "Record this leg", wp.Record);
             if (Ui.Button(new Rectangle(x + cw - 110, y, 110, 26), "Delete", Ui.Style.Ghost, true, 13)) { DeleteSelected(); }
-            else Edit(wp with { HeightM = hgt, SpeedMps = spd, HoldS = hold, LookAt = options[cur], Record = rec });
+            else Edit(wp with { HeightM = hgt, SpeedMps = spd, HoldS = hold, LookAt = lookAt, Camera = camAim, Record = rec });
             y += 36;
         }
         else if (_selTarget is string tid && Targets.FirstOrDefault(t => t.Id == tid) is { } tg)
@@ -758,6 +807,19 @@ internal sealed class MissionPlanner
             if (Ui.Button(new Rectangle(x + 3 * (bw + 8), by, bw, 30), "Example", Ui.Style.Normal, true, 13)) { Load(ex); FitRoute(); Toast("Example mission loaded: press FLY MISSION"); }
         }
         else if (Ui.Button(new Rectangle(x + 3 * (bw + 8), by, bw, 30), "Clear", Ui.Style.Normal, Waypoints.Count + Targets.Count > 0, 13)) Clear();
+    }
+
+    private static readonly Color CamColor = new(255, 214, 90, 255);
+
+    private static double Mod360(double d) => ((d % 360) + 360) % 360;
+
+    /// <summary>Compass course of the leg that ends at waypoint <paramref name="i"/> (from home for the first).</summary>
+    private double LegCourseDeg(int i)
+    {
+        var to = new Vec2(Waypoints[i].North, Waypoints[i].East);
+        var from = i > 0 ? new Vec2(Waypoints[i - 1].North, Waypoints[i - 1].East) : Vec2.Zero;
+        var d = to - from;
+        return d.Length < 1 ? 0 : Mod360(System.Math.Atan2(d.Y, d.X) * MathUtil.Rad2Deg);
     }
 
     private void Fly()

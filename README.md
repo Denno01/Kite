@@ -50,12 +50,17 @@ Then try:
     they only apply below a height) and the VLOS ring;
   * **W** adds waypoints (click on a leg to insert, drag to move, arrows for height and speed);
   * **T** adds targets to record: click a car or a person to track it, or a building or the ground for a fixed point;
-  * each waypoint picks the target to film on its leg, an optional hover time and recording on/off;
+  * each waypoint picks what the camera films on its leg: a target, a fixed compass direction with tilt and an
+    optional pan (e.g. a 360° skyline pan while hovering), or straight ahead; plus a hover time and recording on/off;
+  * **Independent camera** (toggle above the route): the nose follows the route and the gimbal aims the camera, the
+    drone turning only when the gimbal's ±90° pan is not enough. Off: the whole drone turns to point the camera;
   * the pre-flight check flags legs through no-fly zones, points outside the area or the VLOS ring, and buildings in
     the way; it also estimates time and battery;
   * **FLY MISSION** (Enter) does the pilot's steps for you (arm, take off, switch to SHOT) and starts the route;
   * **Save/Load** use `missions/<environment>.json`, and **Example** loads a ready-made tour;
   * the camera view shows **REC** and the map counts the seconds each target was in frame;
+* moving a stick or a switch during **FLY MISSION**'s automatic launch cancels it (the pilot always wins); if a
+  pre-arm check keeps failing, the launch stops after 10 s and says why;
 * **Shift+G**, or the red **FORCE LAND** button: the drone descends in place whatever the wind (try it with the wind
   sliders at maximum). Only the pilot's sticks or switches can take over.
 

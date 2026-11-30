@@ -187,9 +187,7 @@ public sealed class SimWorld
             {
                 _v = Vec3.Zero;
                 _a = Vec3.Zero;
-                _omega = Vec3.Zero;
-                var e = _q.ToEuler();
-                _q = Quat.FromEuler(0, 0, e.Z);
+                SettleOnLegs(h);
                 // a yaw torque can still turn a vehicle on its legs only with enough thrust: ignore it on the ground
                 SampleImu();
                 UpdateSlowSensors();
@@ -222,8 +220,7 @@ public sealed class SimWorld
                 _v = Vec3.Zero;
                 _omega = Vec3.Zero;
                 _a = Vec3.Zero;
-                var e = _q.ToEuler();
-                _q = Quat.FromEuler(0, 0, e.Z);
+                // the vehicle then rocks onto its legs (SettleOnLegs): a real rotation the gyro measures
             }
         }
 
@@ -233,6 +230,23 @@ public sealed class SimWorld
 
         SampleImu();
         UpdateSlowSensors();
+    }
+
+    /// <summary>
+    /// A vehicle that touched down tilted rocks back onto its legs within a fraction of a second. The rotation is
+    /// integrated with a matching body rate, so the IMU measures it exactly as a real gyro would (an instant snap
+    /// to level would leave the on-board attitude estimate tilted).
+    /// </summary>
+    private void SettleOnLegs(double h)
+    {
+        var level = Quat.FromEuler(0, 0, _q.ToEuler().Z);
+        var err = (_q.Conjugate() * level).ToRotationVector();
+        if (err.Length < 1e-5) { _q = level; _omega = Vec3.Zero; return; }
+        var rate = err / 0.08;
+        if (rate.Length > 4.0) rate = rate * (4.0 / rate.Length);
+        if (rate.Length * h > err.Length) rate = err / h;
+        _omega = rate;
+        _q = _q.IntegrateBodyRate(_omega, h).Normalized();
     }
 
     private void Crash(string reason)

@@ -168,6 +168,17 @@ internal static class Ui
         return value;
     }
 
+    /// <summary>Compact stepper: small label above "[-] value [+]". <paramref name="wrap"/> wraps around 0..360.</summary>
+    public static double MiniStepper(Rectangle r, string label, double value, double step, double min, double max, string format, bool wrap = false)
+    {
+        Text(label, (int)r.X, (int)r.Y, 11, Faint);
+        var row = new Rectangle(r.X, r.Y + 16, r.Width, 24);
+        if (Button(new Rectangle(row.X, row.Y, 24, row.Height), "-", Style.Normal, wrap || value > min, 14)) value = wrap ? ((value - step) % 360 + 360) % 360 : System.Math.Max(min, value - step);
+        TextCentered(string.Format(System.Globalization.CultureInfo.InvariantCulture, format, value), new Rectangle(row.X + 24, row.Y, row.Width - 48, row.Height), 13, Fg);
+        if (Button(new Rectangle(row.X + row.Width - 24, row.Y, 24, row.Height), "+", Style.Normal, wrap || value < max, 14)) value = wrap ? (value + step) % 360 : System.Math.Min(max, value + step);
+        return value;
+    }
+
     /// <summary>Horizontal slider with drag state keyed by <paramref name="id"/>.</summary>
     public static double Slider(string id, Rectangle r, double value, double min, double max)
     {

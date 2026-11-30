@@ -34,6 +34,8 @@ public sealed record OperationalLimits
     public double MaxVerticalAccel { get; init; } = 3.0;
     public double MaxJerk { get; init; } = 8.0;
     public double MaxTiltDeg { get; init; } = 35.0;
+    /// <summary>Largest tilt of the vehicle on the ground (estimated) that still allows arming: a sloping pad or uneven legs.</summary>
+    public double MaxArmTiltDeg { get; init; } = 10.0;
     public double MaxYawRateDeg { get; init; } = 90.0;
     /// <summary>Speed used by manual position-assist mode at full stick.</summary>
     public double ManualMaxHorizontalSpeed { get; init; } = 8.0;

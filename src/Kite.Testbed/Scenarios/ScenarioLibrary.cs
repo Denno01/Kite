@@ -167,6 +167,26 @@ public static class ScenarioLibrary
         });
     }
 
+    /// <summary>S51: independent camera on the test field: camera held at 60 deg on a northbound leg, then a 360 deg pan while hovering.</summary>
+    public static ShotPlan IndependentCameraDemo() => new()
+    {
+        Name = "Independent camera demo",
+        IndependentCamera = true,
+        EndAction = PlanEndAction.Land,
+        Segments =
+        [
+            new ShotSegment
+            {
+                Preset = ShotPreset.Route, TransitionS = 0,
+                Waypoints =
+                [
+                    new Waypoint { North = 120, East = 0, HeightM = 25, SpeedMps = 5, Camera = new CameraAim { BearingDeg = 60, PitchDeg = -10 } },
+                    new Waypoint { North = 120, East = 100, HeightM = 25, SpeedMps = 5, HoldS = 24, Camera = new CameraAim { BearingDeg = 0, PitchDeg = -5, SweepDeg = 360 } },
+                ],
+            },
+        ],
+    };
+
     /// <summary>The S50 tour, as the map planner would produce it (positions from the CityLife reference image).</summary>
     public static ShotPlan CityLifeTour()
     {
@@ -186,6 +206,7 @@ public static class ScenarioLibrary
                 new RecordTarget { Id = "generali", Name = "Torre Generali (upper floors)", North = generali.X, East = generali.Y, HeightM = 120 },
             ],
             EndAction = PlanEndAction.ReturnHome,
+            IndependentCamera = true,
             Segments =
             [
                 new ShotSegment
@@ -197,7 +218,7 @@ public static class ScenarioLibrary
                         W(200, 300, 40, "jogger"),
                         W(300, 250, 55, "generali"),
                         W(330, 330, 55, "generali", hold: 6),
-                        W(330, 470, 40, null),
+                        W(330, 470, 40, null) with { HoldS = 20, Camera = new CameraAim { BearingDeg = 0, PitchDeg = 0, SweepDeg = 360 }, Name = "skyline pan" },
                     ],
                 },
             ],
@@ -220,6 +241,14 @@ public static class ScenarioLibrary
         MaxProbe(s, "max sink rate m/s", from, to, h => h.World.OnGround ? 0 : h.World.Truth.Velocity.Z);
         MaxProbe(s, "max tilt deg", from, to, h => h.World.Truth.Attitude.TiltAngle * MathUtil.Rad2Deg);
     }
+
+    /// <summary>After a tilted touchdown the on-board attitude must come back level, or the next arming is refused.</summary>
+    private static ScenarioCheck LevelAfterLanding() => new("attitude estimate level after landing", r =>
+    {
+        double tilt = r.Host.Fbw.EstimatedState.Attitude.TiltAngle * MathUtil.Rad2Deg;
+        bool ready = !r.Host.Fbw.PreArmChecks().Any(c => c.StartsWith("vehicle not level"));
+        return CheckResult.Of("attitude estimate level after landing (ready to re-arm)", tilt < 3 && ready, $"{tilt:F1} deg", "< 3 deg");
+    });
 
     private static ScenarioCheck LandedAndDisarmed() => new("landed and disarmed", r =>
     {
@@ -786,7 +815,7 @@ public static class ScenarioLibrary
                 s.At(25, "land", h => h.Laptop.SendCommand(CommandType.Land));
                 LandingProbes(s, 25, 90);
             },
-            Checks = [LandedAndDisarmed(), MetricBelow("time to touch down s", 30, "s"), MetricBelow("max sink rate m/s", 2.4, "m/s"), NoCrash()],
+            Checks = [LandedAndDisarmed(), MetricBelow("time to touch down s", 30, "s"), MetricBelow("max sink rate m/s", 2.4, "m/s"), LevelAfterLanding(), NoCrash()],
             EndWhen = r => r.Host.Time > 30 && Settled(r),
         });
 
@@ -814,7 +843,7 @@ public static class ScenarioLibrary
                 VerdictSeen("the AI cannot force a landing", v => v.Source == MessageSource.Ai && v.Reject == RejectReason.NotAuthorized && v.Time > 34 && v.Time < 35),
                 VerdictSeen("operator return home refused during the forced landing", v => v.Source == MessageSource.Operator && v.Reject == RejectReason.NotAuthorized && v.Time > 35 && v.Time < 36),
                 new("still landing", r => CheckResult.Of("EmergencyLand at 36 s", r.ModeAt(36) == FlightMode.EmergencyLand, r.ModeAt(36).ToString(), "EmergencyLand")),
-                LandedAndDisarmed(), MetricBelow("time to touch down s", 35, "s"), MetricBelow("max sink rate m/s", 2.4, "m/s"), NoCrash(),
+                LandedAndDisarmed(), MetricBelow("time to touch down s", 35, "s"), MetricBelow("max sink rate m/s", 2.4, "m/s"), LevelAfterLanding(), NoCrash(),
             ],
             EndWhen = r => r.Host.Time > 36 && Settled(r),
         });
@@ -855,6 +884,52 @@ public static class ScenarioLibrary
                 LandedNearHome(3), NoCrash(),
             ],
             EndWhen = r => r.Host.Time > 60 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S51", Title = "Independent camera: nose follows the route, gimbal holds a direction and pans 360 deg", Category = "Nominal", Requirements = ["MIS-02"], DurationS = 130,
+            Description = "Route with independentCamera on. Leg 1 flies north with the camera held at 60 deg (east-north-east): the nose " +
+                          "must follow the route and the gimbal must hold the bearing. At waypoint 2 the drone hovers 24 s while the camera " +
+                          "pans a full turn: the drone turns only as much as the +/-90 deg gimbal needs.",
+            Script = s =>
+            {
+                s.Preflight(25);
+                s.Shot(12, IndependentCameraDemo());
+                double maxNose = 0, maxCam = 0, swept = 0, errSq = 0, prevYaw = double.NaN; int n = 0;
+                s.Every(0.05, 12, 130, "camera-probe", h =>
+                {
+                    if (h.Laptop.Shot is not { } sh || h.Fbw.Mode != FlightMode.Shot || sh.CameraBearingDeg is not double want) return;
+                    var f = h.World.CameraAttitude.Rotate(Vec3.UnitX);
+                    double camYaw = System.Math.Atan2(f.Y, f.X);
+                    double err = System.Math.Abs(MathUtil.WrapPi(camYaw - want * MathUtil.Deg2Rad)) * MathUtil.Rad2Deg;
+                    var t = h.World.Truth;
+                    if (sh.WaypointIndex == 0 && !sh.HoldingAtWaypoint && t.Position.X > 30 && t.Position.X < 100)
+                    {
+                        maxNose = System.Math.Max(maxNose, System.Math.Abs(MathUtil.WrapPi(t.Yaw)) * MathUtil.Rad2Deg);
+                        maxCam = System.Math.Max(maxCam, err);
+                        s.Metrics["leg: nose off the route max deg"] = maxNose;
+                        s.Metrics["leg: camera off 60 deg max deg"] = maxCam;
+                    }
+                    if (sh.WaypointIndex == 1 && sh.HoldingAtWaypoint)
+                    {
+                        if (!double.IsNaN(prevYaw)) swept += MathUtil.WrapPi(camYaw - prevYaw);
+                        prevYaw = camYaw;
+                        errSq += err * err; n++;
+                        s.Metrics["pan: camera turned deg"] = swept * MathUtil.Rad2Deg;
+                        s.Metrics["pan: tracking error RMS deg"] = System.Math.Sqrt(errSq / n);
+                    }
+                });
+            },
+            Checks =
+            [
+                MetricBelow("leg: nose off the route max deg", 12, "deg"),
+                MetricBelow("leg: camera off 60 deg max deg", 10, "deg"),
+                MetricAbove("pan: camera turned deg", 320, "deg"),
+                MetricBelow("pan: tracking error RMS deg", 12, "deg"),
+                LandedAndDisarmed(), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 40 && Settled(r),
         });
 
         // ===== pre-flight ============================================================================================

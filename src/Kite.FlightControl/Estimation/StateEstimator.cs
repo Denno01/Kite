@@ -209,13 +209,16 @@ public sealed class StateEstimator
         var corr = Vec3.Zero;
 
         // gravity, with the estimated linear acceleration removed
+        // On the ground (LandedHint) the vehicle is not accelerating: no compensation, and a 5x stronger correction.
+        // Compensating with an acceleration derived from a wrong attitude would read part of gravity as motion, reject
+        // the accelerometer and keep a stale tilt for ever (seen after landings in strong wind).
         var k = _q.InverseRotate(Vec3.UnitZ);
-        var aLinBody = _q.InverseRotate(_state.Acceleration);
+        var aLinBody = LandedHint ? Vec3.Zero : _q.InverseRotate(_state.Acceleration);
         var fComp = acc - aLinBody;
         double dev = System.Math.Abs(fComp.Length - Frames.Gravity);
         if (dev < _c.AccelRejectThreshold && fComp.LengthSquared > 1)
         {
-            double w = _c.AccelWeight * (1 - dev / _c.AccelRejectThreshold);
+            double w = _c.AccelWeight * (1 - dev / _c.AccelRejectThreshold) * (LandedHint ? 5 : 1);
             corr += Vec3.Cross(k, fComp.Normalized()) * w;
         }
 

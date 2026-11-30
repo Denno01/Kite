@@ -78,6 +78,8 @@ internal sealed class SandboxApp : IDisposable
     private bool _sessionStarted;
     private ShotPlan? _launchPlan;
     private bool _launchTakeoffSent;
+    private double _launchWaitSince = double.NaN;
+    private const double LaunchTimeoutS = 10;
     private double _armOffUntil = double.NaN;
     private readonly Dictionary<string, Texture2D?> _aerial = new();
     /// <summary>Seconds each record target has been in frame while its leg was recording.</summary>
@@ -219,6 +221,7 @@ internal sealed class SandboxApp : IDisposable
         }
         _launchPlan = plan;
         _launchTakeoffSent = false;
+        _launchWaitSince = double.NaN;
         RecordedS.Clear();
         LaunchStatus = "launching...";
         Banner("Mission: the pilot arms and switches to SHOT, the operator takes off and starts the route");
@@ -238,7 +241,18 @@ internal sealed class SandboxApp : IDisposable
         if (!fbw.Armed)
         {
             var notReady = fbw.PreArmChecks().FirstOrDefault();
-            if (notReady is not null) { LaunchStatus = "waiting: " + notReady; return; }
+            if (notReady is not null)
+            {
+                if (double.IsNaN(_launchWaitSince)) _launchWaitSince = _host.Time;
+                LaunchStatus = $"waiting for pre-arm checks: {notReady}";
+                if (_host.Time - _launchWaitSince > LaunchTimeoutS)
+                {
+                    _launchPlan = null;
+                    Banner($"Mission launch stopped after {LaunchTimeoutS:F0} s: {notReady}. Fix it or arm by hand (Enter), then FLY again.", 12);
+                }
+                return;
+            }
+            _launchWaitSince = double.NaN;
             LaunchStatus = "pilot arming...";
             pilot.ModeSwitch = RcModeSwitch.Hold;
             // the arm switch acts on its edge: if it is already on (auto-disarmed after a landing), cycle it
@@ -465,6 +479,15 @@ internal sealed class SandboxApp : IDisposable
         if (P(KeyboardKey.C)) _pip = !_pip;
         if (P(KeyboardKey.F2)) _droneScale = _droneScale > 1 ? 1 : 3;
         if (P(KeyboardKey.E)) { _host.Stabilizer.Enabled = !_host.Stabilizer.Enabled; Banner("Electronic image stabilisation " + (_host.Stabilizer.Enabled ? "ON" : "OFF")); }
+
+        // manual override: any pilot input cancels the automatic launch sequence (the pilot always wins)
+        if (_launchPlan is not null && !ctrl && (P(KeyboardKey.One) || P(KeyboardKey.Two) || P(KeyboardKey.Three) || P(KeyboardKey.Enter) || P(KeyboardKey.R)
+            || Raylib.IsKeyDown(KeyboardKey.W) || Raylib.IsKeyDown(KeyboardKey.S) || Raylib.IsKeyDown(KeyboardKey.A) || Raylib.IsKeyDown(KeyboardKey.D)
+            || Raylib.IsKeyDown(KeyboardKey.Up) || Raylib.IsKeyDown(KeyboardKey.Down) || Raylib.IsKeyDown(KeyboardKey.Left) || Raylib.IsKeyDown(KeyboardKey.Right)))
+        {
+            _launchPlan = null;
+            Banner("Pilot input: automatic launch cancelled, you have control");
+        }
 
         if (!ctrl)
         {

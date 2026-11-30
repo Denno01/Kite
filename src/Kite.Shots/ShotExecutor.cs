@@ -33,6 +33,9 @@ public sealed class ShotExecutor
     private int _wp;
     private double _wpArrivedAt = double.NaN;
     private bool _routeDone;
+    private double _routeCourse = double.NaN;
+    private Vec2 _legStart;
+    private int _legOf = -1;
 
     public ShotExecutor(ShotPlan plan, OperationalLimits limits, CameraSpec camera)
     {
@@ -72,6 +75,13 @@ public sealed class ShotExecutor
     public string? ActiveSubjectId => CurrentSegment?.Preset == ShotPreset.Route ? ActiveTarget?.SubjectId : _plan.SubjectId;
     /// <summary>True while the current route leg has recording enabled (and the plan is running).</summary>
     public bool Recording => !IsFinished && !IsPaused && CurrentSegment is { Preset: ShotPreset.Route, Waypoints: { } w } && _wp < w.Length && w[_wp].Record;
+
+    /// <summary>Route segments: compass direction (deg, 0..360) the camera is asked to point, if any.</summary>
+    public double? CameraBearingDeg { get; private set; }
+    /// <summary>Route segments: true while hovering at the current waypoint.</summary>
+    public bool HoldingAtWaypoint => !double.IsNaN(_wpArrivedAt);
+    /// <summary>Route segments: compass heading (deg) asked for the vehicle's nose.</summary>
+    public double? NoseBearingDeg { get; private set; }
 
     /// <summary>Forgets the subject estimate (the tracker switched to another subject).</summary>
     public void ResetSubject()
@@ -179,6 +189,8 @@ public sealed class ShotExecutor
             _routeDone = false;
             _wp = 0;
             _wpArrivedAt = double.NaN;
+            _legOf = -1;
+            CameraBearingDeg = NoseBearingDeg = null;
             SegmentIndex++;
             if (SegmentIndex >= _plan.Segments.Length)
             {
@@ -318,28 +330,59 @@ public sealed class ShotExecutor
                 vel3 = Vec3.Zero;
                 speedLimit = w.SpeedMps;
                 subjectForEnvelope = null;
+                if (_legOf != _wp) { _legOf = _wp; _legStart = drone.Horizontal; }
+                if (double.IsNaN(_routeCourse)) _routeCourse = telemetry.Attitude.Yaw;
+                if (dH > 4) _routeCourse = System.Math.Atan2(target.Y - drone.Y, target.X - drone.X);
+                double course = _routeCourse;
 
+                // where the camera points: a target, a compass direction (with an optional pan), or ahead
                 var look = ActiveTarget;
-                if (look is { SubjectId: not null } && _subject is Vec3 sp)
+                Vec3? aim = null;
+                double camBearing = course, camPitch = -15 * MathUtil.Deg2Rad;
+                if (look is { SubjectId: not null } && _subject is Vec3 sp) { aim = sp + new Vec3(0, 0, -1); subjectForEnvelope = sp; }
+                else if (look is { SubjectId: null }) aim = new Vec3(look.North, look.East, -look.HeightM);
+                else if (w.Camera is CameraAim cam)
                 {
-                    heading = HeadingTarget.Towards(sp);
-                    gimbal = GimbalTarget.Aim(sp + new Vec3(0, 0, -1));
-                    subjectForEnvelope = sp;
+                    double progress;
+                    if (w.HoldS > 0) progress = double.IsNaN(_wpArrivedAt) ? 0 : MathUtil.Clamp01((time - _wpArrivedAt) / w.HoldS);
+                    else
+                    {
+                        double legLen = (target.Horizontal - _legStart).Length;
+                        progress = legLen < 1 ? 1 : MathUtil.Clamp01(1 - dH / legLen);
+                    }
+                    camBearing = MathUtil.WrapPi((cam.BearingDeg + cam.SweepDeg * progress) * MathUtil.Deg2Rad);
+                    camPitch = MathUtil.Clamp(cam.PitchDeg, -90, 30) * MathUtil.Deg2Rad;
+                    // a far point in that direction: the gimbal solves pan and tilt in the world frame
+                    aim = drone + new Vec3(System.Math.Cos(camPitch) * System.Math.Cos(camBearing), System.Math.Cos(camPitch) * System.Math.Sin(camBearing), -System.Math.Sin(camPitch)) * 400;
                 }
-                else if (look is { SubjectId: null })
+                if (aim is Vec3 a && look is not null && (a - drone).HorizontalLength > 0.5) camBearing = System.Math.Atan2(a.Y - drone.Y, a.X - drone.X);
+                CameraBearingDeg = MathUtil.Wrap2Pi(camBearing) * MathUtil.Rad2Deg;
+
+                double nose;
+                if (_plan.IndependentCamera)
                 {
-                    var poi = new Vec3(look.North, look.East, -look.HeightM);
-                    heading = HeadingTarget.Towards(poi);
-                    gimbal = GimbalTarget.Aim(poi);
+                    // the nose follows the route; turn only as much as the gimbal's pan range needs (+/-(range - 15 deg)
+                    // around the camera direction). The two edges of that range are 150 deg apart, so when a pan passes
+                    // behind the route the nose swings across through the camera's own direction: the gimbal keeps up.
+                    double lim = System.Math.Max(10, _camera.MaxYawRelDeg - 15) * MathUtil.Deg2Rad;
+                    double rel = MathUtil.WrapPi(camBearing - course);
+                    nose = System.Math.Abs(rel) > lim ? MathUtil.WrapPi(camBearing - System.Math.Sign(rel) * lim) : course;
+                    heading = HeadingTarget.Absolute(nose);
+                    gimbal = aim is Vec3 ap ? GimbalTarget.Aim(ap) : GimbalTarget.Angles(camPitch, MathUtil.WrapPi(camBearing - telemetry.Attitude.Yaw));
                 }
                 else
                 {
-                    // no target: look where we are going, camera slightly down
-                    heading = dH > 4 ? HeadingTarget.Towards(target) : HeadingTarget.Hold;
-                    gimbal = GimbalTarget.Angles(-15 * MathUtil.Deg2Rad, 0);
+                    // the drone turns to point the camera; the gimbal tilts and trims
+                    nose = camBearing;
+                    heading = look is null && w.Camera is null ? (dH > 4 ? HeadingTarget.Towards(target) : HeadingTarget.Hold) : HeadingTarget.Absolute(camBearing);
+                    if (look is not null && aim is Vec3 at) heading = HeadingTarget.Towards(at);
+                    gimbal = aim is Vec3 ap ? GimbalTarget.Aim(ap) : GimbalTarget.Angles(camPitch, 0);
                 }
+                NoseBearingDeg = MathUtil.Wrap2Pi(nose) * MathUtil.Rad2Deg;
+
                 bool holding = !double.IsNaN(_wpArrivedAt);
-                string what = look is null ? "" : $", filming {look.Name ?? look.Id}";
+                string what = look is not null ? $", filming {look.Name ?? look.Id}"
+                    : w.Camera is not null ? $", camera {CameraBearingDeg:000}" + (w.Camera.SweepDeg != 0 ? $" (pan {w.Camera.SweepDeg:+0;-0})" : "") : "";
                 Status = _routeDone ? "route complete"
                     : holding ? $"WP {_wp + 1}/{wps.Length} reached, holding {System.Math.Max(0, w.HoldS - (time - _wpArrivedAt)):F0} s{what}"
                     : $"to WP {_wp + 1}/{wps.Length}: {dH:F0} m{what}";

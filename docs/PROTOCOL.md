@@ -139,7 +139,14 @@ A `route` segment flies through `waypoints` in order (metres north/east of the h
 speed on the leg, optional hover). Each waypoint can name a `lookAt` target from the plan's `targets` list: either a
 tracked subject (`subjectId`, the laptop's tracker follows it) or a fixed point (`north`, `east`, `heightM`, e.g. the
 upper floors of a tower). Without `lookAt` the camera looks ahead, slightly down. `endAction` (`hold`, `returnHome`,
-`land`) is what the laptop asks for when the plan ends. Example:
+`land`) is what the laptop asks for when the plan ends.
+
+Instead of a target, a waypoint can give a `camera` direction: `bearingDeg` (compass), `pitchDeg` (tilt) and an
+optional `sweepDeg` pan (during the hover, or along the leg without one; `360` = a full clockwise turn). With
+`"independentCamera": true` the gimbal aims the camera and the nose keeps following the route; the drone only turns as
+much as the gimbal's pan range (±90°, kept 15° inside it) requires. Without it the whole drone turns to point the
+camera. This lets the server model describe the shot ("film the tower while flying north, then pan the skyline")
+without planning the vehicle's yaw. Example:
 [samples/plans/citylife-tour.json](../samples/plans/citylife-tour.json).
 
 Routes are still flown as ordinary objectives, so the fly-by-wire validates and clips every one of them. Check a route

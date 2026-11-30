@@ -51,6 +51,21 @@ public sealed record Waypoint
     /// <summary>Record footage on the leg that ends here.</summary>
     public bool Record { get; init; } = true;
     public string? Name { get; init; }
+    /// <summary>Camera direction when no <see cref="LookAt"/> target is filmed: a compass bearing, tilt and optional pan.</summary>
+    public CameraAim? Camera { get; init; }
+}
+
+/// <summary>
+/// Where the camera points on a route leg without a target: compass bearing (0 north, 90 east), tilt (0 horizon,
+/// -90 straight down) and an optional pan. The pan runs during the waypoint's hover, or along the leg when there is no
+/// hover: +360 is a full clockwise turn. With <see cref="ShotPlan.IndependentCamera"/> the gimbal does the work and the
+/// nose keeps following the route; otherwise the whole drone turns.
+/// </summary>
+public sealed record CameraAim
+{
+    public double BearingDeg { get; init; }
+    public double PitchDeg { get; init; } = -10;
+    public double SweepDeg { get; init; }
 }
 
 /// <summary>
@@ -132,6 +147,12 @@ public sealed record ShotPlan
     public RecordTarget[]? Targets { get; init; }
     /// <summary>What to do when the last segment ends.</summary>
     public PlanEndAction EndAction { get; init; } = PlanEndAction.Hold;
+    /// <summary>
+    /// Route segments: the camera is aimed independently of the vehicle's heading. The nose follows the route; the
+    /// gimbal pans and tilts to the waypoint's target or direction, and the drone only turns as much as the gimbal's
+    /// pan range requires. False: the drone turns to point the camera (the gimbal only tilts and trims).
+    /// </summary>
+    public bool IndependentCamera { get; init; }
 }
 
 /// <summary>JSON (de)serialisation and validation of shot plans (the contract with the server's large model).</summary>
@@ -189,6 +210,13 @@ public static class ShotPlanJson
                         if (!(w.SpeedMps > 0) || w.SpeedMps > 19) errors.Add($"{wat}: speedMps must be in (0, 19] m/s");
                         if (!(w.HoldS >= 0) || w.HoldS > 600) errors.Add($"{wat}: holdS must be between 0 and 600 s");
                         if (w.LookAt is string id && plan.Targets?.Any(t => t?.Id == id) != true) errors.Add($"{wat}: lookAt '{id}' is not in targets");
+                        if (w.Camera is { } cam)
+                        {
+                            if (w.LookAt is not null) errors.Add($"{wat}: use either lookAt or camera, not both");
+                            if (!double.IsFinite(cam.BearingDeg)) errors.Add($"{wat}: camera bearingDeg must be a number");
+                            if (!(cam.PitchDeg >= -90 && cam.PitchDeg <= 30)) errors.Add($"{wat}: camera pitchDeg must be between -90 and 30");
+                            if (!(System.Math.Abs(cam.SweepDeg) <= 1080)) errors.Add($"{wat}: camera sweepDeg must be within +/-1080");
+                        }
                     }
                 }
                 else if (s.Waypoints is { Length: > 0 }) errors.Add($"{at}: waypoints are only used by the route preset");

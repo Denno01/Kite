@@ -348,7 +348,8 @@ public sealed class FlightComputer : IFlightComputer
     public IEnumerable<string> PreArmChecks()
     {
         if (!_est.AttitudeValid) yield return "attitude not aligned";
-        else if (_s.Attitude.TiltAngle > 10 * MathUtil.Deg2Rad) yield return "vehicle not level";
+        else if (_s.Attitude.TiltAngle > _lim.MaxArmTiltDeg * MathUtil.Deg2Rad)
+            yield return $"vehicle not level ({_s.Attitude.TiltAngle * MathUtil.Rad2Deg:F0} deg, max {_lim.MaxArmTiltDeg:F0})";
         if (!_est.HorizontalPositionValid || !_est.VerticalPositionValid) yield return "no position estimate";
         if (!_est.GnssHealthy) yield return "GNSS not healthy";
         if (_battery.RemainingFraction < _lim.BatteryLowFraction + 0.1) yield return "battery too low";

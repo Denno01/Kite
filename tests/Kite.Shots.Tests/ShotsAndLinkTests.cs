@@ -253,6 +253,63 @@ public class ExecutorTests
         Assert.Equal("tower", ex.ActiveTarget!.Id);
     }
 
+    private static ShotPlan CameraPlan(bool independent, CameraAim cam, double hold = 0) => new()
+    {
+        IndependentCamera = independent,
+        Segments = [new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Waypoints = [new Waypoint { North = 100, East = 0, HeightM = 20, HoldS = hold, Camera = cam }] }],
+    };
+
+    private static double BearingDeg(Vec3 from, Vec3 to) => MathUtil.Wrap2Pi(System.Math.Atan2(to.Y - from.Y, to.X - from.X)) * MathUtil.Rad2Deg;
+
+    [Fact]
+    public void IndependentCamera_NoseFollowsTheRoute_GimbalHoldsTheBearing()
+    {
+        var ex = new ShotExecutor(CameraPlan(true, new CameraAim { BearingDeg = 60, PitchDeg = -10 }), OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        var drone = new Vec3(0, 0, -20);
+        var o = ex.Update(0, At(drone), null)!;
+        Assert.Equal(HeadingMode.Absolute, o.Heading!.Mode);
+        Assert.Equal(0, o.Heading.YawRad, 3);                       // flying north: nose north
+        Assert.Equal(GimbalMode.LookAt, o.Gimbal!.Mode);
+        Assert.Equal(60, BearingDeg(drone, o.Gimbal.LookAt), 3);    // camera at 60 deg
+        Assert.True(o.Gimbal.LookAt.Z > drone.Z, "pitch -10 deg looks slightly down");
+        Assert.Equal(60, ex.CameraBearingDeg!.Value, 3);
+    }
+
+    [Fact]
+    public void IndependentCamera_TurnsTheNoseOnlyAsMuchAsTheGimbalNeeds()
+    {
+        // camera 150 deg off the course; the gimbal pans +/-90: the nose turns to 150 - (90 - 15) = 75 deg
+        var ex = new ShotExecutor(CameraPlan(true, new CameraAim { BearingDeg = 150 }), OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        var o = ex.Update(0, At(new Vec3(0, 0, -20)), null)!;
+        Assert.Equal(75, o.Heading!.YawRad * MathUtil.Rad2Deg, 3);
+    }
+
+    [Fact]
+    public void CoupledCamera_TurnsTheWholeDrone()
+    {
+        var ex = new ShotExecutor(CameraPlan(false, new CameraAim { BearingDeg = 60 }), OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        var o = ex.Update(0, At(new Vec3(0, 0, -20)), null)!;
+        Assert.Equal(HeadingMode.Absolute, o.Heading!.Mode);
+        Assert.Equal(60, o.Heading.YawRad * MathUtil.Rad2Deg, 3);
+    }
+
+    [Fact]
+    public void CameraPan_RunsDuringTheHover()
+    {
+        var ex = new ShotExecutor(CameraPlan(true, new CameraAim { BearingDeg = 0, SweepDeg = 360 }, hold: 10), OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        var at = new Vec3(100, 0, -20);
+        ex.Update(0, At(at), null);                                  // arrives: hover starts
+        Assert.True(ex.HoldingAtWaypoint);
+        ex.Update(5, At(at), null);
+        Assert.Equal(180, ex.CameraBearingDeg!.Value, 1);            // half of the hover = half a turn
+        ex.Update(7.5, At(at), null);
+        Assert.Equal(270, ex.CameraBearingDeg!.Value, 1);
+    }
+
     [Fact]
     public void Route_AsksTheTrackerForTheTargetSubject()
     {
@@ -365,6 +422,12 @@ public class PlanJsonTests
         Assert.Contains(ShotPlanJson.Validate(badLook), e => e.Contains("not in targets"));
         var tooHigh = ok with { Segments = [new ShotSegment { Preset = ShotPreset.Route, Waypoints = [new Waypoint { North = 10, HeightM = 300 }] }] };
         Assert.Contains(ShotPlanJson.Validate(tooHigh), e => e.Contains("heightM"));
+        var both = ok with { Targets = [new RecordTarget { Id = "t", HeightM = 1 }], Segments = [new ShotSegment { Preset = ShotPreset.Route, Waypoints = [new Waypoint { North = 10, HeightM = 20, LookAt = "t", Camera = new CameraAim() }] }] };
+        Assert.Contains(ShotPlanJson.Validate(both), e => e.Contains("either lookAt or camera"));
+        var badPitch = ok with { Segments = [new ShotSegment { Preset = ShotPreset.Route, Waypoints = [new Waypoint { North = 10, HeightM = 20, Camera = new CameraAim { PitchDeg = 60 } }] }] };
+        Assert.Contains(ShotPlanJson.Validate(badPitch), e => e.Contains("pitchDeg"));
+        var cam = ShotPlanJson.Deserialize(ShotPlanJson.Serialize(ok with { IndependentCamera = true }));
+        Assert.True(cam.IndependentCamera);
         var roundTrip = ShotPlanJson.Deserialize(ShotPlanJson.Serialize(ok with { EndAction = PlanEndAction.ReturnHome }));
         Assert.Equal(PlanEndAction.ReturnHome, roundTrip.EndAction);
         Assert.Contains("\"route\"", ShotPlanJson.Serialize(ok));
