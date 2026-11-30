@@ -848,6 +848,52 @@ public static class ScenarioLibrary
             EndWhen = r => r.Host.Time > 36 && Settled(r),
         });
 
+        list.Add(new Scenario
+        {
+            Id = "S52", Title = "Vertical currents and wind shear: updraft, downdraft, shear layer, thermals, landing in an updraft", Category = "Nominal", Requirements = ["FBW-05"], DurationS = 230,
+            Description = "Hold 20 m in a 3 m/s updraft, then a 3 m/s downdraft; climb to 50 m through a shear layer at 32 m where the " +
+                          "wind gains 8 m/s and turns 120 deg; fly back and forth through 4 m/s thermals; land through a 3 m/s updraft.",
+            Script = s =>
+            {
+                s.Preflight(20).AiShotMode(12);
+                // thermal phase: back and forth straight through the core of the cell nearest to (60, 60)
+                static Vec3 Target(SimulationHost h)
+                {
+                    double t = h.Time;
+                    if (t < 60) return new Vec3(0, 0, -20);
+                    if (t < 95) return new Vec3(0, 0, -50);
+                    if (t >= 138) return new Vec3(0, 0, -30);
+                    var c = h.World.WindField.CellsNear(new Vec2(60, 60), 200).OrderBy(x => (x.Centre - new Vec2(60, 60)).Length).Select(x => x.Centre).FirstOrDefault(new Vec2(60, 60));
+                    return (((int)((t - 95) / 14)) % 2 == 0 ? c + new Vec2(45, 0) : c - new Vec2(45, 0)).ToVec3(-30);
+                }
+                Stream(s, 14, 140, h => HoldAt(Target(h), 6));
+                s.At(18, "updraft", h => h.World.SetWind(h.World.Wind with { UpdraftMps = 3 }));
+                s.At(38, "downdraft", h => h.World.SetWind(h.World.Wind with { UpdraftMps = -3 }));
+                s.At(58, "shear", h => h.World.SetWind(WindSpec.From(5, 250, 0.5, 0.2) with { ShearLayerHeightM = 32, ShearLayerDeltaMps = 8, ShearLayerTurnDeg = 120 }));
+                s.At(95, "thermals", h => h.World.SetWind(new WindSpec { ThermalStrengthMps = 4, ThermalSpacingM = 120 }));
+                s.At(140, "updraft-landing", h => h.World.SetWind(WindSpec.From(3, 250) with { UpdraftMps = 3 }));
+                s.At(141, "land", h => h.Laptop.SendCommand(CommandType.Land));
+                double AltErr(SimulationHost h) => System.Math.Abs(h.World.Truth.Position.Z - h.Fbw.CurrentReference.Position.Z);
+                MaxProbe(s, "altitude error in the updraft m", 24, 38, AltErr);
+                MaxProbe(s, "altitude error in the downdraft m", 44, 58, AltErr);
+                MaxProbe(s, "position error through the shear layer m", 60, 95, h => (h.World.Truth.Position - h.Fbw.CurrentReference.Position).Length);
+                MaxProbe(s, "altitude error in the thermals m", 98, 138, AltErr);
+                MaxProbe(s, "strongest vertical air met in the thermals m/s", 98, 138, h => System.Math.Abs(h.World.WindAtVehicle.Z));
+                LandingProbes(s, 141, 230);
+            },
+            Checks =
+            [
+                MetricBelow("altitude error in the updraft m", 1.5, "m"),
+                MetricBelow("altitude error in the downdraft m", 1.5, "m"),
+                MetricBelow("position error through the shear layer m", 5, "m"),
+                MetricAbove("strongest vertical air met in the thermals m/s", 2.0, "m/s"),
+                MetricBelow("altitude error in the thermals m", 2.5, "m"),
+                MetricBelow("time to touch down s", 40, "s"), MetricBelow("max sink rate m/s", 2.4, "m/s"),
+                LandedAndDisarmed(), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 145 && Settled(r),
+        });
+
         // ===== environments ==========================================================================================
         list.Add(new Scenario
         {

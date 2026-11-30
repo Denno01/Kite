@@ -71,6 +71,7 @@ unexpected violation of these invariants.
 | FS-05 | Manned traffic: abandon the shot and descend to 10 m | S35 |
 | FS-06 | Return home plans around no-fly zones | S36 |
 | FS-07 | After a failsafe the laptop pauses; the operator can clear the warnings and resume the same plan only when the cause is gone and the pilot's switch is in SHOT; the AI cannot | S37 |
+| FBW-05 | Vertical air and shear: altitude within 1.5 m in a 3 m/s updraft and downdraft, within 2.5 m through 4 m/s thermal cores; position within 5 m climbing through a shear layer (+8 m/s, 120 deg turn); landing through a 3 m/s updraft | S52 |
 | MIS-01 | Fly a waypoint route planned on the map, keep each leg's record target in frame (> 85 %), stay clear of the no-fly zones in the drone's memory, then return home | S50 |
 | MIS-02 | Independent camera: the nose follows the route (< 12°) while the gimbal holds a compass direction (< 10°); a 360° pan while hovering is tracked (RMS < 12°) | S51 |
 | FS-08 | Land in wind beyond the drone's capability (20 m/s, 5 m/s gusts) at a controlled sink rate (< 2.4 m/s), never stalling; operator forced landing that only the pilot can cancel | S38, S39 |
@@ -99,6 +100,18 @@ attitude and the commanded collective) and acceleration (from the GNSS/IMU estim
 the air-relative speed. In steady wind the estimate is within about 0.5 m/s. It is only as good as the mass and drag
 model, so calibrate those in flight. In the sandbox, drag the compass and the sliders of the WIND panel to try any
 wind live.
+
+The wind model also has vertical structure (`WindSpec`, the **Vertical** tab of the WIND panel):
+
+* **gradual shear:** power law `(h / 10 m)^alpha`; alpha 0.14 is open terrain, 0.25-0.3 suburbs and cities;
+* **shear layer:** above a chosen height the wind gains (or loses) speed and turns, blended over 6 m;
+* **vertical current:** a uniform updraft or downdraft;
+* **thermal cells:** 35 m cores on a jittered grid, drifting with the wind. A positive strength gives thermals (rising core,
+  gentle sink around it); a negative one gives downbursts.
+
+All vertical air motion fades to zero in the lowest 10 m, because air cannot flow through the ground. S52 covers these
+cases. The fly-by-wire's on-board wind estimate is horizontal only; the vertical loop rejects vertical air through its
+integrator.
 
 ## Camera model
 

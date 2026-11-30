@@ -97,6 +97,9 @@ public sealed class SimWorld
     /// <summary>Current wind field specification.</summary>
     public WindSpec Wind => _wind.Spec;
 
+    /// <summary>The wind field itself (profiles, thermal cells) for displays.</summary>
+    public WindModel WindField => _wind;
+
     /// <summary>Changes the wind while the simulation runs (sandbox wind panel, scenarios).</summary>
     public void SetWind(WindSpec spec) => _wind.Spec = spec;
 
@@ -132,7 +135,7 @@ public sealed class SimWorld
 
         foreach (var s in Scene.Subjects) s.Step(Time, h);
         _wind.Step(h);
-        WindAtVehicle = _wind.WindAt(-_p.Z) + Faults.ExtraWind;
+        WindAtVehicle = _wind.WindAt(_p) + Faults.ExtraWind;
 
         // ---- motors ----------------------------------------------------------------------------------------
         double vfac = MathUtil.Clamp(System.Math.Pow(_battery.State.Voltage / Config.Battery.NominalVoltage, 2), 0.6, 1.05);

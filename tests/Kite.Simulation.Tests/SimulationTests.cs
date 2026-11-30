@@ -284,3 +284,39 @@ public class EnvironmentTests
         Assert.True(fence.Evaluate(oval.CentreNE.ToVec3(-60)).ViolatedNoFlyZone is null);
     }
 }
+
+public class VerticalWindTests
+{
+    [Fact]
+    public void VerticalCurrent_FadesToZeroAtTheGround()
+    {
+        var w = new WindModel(new WindSpec { UpdraftMps = 3 }, 1);
+        Assert.Equal(0, w.MeanAt(new Vec3(0, 0, 0)).Z, 9);
+        Assert.Equal(-3, w.MeanAt(new Vec3(0, 0, -30)).Z, 9);   // NED: up is negative
+        Assert.InRange(-w.MeanAt(new Vec3(0, 0, -5)).Z, 0.5, 2.5);
+    }
+
+    [Fact]
+    public void ShearLayer_ChangesSpeedAndDirectionAboveItsHeight()
+    {
+        var spec = WindSpec.From(5, 270) with { ShearLayerHeightM = 40, ShearLayerDeltaMps = 5, ShearLayerTurnDeg = 90 };
+        var w = new WindModel(spec, 1);
+        var below = w.MeanAt(new Vec3(0, 0, -20));
+        var above = w.MeanAt(new Vec3(0, 0, -60));
+        Assert.Equal(5, below.HorizontalLength, 6);
+        Assert.Equal(10, above.HorizontalLength, 6);
+        double turn = MathUtil.WrapPi(System.Math.Atan2(above.Y, above.X) - System.Math.Atan2(below.Y, below.X)) * MathUtil.Rad2Deg;
+        Assert.Equal(90, turn, 6);
+    }
+
+    [Fact]
+    public void Thermals_RiseInTheCoreAndSinkAround()
+    {
+        var w = new WindModel(new WindSpec { ThermalStrengthMps = 4, ThermalSpacingM = 400 }, 1);
+        var (centre, k) = w.CellsNear(new Vec2(200, 200), 300).First();
+        Assert.InRange(w.Thermal(centre), 4 * k * 0.95, 4 * k * 1.05);
+        Assert.True(w.Thermal(centre + new Vec2(60, 0)) < 0, "gentle sink outside the core");
+        var down = new WindModel(new WindSpec { ThermalStrengthMps = -4, ThermalSpacingM = 400 }, 1);
+        Assert.True(down.Thermal(centre) < -2, "negative strength = downburst");
+    }
+}

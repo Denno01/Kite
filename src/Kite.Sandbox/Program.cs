@@ -29,6 +29,7 @@ for (int i = 0; i < args.Length; i++)
         case "--env": opt = opt with { Env = args[++i] }; break;
         case "--screen": opt = opt with { Screen = args[++i] }; break;
         case "--mission": opt = opt with { Mission = args[++i] }; break;
+        case "--wind-tab": opt = opt with { WindTab = args[++i] }; break;
         default:
             Console.Error.WriteLine($"unknown option {args[i]}");
             return 2;

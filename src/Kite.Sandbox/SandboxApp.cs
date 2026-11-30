@@ -30,6 +30,8 @@ public sealed record SandboxOptions
     public string? Screen { get; init; }
     /// <summary>Mission to load in the planner and fly: "example" or a ShotPlan JSON file.</summary>
     public string? Mission { get; init; }
+    /// <summary>Wind panel tab to show: horizontal or vertical.</summary>
+    public string? WindTab { get; init; }
 }
 
 internal enum CamMode { Chase, Orbit, Pilot, TopDown, Gimbal }
@@ -131,6 +133,7 @@ internal sealed class SandboxApp : IDisposable
         Raylib.SetTargetFPS(60);
         Raylib.SetExitKey(KeyboardKey.Null);
         Ui.Load();
+        if (_opt.WindTab == "vertical") Wind.Tab = 1;
         _pipTex = Raylib.LoadRenderTexture(480, 270);
         bool skipBoot = _opt.ScenarioId is not null || _opt.Env is not null || _opt.ExternalAi || (shot && _opt.Screen != "boot");
         Reset();
@@ -725,6 +728,28 @@ internal sealed class SandboxApp : IDisposable
                 Raylib.DrawSphereWires(v, 2.5f, 6, 8, new Color(236, 92, 220, 255));
                 Raylib.DrawLine3D(v, R.V(new Vec2(t.North, t.East), 0.1), new Color(236, 92, 220, 120));
             }
+        }
+        // vertical structure of the wind: thermal / downburst columns near the drone and the shear layer
+        var ws = _host.World.Wind;
+        if (ws.ThermalStrengthMps != 0)
+        {
+            // faint column per cell (core radius) with rings at 10, 40 and 70 m; cyan = rising, orange = sinking
+            var cellC = ws.ThermalStrengthMps > 0 ? new Color(80, 210, 240, 255) : new Color(255, 140, 60, 255);
+            float rr = (float)ws.ThermalRadiusM;
+            Rlgl.DisableDepthMask();
+            foreach (var (c, k) in _host.World.WindField.CellsNear(_host.World.Truth.Position.Horizontal, 300))
+            {
+                Raylib.DrawCylinder(R.V(c, 0.2), rr * 0.6f, rr * 0.6f, 80, 20, R.A(cellC, (float)(0.04 + 0.05 * k)));
+                foreach (float hgt in new[] { 10f, 40f, 70f })
+                    Raylib.DrawCircle3D(R.V(c, hgt), rr, new Vector3(1, 0, 0), 90, R.A(cellC, (float)(0.25 + 0.35 * k)));
+            }
+            Rlgl.EnableDepthMask();
+        }
+        if (ws.ShearLayerHeightM > 0 && (ws.ShearLayerDeltaMps != 0 || ws.ShearLayerTurnDeg != 0))
+        {
+            var centre = R.V(_host.World.Truth.Position.Horizontal, ws.ShearLayerHeightM);
+            Raylib.DrawCircle3D(centre, 40, new Vector3(1, 0, 0), 90, new Color(80, 210, 240, 160));
+            Raylib.DrawCircle3D(centre, 60, new Vector3(1, 0, 0), 90, new Color(80, 210, 240, 90));
         }
         var wind = _host.World.WindAtVehicle;
         if (wind.Length > 0.3)

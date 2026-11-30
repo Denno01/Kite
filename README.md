@@ -39,6 +39,9 @@ Then try:
 * **Ctrl+2** to cut the RC link;
 * **Ctrl+3** to lose GNSS;
 * **Ctrl+7** to make the AI ask for 200 m altitude;
+* the **WIND** panel's **Vertical** tab: gradual shear, a shear layer (speed change and turn above a height), an
+  updraft/downdraft and thermal or downburst cells (drawn as faint columns in 3D); the profile under the compass shows
+  wind speed and vertical air from 0 to 100 m at the drone;
 * the **WIND** panel: drag the compass and the speed/gust sliders to see the drift, the tilt margin and the drone's own
   wind estimate;
 * **E** to toggle electronic image stabilisation in the camera view;
