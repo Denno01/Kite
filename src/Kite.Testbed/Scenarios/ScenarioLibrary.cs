@@ -986,7 +986,7 @@ public static class ScenarioLibrary
 
         list.Add(new Scenario
         {
-            Id = "S54", Title = "Operator aborts a landing; a failsafe landing cannot be aborted", Category = "Failsafe", Requirements = ["AUT-03"], DurationS = 140,
+            Id = "S54", Title = "Operator aborts a landing; a failsafe landing cannot be aborted", Category = "Failsafe", Requirements = ["AUT-04"], DurationS = 140,
             Description = "The operator orders a landing and calls it off half way down: the drone stops and holds. Again, called off " +
                           "1.8 m above the ground: it climbs back to 3 m and holds instead of touching down. Then the battery runs low: " +
                           "the drone returns and lands, and that landing can be aborted by neither the operator (abort, hold) nor the AI.",
@@ -1043,6 +1043,42 @@ public static class ScenarioLibrary
                 LandedAndDisarmed(), NoCrash(),
             ],
             EndWhen = r => r.Host.Time > 60 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S55", Title = "Return home climbs only as much as the distance requires", Category = "Failsafe", Requirements = ["FS-09"], DurationS = 170,
+            Description = "Hovering at 8 m, 5 m from the pad, the operator asks for a return: the drone comes straight back at 8 m without " +
+                          "climbing, and the operator aborts the landing. Then from 150 m away at 10 m a second return climbs to 30 m " +
+                          "(the cone above home) before flying back, and lands.",
+            Configure = c => c with { Uplink = new LinkSpec { LossProbability = 0 }, Downlink = new LinkSpec { LossProbability = 0 } },
+            Script = s =>
+            {
+                s.Preflight(8).AiShotMode(12);
+                Stream(s, 14, 28, h => HoldAt(new Vec3(4, 3, -8)));
+                s.At(28, "rth-near", h => h.Laptop.SendCommand(CommandType.ReturnHome));
+                MaxProbe(s, "max altitude on the near return m", 28.5, 45, h => h.Fbw.Mode is FlightMode.ReturnHome or FlightMode.Land ? h.World.Truth.AltitudeAgl : 0);
+                s.When("abort", h => h.Time > 28 && h.Fbw.Mode == FlightMode.Land && h.World.Truth.AltitudeAgl < 5,
+                    h => h.Laptop.SendCommand(CommandType.AbortLanding));
+                s.At(50, "shot-again", h => h.Laptop.SendCommand(CommandType.StartShot));
+                Stream(s, 50.5, 85, h => HoldAt(new Vec3(150, 0, -10), 8));
+                s.At(85, "rth-far", h =>
+                {
+                    s.Metrics["distance from home at the far return m"] = h.World.Truth.Position.HorizontalLength;
+                    h.Laptop.SendCommand(CommandType.ReturnHome);
+                });
+                MaxProbe(s, "max altitude on the far return m", 85, 170, h => h.World.Truth.AltitudeAgl);
+            },
+            Checks =
+            [
+                MetricBelow("max altitude on the near return m", 8.6, "m"),
+                ModeWithin("operator return landing can be aborted", "abort", 0.5, FlightMode.Hold),
+                MetricAbove("distance from home at the far return m", 140, "m"),
+                MetricAbove("max altitude on the far return m", 28.5, "m"),
+                MetricBelow("max altitude on the far return m", 31.5, "m"),
+                LandedNearHome(3), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 90 && Settled(r),
         });
 
         // ===== environments ==========================================================================================

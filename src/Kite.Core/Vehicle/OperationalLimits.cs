@@ -58,8 +58,32 @@ public sealed record OperationalLimits
     // ---- Automatic manoeuvres ----------------------------------------------------------------------------
     public double TakeoffAltitudeAgl { get; init; } = 5.0;
     public double TakeoffClimbRate { get; init; } = 1.5;
+    /// <summary>Highest height a return home climbs to (m AGL); see <see cref="ReturnAltitudeFor"/>.</summary>
     public double ReturnAltitudeAgl { get; init; } = 30.0;
+    /// <summary>
+    /// Half-angle of the return cone above home (deg from vertical): the height a return needs grows with the distance
+    /// from home, distance / tan(angle), so 45 deg = 1 m of height per metre of distance. Near the pad there is nothing to
+    /// clear (the take-off spot was chosen clear) and the drone comes straight back; far away it climbs over trees and
+    /// buildings it cannot see. Same idea as PX4's RTL_CONE_ANG.
+    /// </summary>
+    public double ReturnConeHalfAngleDeg { get; init; } = 45.0;
+    /// <summary>A return never flies lower than this (m AGL): above people's heads.</summary>
+    public double ReturnMinAltitudeAgl { get; init; } = 3.0;
     public double ReturnSpeed { get; init; } = 6.0;
+
+    /// <summary>
+    /// Height to fly a return home at, from <paramref name="currentAgl"/> and the horizontal distance to home: the cone
+    /// height (distance / tan(half-angle), between <see cref="ReturnMinAltitudeAgl"/> and <see cref="ReturnAltitudeAgl"/>)
+    /// when the drone is below it, otherwise the current height (a return never descends before reaching home). Capped
+    /// by the ceiling.
+    /// </summary>
+    public double ReturnAltitudeFor(double currentAgl, double distanceToHomeM)
+    {
+        double angle = System.Math.Clamp(ReturnConeHalfAngleDeg, 1, 89) * System.Math.PI / 180;
+        double cone = distanceToHomeM / System.Math.Tan(angle);
+        double needed = System.Math.Clamp(cone, ReturnMinAltitudeAgl, System.Math.Max(ReturnMinAltitudeAgl, ReturnAltitudeAgl));
+        return System.Math.Min(System.Math.Max(currentAgl, needed), EffectiveCeilingAgl);
+    }
     public double LandingSpeed { get; init; } = 0.7;
     /// <summary>Faster descent allowed above this altitude while landing.</summary>
     public double LandingSlowdownAltitude { get; init; } = 8.0;

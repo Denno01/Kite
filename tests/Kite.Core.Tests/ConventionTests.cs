@@ -182,3 +182,26 @@ public class GeofenceTests
         Assert.True((back - ned).Length < 1e-6);
     }
 }
+
+public class ReturnConeTests
+{
+    private static readonly OperationalLimits Lim = OperationalLimits.Default;
+
+    [Fact]
+    public void NearThePad_ComesBackAtItsHeight()
+    {
+        Assert.Equal(8, Lim.ReturnAltitudeFor(8, 0), 9);       // straight above home: no climb
+        Assert.Equal(8, Lim.ReturnAltitudeFor(8, 5), 9);       // 5 m away needs 5 m
+        Assert.Equal(3, Lim.ReturnAltitudeFor(1.5, 0), 9);     // never below head height
+    }
+
+    [Fact]
+    public void FarAway_ClimbsWithTheCone_UpToTheReturnHeight()
+    {
+        Assert.Equal(20, Lim.ReturnAltitudeFor(8, 20), 9);     // 45 deg cone: 1 m per metre
+        Assert.Equal(30, Lim.ReturnAltitudeFor(8, 200), 9);    // capped at ReturnAltitudeAgl
+        Assert.Equal(60, Lim.ReturnAltitudeFor(60, 200), 9);   // already higher: keeps its height
+        var wide = Lim with { ReturnConeHalfAngleDeg = 60 };
+        Assert.Equal(20 / System.Math.Tan(System.Math.PI / 3), wide.ReturnAltitudeFor(3, 20), 9);
+    }
+}

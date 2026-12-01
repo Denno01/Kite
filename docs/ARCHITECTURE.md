@@ -171,8 +171,10 @@ It never stops the motors in the air. Touchdown is also detected by ground conta
 descending), because strong wind upsets the barometer and the velocity estimate.
 
 Every automatic path (Hold, Shot, Manual position-assist, Return home) goes through the same envelope. Return home
-climbs to 30 m, then flies a route planned around no-fly zones (visibility graph). The braking-distance limiter
-keeps the vehicle from running into any boundary.
+climbs only as high as a cone above home requires (1 m of height per metre of distance, between 3 and 30 m, and never
+below its current height): near the pad it comes straight back, far away it clears the trees and roofs it cannot see.
+Then it flies a route planned around no-fly zones (visibility graph). The braking-distance limiter keeps the vehicle
+from running into any boundary.
 
 ## 7. Objective processing pipeline
 

@@ -601,7 +601,7 @@ public sealed class FlightComputer : IFlightComputer
                 break;
             case FlightMode.ReturnHome:
                 if (needsShaperReset) { _shaper.Reset(_s); _shaperValid = true; }
-                _rthAltitude = System.Math.Min(System.Math.Max(_s.AltitudeAgl, _lim.ReturnAltitudeAgl), _lim.EffectiveCeilingAgl);
+                _rthAltitude = _lim.ReturnAltitudeFor(_s.AltitudeAgl, _s.Position.HorizontalLength);
                 _rthClimbing = _s.AltitudeAgl < _rthAltitude - 1.0;
                 _holdTarget = StoppingPoint();
                 _rthPath = PathPlanner.Plan(_holdTarget.Horizontal, Vec2.Zero, _rthAltitude, _env);
