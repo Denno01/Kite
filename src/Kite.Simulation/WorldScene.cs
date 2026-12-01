@@ -81,6 +81,17 @@ public sealed class WorldScene
     public Vec2 HomePad { get; set; } = Vec2.Zero;
     public double GroundSizeM { get; set; } = 1000;
 
+    /// <summary>
+    /// Route planning: the name of an obstacle closer to <paramref name="p"/> than the planning clearance (6 m from a
+    /// building, 2.5 m from a tree), or null. This is map knowledge for the planner; the drone itself does not know it.
+    /// </summary>
+    public string? ObstacleNear(Vec3 p)
+    {
+        foreach (var o in Obstacles)
+            if (o.Intersects(p, o.Kind == ObstacleKind.Tree ? 2.5 : 6)) return o.Label ?? (o.Kind == ObstacleKind.Tree ? "a tree" : $"a building ({o.Height:F0} m)");
+        return null;
+    }
+
     public bool CheckCollision(Vec3 position, double radius, out string obstacle)
     {
         foreach (var o in Obstacles)

@@ -50,49 +50,98 @@ public static class RoutePlanning
             if (w.LookAt is string id && targets?.Any(t => t.Id == id) != true) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} looks at an unknown target '{id}'"));
         }
 
-        var from = start;
-        for (int i = 0; i < waypoints.Count; i++)
+        // the legs as they will be flown: straight lines joined by curves, each curve tightened (or turned into a stop)
+        // where it would pass closer to an obstacle, a no-fly zone or the edge of the area than the waypoint itself
+        var fitted = FitCorners(waypoints, site, limits, start, obstacleAt, out var notes);
+        foreach (var (i, r, why) in notes)
+            issues.Add(new(RouteIssueLevel.Warning, i, false, r > 0
+                ? $"WP{i + 1}: curve tightened to {r:F0} m to keep clear of {why} (slower turn)"
+                : $"WP{i + 1}: no room to curve past {why}: the drone stops here, then turns"));
+        var path = RoutePath.Build(start, fitted, limits);
+        var fenceLegs = new HashSet<int>();
+        var obstacleLegs = new HashSet<int>();
+        foreach (var (p, i, _) in path.Samples(SampleM))
         {
-            var to = Pos(waypoints[i]);
             string leg = i == 0 ? "the leg to WP1" : $"leg WP{i}-WP{i + 1}";
-            int n = System.Math.Max(1, (int)System.Math.Ceiling((to - from).Length / SampleM));
-            bool fenceIssue = false, obstacleIssue = false;
-            for (int k = 1; k < n; k++)
+            var e = fence.Evaluate(p);
+            if (!fenceLegs.Contains(i) && (e.ViolatedNoFlyZone is not null || e.KeepInMargin < 0 || e.CeilingMargin < 0))
             {
-                var p = Vec3.Lerp(from, to, (double)k / n);
-                var e = fence.Evaluate(p);
-                if (!fenceIssue && (e.ViolatedNoFlyZone is not null || e.KeepInMargin < 0 || e.CeilingMargin < 0))
-                {
-                    fenceIssue = true;
-                    string why = e.ViolatedNoFlyZone is string z ? $"crosses no-fly zone '{z}'" : e.CeilingMargin < 0 ? "goes above the ceiling" : "leaves the operating area";
-                    issues.Add(new(i == 0 ? RouteIssueLevel.Warning : RouteIssueLevel.Error, i, true, $"{leg} {why}"));
-                }
-                if (!obstacleIssue && obstacleAt?.Invoke(p) is string ob)
-                {
-                    obstacleIssue = true;
-                    issues.Add(new(RouteIssueLevel.Error, i, true, $"{leg} passes too close to {ob}"));
-                }
+                fenceLegs.Add(i);
+                string why = e.ViolatedNoFlyZone is string z ? $"crosses no-fly zone '{z}'" : e.CeilingMargin < 0 ? "goes above the ceiling" : "leaves the operating area";
+                issues.Add(new(i == 0 ? RouteIssueLevel.Warning : RouteIssueLevel.Error, i, true, $"{leg} {why}"));
             }
-            from = to;
+            if (!obstacleLegs.Contains(i) && obstacleAt?.Invoke(p) is string ob)
+            {
+                obstacleLegs.Add(i);
+                issues.Add(new(RouteIssueLevel.Error, i, true, $"{leg} passes too close to {ob}"));
+            }
         }
         return issues;
     }
 
-    /// <summary>Length, flight time (legs, holds, climbs, a few seconds per turn) and battery share for an endurance in seconds.</summary>
+    /// <summary>
+    /// Fits the curve at each fly-by waypoint to the map: a curve that would pass closer to an obstacle, a no-fly zone or the
+    /// edge of the operating area than the waypoint itself is tightened step by step, down to a stop at the waypoint.
+    /// Returns the waypoints with <see cref="Waypoint.TurnRadiusM"/> set where a curve was tightened (what to fly), and
+    /// in <paramref name="notes"/> each tightened waypoint, its new radius (0 = stop) and what it keeps clear of.
+    /// </summary>
+    public static Waypoint[] FitCorners(IReadOnlyList<Waypoint> waypoints, SiteConfig site, OperationalLimits limits, Vec3 start,
+        Func<Vec3, string?>? obstacleAt, out List<(int Waypoint, double RadiusM, string Reason)> notes)
+    {
+        var w = waypoints.ToArray();
+        notes = new();
+        var fence = site.Geofence;
+        double margin = limits.GeofenceMargin;
+        var reasons = new Dictionary<int, string>();
+        for (int iter = 0; iter < 40; iter++)
+        {
+            var path = RoutePath.Build(start, w, limits);
+            bool changed = false;
+            for (int i = 0; i < w.Length && !changed; i++)
+            {
+                if (path.Radius[i] <= 0) continue;
+                var c = fence.Evaluate(Pos(w[i]));
+                double keepIn = System.Math.Min(margin, c.KeepInMargin) - 0.5, noFly = System.Math.Min(margin, c.NoFlyMargin) - 0.5;
+                var (from, to) = path.Turn[i];
+                foreach (var (p, _, _) in path.Samples(1.0, from, to))
+                {
+                    var e = fence.Evaluate(p);
+                    string? why = obstacleAt?.Invoke(p)
+                        ?? (e.ViolatedNoFlyZone is string z ? $"no-fly zone '{z}'" : null)
+                        ?? (e.NoFlyMargin < noFly ? "a no-fly zone" : null)
+                        ?? (e.KeepInMargin < keepIn ? "the edge of the operating area" : null)
+                        ?? (e.CeilingMargin < 0 ? "the ceiling" : null);
+                    if (why is null) continue;
+                    double r = path.Radius[i] * 0.75;
+                    w[i] = w[i] with { TurnRadiusM = r < RoutePath.MinRadiusM ? 0 : r };
+                    reasons[i] = why;
+                    changed = true;
+                    break;
+                }
+            }
+            if (!changed) break;
+        }
+        var final = RoutePath.Build(start, w, limits);
+        foreach (var (i, why) in reasons.OrderBy(k => k.Key)) notes.Add((i, final.Stop[i] ? 0 : final.Radius[i], why));
+        return w;
+    }
+
+    /// <summary>The fitted waypoints only (see <see cref="FitCorners(IReadOnlyList{Waypoint}, SiteConfig, OperationalLimits, Vec3, Func{Vec3, string?}?, out List{ValueTuple{int, double, string}})"/>).</summary>
+    public static Waypoint[] FitCorners(IReadOnlyList<Waypoint> waypoints, SiteConfig site, OperationalLimits limits, Vec3 start, Func<Vec3, string?>? obstacleAt)
+        => FitCorners(waypoints, site, limits, start, obstacleAt, out _);
+
+    /// <summary>Length, flight time (the flown path with its speed profile, holds, a moment to settle at each stop) and battery share for an endurance in seconds.</summary>
     public static RouteEstimate Estimate(IReadOnlyList<Waypoint> waypoints, OperationalLimits limits, Vec3 start, PlanEndAction end = PlanEndAction.Hold, double enduranceS = 1500)
     {
-        double dist = 0, time = 0, maxH = 0;
+        var path = RoutePath.Build(start, waypoints, limits);
+        double dist = path.Length, time = path.FlightTime(), maxH = 0;
         var from = start;
-        foreach (var w in waypoints)
+        for (int i = 0; i < waypoints.Count; i++)
         {
-            var to = Pos(w);
-            double h = (to - from).HorizontalLength, v = to.Z - from.Z;
-            double speed = System.Math.Min(w.SpeedMps, limits.MaxHorizontalSpeed);
-            double tv = v < 0 ? -v / limits.MaxClimbRate : v / limits.MaxDescentRate;
-            time += System.Math.Max(h / System.Math.Max(speed, 0.1), tv) + 3 + w.HoldS;
-            dist += System.Math.Sqrt(h * h + v * v);
+            var w = waypoints[i];
+            time += w.HoldS + (path.Stop[i] ? 1.5 : 0);
             maxH = System.Math.Max(maxH, w.HeightM);
-            from = to;
+            from = Pos(w);
         }
         if (end == PlanEndAction.ReturnHome && waypoints.Count > 0)
         {

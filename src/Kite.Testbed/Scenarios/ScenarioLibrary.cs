@@ -99,6 +99,14 @@ public static class ScenarioLibrary
         return CheckResult.Of(name, n == 0, $"{n} executed", "0");
     });
 
+    /// <summary>A command sent by the trigger <paramref name="mark"/> was refused as not authorized within a second.</summary>
+    private static CheckResult AbortRefused(ScenarioRun r, string mark, MessageSource source)
+    {
+        double t = r.Mark(mark);
+        int n = double.IsNaN(t) ? 0 : r.Recorder.Verdicts.Count(v => v.Source == source && v.Reject == RejectReason.NotAuthorized && v.Time >= t && v.Time < t + 1);
+        return CheckResult.Of($"{source} command refused (NotAuthorized)", n > 0, double.IsNaN(t) ? "never sent" : $"{n} refusals", ">= 1");
+    }
+
     private static ScenarioCheck VerdictSeen(string name, Func<ObjectiveVerdict, bool> pred) => new(name, r =>
     {
         int n = r.Recorder.Verdicts.Count(pred);
@@ -186,6 +194,25 @@ public static class ScenarioLibrary
             },
         ],
     };
+
+    /// <summary>S53: where the radio mast stands, inside the first corner of <see cref="FlyByRoute"/>.</summary>
+    private static readonly Vec2 MastAt = new(108, 12);
+
+    /// <summary>S53: a square at 9 m/s and 25 m, every corner flown through on a curve.</summary>
+    private static readonly Waypoint[] FlyByRoute =
+    [
+        new Waypoint { North = 120, East = 0, HeightM = 25, SpeedMps = 9, Name = "mast corner" },
+        new Waypoint { North = 120, East = 120, HeightM = 25, SpeedMps = 9, Name = "open corner" },
+        new Waypoint { North = 0, East = 120, HeightM = 25, SpeedMps = 9 },
+    ];
+
+    /// <summary>S53: the test field with a 45 m radio mast inside the first corner.</summary>
+    private static WorldScene MastScene()
+    {
+        var scene = WorldScene.CreateDefault();
+        scene.Obstacles.Add(new Obstacle("mast", ObstacleKind.Building, MastAt, new Vec2(6, 6), 0, 45, 0, "the radio mast"));
+        return scene;
+    }
 
     /// <summary>The S50 tour, as the map planner would produce it (positions from the CityLife reference image).</summary>
     public static ShotPlan CityLifeTour()
@@ -892,6 +919,130 @@ public static class ScenarioLibrary
                 LandedAndDisarmed(), NoCrash(),
             ],
             EndWhen = r => r.Host.Time > 145 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S53", Title = "Fly-by waypoints: curves instead of stops, tightened around a mast inside a corner", Category = "Nominal", Requirements = ["MIS-01", "MIS-03"], DurationS = 200,
+            Description = "A square route at 9 m/s in a 5 m/s gusty wind. Both corners are flown on curves without stopping. A 45 m " +
+                          "radio mast stands inside the first corner: the planner tightens that curve so it keeps clear of the mast, " +
+                          "the second corner keeps the full 40 m curve. The drone must stay on the planned path and keep its speed.",
+            Configure = c => c with { Scene = MastScene() },
+            Script = s =>
+            {
+                s.Preflight(25);
+                s.At(4, "wind", h => h.World.SetWind(WindSpec.From(5, 270, 0.4)));
+                s.When("ai-enabled", h => h.Time >= 11.5 && h.Fbw.Mode == FlightMode.Hold, h => h.Pilot.ModeSwitch = RcModeSwitch.Shot);
+                s.When("shot", h => h.Time >= 12 && h.Fbw.Mode == FlightMode.Hold && h.Pilot.ModeSwitch == RcModeSwitch.Shot, h =>
+                {
+                    // what the map planner does before take-off: fit the curves to the map, fly the result
+                    var fitted = RoutePlanning.FitCorners(FlyByRoute, h.FlightControlConfig.Site, h.FlightControlConfig.Limits,
+                        h.World.Truth.Position, h.Scene.ObstacleNear, out var notes);
+                    s.Metrics["curve at WP1 m"] = RoutePath.Build(h.World.Truth.Position, fitted, h.FlightControlConfig.Limits).Radius[0];
+                    s.Metrics["curves tightened"] = notes.Count;
+                    s.Metrics["shot started at s"] = h.Time;
+                    h.Laptop.StartShot(new ShotPlan
+                    {
+                        Name = "fly-by square", EndAction = PlanEndAction.ReturnHome,
+                        Segments = [new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Waypoints = fitted }],
+                    });
+                }, 0.3);
+                s.Every(0.1, 12, 200, "path", h =>
+                {
+                    if (h.Laptop.Shot is not { Path: { } path } sh || h.Fbw.Mode != FlightMode.Shot) return;
+                    var truth = h.World.Truth.Position;
+                    double sNear = path.Project(truth, sh.PathDistance - 40, sh.PathDistance + 10);
+                    double off = (path.PositionAt(sNear) - truth).Length;
+                    // ignore the start (the drone gets going) and the final braking
+                    if (sNear > 15 && path.Length - sNear > 15)
+                        s.Metrics["max distance from the planned path m"] = System.Math.Max(s.Metrics.GetValueOrDefault("max distance from the planned path m"), off);
+                    double dx = System.Math.Max(System.Math.Abs(truth.X - MastAt.X) - 3, 0), dy = System.Math.Max(System.Math.Abs(truth.Y - MastAt.Y) - 3, 0);
+                    double clear = System.Math.Sqrt(dx * dx + dy * dy);
+                    s.Metrics["min clearance to the mast m"] = System.Math.Min(s.Metrics.GetValueOrDefault("min clearance to the mast m", 1e9), clear);
+                    if ((truth.Horizontal - new Vec2(120, 120)).Length < 45)
+                        s.Metrics["min speed round the open corner m/s"] = System.Math.Min(s.Metrics.GetValueOrDefault("min speed round the open corner m/s", 1e9), h.World.Truth.Velocity.HorizontalLength);
+                    if ((truth.Horizontal - new Vec2(120, 0)).Length < 30)
+                        s.Metrics["min speed round the mast corner m/s"] = System.Math.Min(s.Metrics.GetValueOrDefault("min speed round the mast corner m/s", 1e9), h.World.Truth.Velocity.HorizontalLength);
+                });
+                s.Every(0.5, 12, 200, "done", h =>
+                {
+                    if (h.Fbw.Mode == FlightMode.ReturnHome && !s.Metrics.ContainsKey("route time s") && s.Metrics.TryGetValue("shot started at s", out var t0))
+                        s.Metrics["route time s"] = h.Time - t0;
+                });
+            },
+            Checks =
+            [
+                MetricBelow("curve at WP1 m", 35, "m"),
+                MetricAbove("curve at WP1 m", RoutePath.MinRadiusM, "m"),
+                MetricAbove("min clearance to the mast m", 3, "m"),
+                MetricBelow("max distance from the planned path m", 3, "m"),
+                MetricAbove("min speed round the open corner m/s", 6.5, "m/s"),
+                MetricAbove("min speed round the mast corner m/s", 2.5, "m/s"),
+                MetricBelow("route time s", 75, "s"),
+                LandedNearHome(3), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 60 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S54", Title = "Operator aborts a landing; a failsafe landing cannot be aborted", Category = "Failsafe", Requirements = ["AUT-03"], DurationS = 140,
+            Description = "The operator orders a landing and calls it off half way down: the drone stops and holds. Again, called off " +
+                          "1.8 m above the ground: it climbs back to 3 m and holds instead of touching down. Then the battery runs low: " +
+                          "the drone returns and lands, and that landing can be aborted by neither the operator (abort, hold) nor the AI.",
+            Configure = c => c with { Uplink = new LinkSpec { LossProbability = 0 }, Downlink = new LinkSpec { LossProbability = 0 } },
+            Script = s =>
+            {
+                s.Preflight(15);
+                s.At(14, "land-1", h => h.Laptop.SendCommand(CommandType.Land));
+                s.At(17, "abort-1", h => { s.Metrics["altitude at the first abort m"] = h.World.Truth.AltitudeAgl; h.Laptop.SendCommand(CommandType.AbortLanding); });
+                MinProbe(s, "min altitude after the first abort m", 17, 24, h => h.World.Truth.AltitudeAgl);
+                s.At(25, "land-2", h => h.Laptop.SendCommand(CommandType.Land));
+                s.When("abort-2", h => h.Time > 25 && h.Fbw.Mode == FlightMode.Land && h.World.Truth.AltitudeAgl < 1.8,
+                    h => h.Laptop.SendCommand(CommandType.AbortLanding));
+                MinProbe(s, "min altitude while the low abort is handled m", 25, 50, h => h.World.Truth.AltitudeAgl);
+                s.At(50, "after-abort-2", h =>
+                {
+                    s.Metrics["altitude after the low abort m"] = h.World.Truth.AltitudeAgl;
+                    s.Metrics["armed after the low abort"] = h.Fbw.Armed ? 1 : 0;
+                    s.Metrics["estimated altitude after the low abort m"] = h.Fbw.Telemetry.AltitudeAgl;
+                });
+                s.At(52, "battery-low", h => h.World.ForceBatteryRemaining(0.24));
+                s.When("fs-abort", h => h.Time > 52 && h.Fbw.Mode == FlightMode.Land && h.World.Truth.AltitudeAgl < 8,
+                    h => h.Laptop.SendCommand(CommandType.AbortLanding));
+                s.When("fs-hold", h => h.Time > 52 && h.Fbw.Mode == FlightMode.Land && h.World.Truth.AltitudeAgl < 8,
+                    h => h.Laptop.SendCommand(CommandType.Hold), 0.3);
+                s.When("ai-abort", h => h.Time > 52 && h.Fbw.Mode == FlightMode.Land && h.World.Truth.AltitudeAgl < 8,
+                    h => h.Laptop.SendCommand(CommandType.AbortLanding, 0, MessageSource.Ai), 0.6);
+                s.Every(0.1, 52, 140, "fs-landing", h =>
+                {
+                    if (h.Fbw.Mode == FlightMode.Land && !s.Metrics.ContainsKey("failsafe landing at s")) s.Metrics["failsafe landing at s"] = h.Time;
+                    if (s.Metrics.ContainsKey("failsafe landing at s") && h.Fbw.Mode is not (FlightMode.Land or FlightMode.Idle))
+                        s.Metrics["failsafe landing interrupted"] = 1;
+                });
+            },
+            Checks =
+            [
+                ModeWithin("first abort: holding", "abort-1", 0.5, FlightMode.Hold),
+                new("first abort stops the descent", r =>
+                {
+                    double lost = r.Metrics.GetValueOrDefault("altitude at the first abort m") - r.Metrics.GetValueOrDefault("min altitude after the first abort m", double.NaN);
+                    return CheckResult.Of("altitude lost after the abort < 2 m", lost < 2, $"{lost:F2} m", "< 2 m");
+                }),
+                ModeWithin("low abort: holding", "abort-2", 0.5, FlightMode.Hold),
+                MetricAbove("min altitude while the low abort is handled m", 0.5, "m"),
+                // the drone holds 3 m by its own estimate; the true height also carries the barometer's drift
+                MetricAbove("estimated altitude after the low abort m", 2.9, "m"),
+                MetricAbove("altitude after the low abort m", 2.0, "m"),
+                MetricAbove("armed after the low abort", 0.5, ""),
+                new("operator abort refused during the failsafe landing", r => AbortRefused(r, "fs-abort", MessageSource.Operator)),
+                new("operator hold refused during the failsafe landing", r => AbortRefused(r, "fs-hold", MessageSource.Operator)),
+                new("AI abort refused", r => AbortRefused(r, "ai-abort", MessageSource.Ai)),
+                new("failsafe landing not interrupted", r => CheckResult.Of("stays in Land until touchdown", !r.Metrics.ContainsKey("failsafe landing interrupted"),
+                    r.Metrics.ContainsKey("failsafe landing interrupted") ? "interrupted" : "not interrupted", "not interrupted")),
+                LandedAndDisarmed(), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 60 && Settled(r),
         });
 
         // ===== environments ==========================================================================================

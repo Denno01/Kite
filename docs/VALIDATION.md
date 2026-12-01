@@ -63,6 +63,7 @@ unexpected violation of these invariants.
 | SEC-01 | Reject malformed, non-finite, stale, replayed and flooding messages | S14 |
 | AUT-01 | The pilot can take over at any time with the sticks | S20 |
 | AUT-02 | The pilot's switch gates AI authority; the AI cannot arm, take off, start a shot or terminate | S14, S21 |
+| AUT-03 | The operator can abort a landing they asked for before touchdown (holds; climbs back to 3 m when lower); a failsafe landing cannot be aborted by the operator (abort, hold) or the AI | S54 |
 | AUT-03 | The kill switch stops the motors immediately | S22 |
 | FS-01 | Laptop link loss: hold, then return home after 10 s | S30 |
 | FS-02 | RC link loss: return home (or land in place without position) | S31, S34 |
@@ -73,6 +74,7 @@ unexpected violation of these invariants.
 | FS-07 | After a failsafe the laptop pauses; the operator can clear the warnings and resume the same plan only when the cause is gone and the pilot's switch is in SHOT; the AI cannot | S37 |
 | FBW-05 | Vertical air and shear: altitude within 1.5 m in a 3 m/s updraft and downdraft, within 2.5 m through 4 m/s thermal cores; position within 5 m climbing through a shear layer (+8 m/s, 120 deg turn); landing through a 3 m/s updraft | S52 |
 | MIS-01 | Fly a waypoint route planned on the map, keep each leg's record target in frame (> 85 %), stay clear of the no-fly zones in the drone's memory, then return home | S50 |
+| MIS-03 | Fly-by waypoints: corners are flown on curves without stopping (> 6.5 m/s through a 90° turn at 9 m/s in a 5 m/s gusty wind), within 3 m of the planned path; a curve that would pass a mast is tightened and keeps > 3 m from it | S53 |
 | MIS-02 | Independent camera: the nose follows the route (< 12°) while the gimbal holds a compass direction (< 10°); a 360° pan while hovering is tracked (RMS < 12°) | S51 |
 | FS-08 | Land in wind beyond the drone's capability (20 m/s, 5 m/s gusts) at a controlled sink rate (< 2.4 m/s), never stalling; operator forced landing that only the pilot can cancel | S38, S39 |
 | PRE-01 | Refuse to arm with an invalid operator registration string (EASA Opinion 06/2026 proposal) | S40 |

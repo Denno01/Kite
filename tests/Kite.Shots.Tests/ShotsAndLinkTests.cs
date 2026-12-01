@@ -220,23 +220,122 @@ public class ExecutorTests
         ],
     };
 
+    /// <summary>Flies a route with a drone that is exactly where the objective says; returns the objectives.</summary>
+    private static List<(double T, MotionObjective O, int Wp)> FlyPerfectly(ShotExecutor ex, Vec3 start, double until, double dt = 0.1)
+    {
+        var log = new List<(double, MotionObjective, int)>();
+        var drone = start;
+        ex.Start(0);
+        for (double t = 0; t < until && !ex.IsFinished; t += dt)
+        {
+            var o = ex.Update(t, At(drone), null);
+            if (o is null) break;
+            log.Add((t, o, ex.WaypointIndex));
+            drone = o.Position!.Value;
+        }
+        return log;
+    }
+
     [Fact]
     public void Route_FliesTheWaypointsInOrder_HoldsThenFinishes()
     {
         var ex = new ShotExecutor(TwoWaypoints(), OperationalLimits.Default, CameraSpec.Default);
-        ex.Start(0);
-        var o = ex.Update(0, At(new Vec3(0, 0, -20)), null)!;
-        Assert.Equal(new Vec3(50, 0, -20), o.Position);
-        Assert.Equal(5, o.SpeedLimit);
-        Assert.Null(o.SubjectPosition);
-        ex.Update(1, At(new Vec3(49, 0.5, -20)), null);           // arrived: hold 2 s
-        Assert.Equal(new Vec3(50, 0, -20), ex.Update(2.5, At(new Vec3(50, 0, -20)), null)!.Position);
-        o = ex.Update(3.1, At(new Vec3(50, 0, -20)), null)!;
-        Assert.Equal(new Vec3(50, 40, -30), o.Position);
-        Assert.Equal(8, o.SpeedLimit);
-        ex.Update(10, At(new Vec3(50, 39, -29.5)), null);        // last waypoint, no hold
-        Assert.Null(ex.Update(10.1, At(new Vec3(50, 40, -30)), null));
+        var log = FlyPerfectly(ex, new Vec3(0, 0, -20), 120);
         Assert.True(ex.IsFinished);
+        Assert.Equal(5, log[0].O.SpeedLimit);
+        Assert.Null(log[0].O.SubjectPosition);
+        // stops at WP1 (it has a 2 s hover) and holds there, then flies to WP2 at up to 8 m/s
+        var atWp1 = log.Where(l => (l.O.Position!.Value - new Vec3(50, 0, -20)).Length < 1e-6).ToList();
+        Assert.True(atWp1.Count >= 20, $"held at WP1 for {atWp1.Count} ticks");
+        Assert.All(atWp1.Skip(1), l => Assert.Equal(0, l.O.Velocity!.Value.Length, 6));
+        Assert.Contains(log, l => l.Wp == 1 && l.O.SpeedLimit == 8);
+        Assert.True((log[^1].O.Position!.Value - new Vec3(50, 40, -30)).Length < 1e-6);
+        Assert.InRange(log.Max(l => l.O.Velocity!.Value.HorizontalLength), 4.5, 8.0001);
+    }
+
+    private static ShotPlan Square(double speed, double? turnRadius = null, double hold = 0) => new()
+    {
+        Name = "square",
+        Segments =
+        [
+            new ShotSegment
+            {
+                Preset = ShotPreset.Route, TransitionS = 0,
+                Waypoints =
+                [
+                    new Waypoint { North = 100, East = 0, HeightM = 20, SpeedMps = speed, TurnRadiusM = turnRadius, HoldS = hold },
+                    new Waypoint { North = 100, East = 100, HeightM = 20, SpeedMps = speed, TurnRadiusM = turnRadius },
+                    new Waypoint { North = 0, East = 100, HeightM = 20, SpeedMps = speed },
+                ],
+            },
+        ],
+    };
+
+    [Fact]
+    public void Route_FlyByWaypoint_KeepsTheSpeedThroughTheCorner()
+    {
+        var ex = new ShotExecutor(Square(8), OperationalLimits.Default, CameraSpec.Default);
+        var log = FlyPerfectly(ex, new Vec3(0, 0, -20), 200);
+        Assert.True(ex.IsFinished);
+        // between the first cruise and the final braking the speed stays at 8 m/s: R = 8^2 / 2 = 32 m, sqrt(2 * 32) = 8
+        var cruise = log.Where(l => l.T > 8 && (l.O.Position!.Value - new Vec3(0, 100, -20)).Length > 30).ToList();
+        Assert.InRange(cruise.Min(l => l.O.Velocity!.Value.HorizontalLength), 7.5, 8.0001);
+        // the curve passes inside the corner by R (1 / cos 45 - 1) = 13.3 m, never through the waypoint
+        double closest = log.Min(l => (l.O.Position!.Value - new Vec3(100, 0, -20)).Length);
+        Assert.InRange(closest, 12.5, 14);
+        // and the waypoint counts as passed half way round the curve
+        Assert.Contains(log, l => l.Wp == 1);
+    }
+
+    [Fact]
+    public void Route_StopsWhereAsked_HoverOrRadiusZero()
+    {
+        foreach (var plan in new[] { Square(8, turnRadius: 0), Square(8, hold: 3) })
+        {
+            var ex = new ShotExecutor(plan, OperationalLimits.Default, CameraSpec.Default);
+            var log = FlyPerfectly(ex, new Vec3(0, 0, -20), 200);
+            Assert.True(ex.IsFinished);
+            Assert.Contains(log, l => (l.O.Position!.Value - new Vec3(100, 0, -20)).Length < 1e-6 && l.O.Velocity!.Value.Length < 1e-6);
+        }
+    }
+
+    [Fact]
+    public void Route_ObjectiveWaitsForADroneHeldBack()
+    {
+        // the drone does not move (strong headwind): the objective may not run more than a few metres ahead
+        var ex = new ShotExecutor(Square(10), OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        var drone = new Vec3(0, 0, -20);
+        MotionObjective? o = null;
+        for (double t = 0; t < 30; t += 0.1) o = ex.Update(t, At(drone), null);
+        Assert.InRange(o!.Position!.Value.X, 5, 16);
+        Assert.Equal(0, ex.WaypointIndex);
+    }
+
+    [Fact]
+    public void RoutePath_SizesTheCurveForTheSpeed_AndFitsItInShortLegs()
+    {
+        var lim = OperationalLimits.Default;
+        var fast = RoutePath.Build(new Vec3(0, 0, -20), Square(8).Segments[0].Waypoints!, lim);
+        Assert.Equal(32, fast.Radius[0], 6);
+        Assert.False(fast.Stop[0]);
+        Assert.True(fast.Stop[2]);
+        // a 30 m leg leaves room for 13.5 m of turn: radius 13.5 at 90 deg
+        var shortLegs = new[] { new Waypoint { North = 30, HeightM = 20, SpeedMps = 8 }, new Waypoint { North = 30, East = 30, HeightM = 20, SpeedMps = 8 } };
+        var p = RoutePath.Build(new Vec3(0, 0, -20), shortLegs, lim);
+        Assert.Equal(13.5, p.Radius[0], 6);
+        Assert.InRange(p.SpeedAt(p.LegEnd[0]), 5.1, 5.3);              // sqrt(2 * 13.5) = 5.2 m/s round the turn
+        // a hairpin is a stop
+        var hairpin = new[] { new Waypoint { North = 50, HeightM = 20 }, new Waypoint { North = 0, East = 5, HeightM = 20 } };
+        Assert.True(RoutePath.Build(new Vec3(0, 0, -20), hairpin, lim).Stop[0]);
+        // the path is continuous
+        var prev = fast.PositionAt(0);
+        for (double sd = 0.5; sd <= fast.Length; sd += 0.5)
+        {
+            var q = fast.PositionAt(sd);
+            Assert.True((q - prev).Length < 0.51, $"gap at {sd}");
+            prev = q;
+        }
     }
 
     [Fact]
@@ -438,5 +537,59 @@ public class PlanJsonTests
         var d = new DirectoryInfo(AppContext.BaseDirectory);
         while (d is not null && !Directory.Exists(Path.Combine(d.FullName, "samples", "plans"))) d = d.Parent;
         return Path.Combine(d?.FullName ?? ".", "samples", "plans");
+    }
+}
+
+public class CornerFittingTests
+{
+    private static readonly SiteConfig Site = new()
+    {
+        PilotPosition = Vec3.Zero,
+        Geofence = new Geofence { KeepIn = Polygon2.Rectangle(-300, -300, 300, 300) },
+    };
+
+    private static Waypoint[] Square() =>
+    [
+        new Waypoint { North = 100, East = 0, HeightM = 20, SpeedMps = 8 },
+        new Waypoint { North = 100, East = 100, HeightM = 20, SpeedMps = 8 },
+        new Waypoint { North = 0, East = 100, HeightM = 20, SpeedMps = 8 },
+    ];
+
+    [Fact]
+    public void ObstacleInsideTheCorner_TightensTheCurve()
+    {
+        // a building just inside the first corner, clear of both straight legs
+        static string? Building(Vec3 p) => (p.Horizontal - new Vec2(88, 12)).Length < 7 ? "the building" : null;
+        var start = new Vec3(0, 0, -20);
+        var fitted = RoutePlanning.FitCorners(Square(), Site, OperationalLimits.Default, start, Building, out var notes);
+        Assert.Single(notes);
+        Assert.Equal(0, notes[0].Waypoint);
+        Assert.InRange(notes[0].RadiusM, RoutePath.MinRadiusM, 31);
+        var path = RoutePath.Build(start, fitted, OperationalLimits.Default);
+        Assert.DoesNotContain(path.Samples(0.5), q => Building(q.Point) is not null);
+        Assert.Equal(32, path.Radius[1], 6);                             // the other corner keeps its curve
+        var issues = RoutePlanning.Check(Square(), null, Site, OperationalLimits.Default, start, Building);
+        Assert.Contains(issues, i => i.Level == RouteIssueLevel.Warning && i.Waypoint == 0 && i.Message.Contains("the building"));
+        Assert.DoesNotContain(issues, i => i.Level == RouteIssueLevel.Error);
+    }
+
+    [Fact]
+    public void ObstacleRightAtTheCorner_MakesItAStop()
+    {
+        // something everywhere inside the corner except on the straight legs: no curve fits, the drone stops and turns
+        static string? Wall(Vec3 p) => p.X < 99.5 && p.Y > 0.5 && p.X > 60 && p.Y < 40 ? "the wall" : null;
+        var fitted = RoutePlanning.FitCorners(Square(), Site, OperationalLimits.Default, new Vec3(0, 0, -20), Wall, out var notes);
+        Assert.Equal(0, fitted[0].TurnRadiusM);
+        Assert.Equal(0, notes.Single().RadiusM);
+    }
+
+    [Fact]
+    public void Estimate_FlyByIsFasterThanStopping()
+    {
+        var lim = OperationalLimits.Default;
+        var flyBy = RoutePlanning.Estimate(Square(), lim, new Vec3(0, 0, -20));
+        var stops = RoutePlanning.Estimate(Square().Select(w => w with { TurnRadiusM = 0 }).ToArray(), lim, new Vec3(0, 0, -20));
+        Assert.True(flyBy.DurationS < stops.DurationS - 5, $"{flyBy.DurationS:F1} s vs {stops.DurationS:F1} s");
+        Assert.True(flyBy.DistanceM < stops.DistanceM);
     }
 }

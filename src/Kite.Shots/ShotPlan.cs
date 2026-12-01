@@ -46,6 +46,12 @@ public sealed record Waypoint
     public double SpeedMps { get; init; } = 6;
     /// <summary>Hover time once the waypoint is reached.</summary>
     public double HoldS { get; init; }
+    /// <summary>
+    /// How the route turns here when there is no hover: null = fly through on a curve sized for the speed (the default),
+    /// a radius in metres = fly through on that curve (cut back to fit the legs), 0 = stop at the waypoint, then turn.
+    /// The map planner tightens a curve that would pass too close to an obstacle. See <see cref="RoutePath"/>.
+    /// </summary>
+    public double? TurnRadiusM { get; init; }
     /// <summary>Id of a <see cref="ShotPlan.Targets"/> entry to keep in frame on the way here; null = look ahead.</summary>
     public string? LookAt { get; init; }
     /// <summary>Record footage on the leg that ends here.</summary>
@@ -209,6 +215,7 @@ public static class ShotPlanJson
                         if (!(w.HeightM >= 2) || w.HeightM > maxHeightM) errors.Add($"{wat}: heightM must be between 2 and {maxHeightM} m");
                         if (!(w.SpeedMps > 0) || w.SpeedMps > 19) errors.Add($"{wat}: speedMps must be in (0, 19] m/s");
                         if (!(w.HoldS >= 0) || w.HoldS > 600) errors.Add($"{wat}: holdS must be between 0 and 600 s");
+                        if (w.TurnRadiusM is double tr && (!(tr >= 0) || tr > 500)) errors.Add($"{wat}: turnRadiusM must be between 0 and 500 m");
                         if (w.LookAt is string id && plan.Targets?.Any(t => t?.Id == id) != true) errors.Add($"{wat}: lookAt '{id}' is not in targets");
                         if (w.Camera is { } cam)
                         {

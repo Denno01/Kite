@@ -132,6 +132,7 @@ stateDiagram-v2
 | Battery low | fuel gauge < 25 % | return home once | yes |
 | Battery critical | fuel gauge < 12 % | forced landing in place | yes |
 | Operator forced landing | operator `forceLand` | forced landing in place, whatever the wind | yes (only the pilot) |
+| Operator aborts a landing | operator `abortLanding` before touchdown | hold, at least 3 m up; refused for failsafe, pilot and forced landings | n/a |
 | Landing stalled | normal landing has not descended 0.5 m in 6 s | forced landing in place | yes |
 | Geofence / ceiling / VLOS breach | estimated position outside the envelope | hold at a point projected inside, descend below ceiling | Manual is fenced too |
 | GNSS lost | no 3D fix for 1 s | with RC: altitude-assist manual; without RC: emergency land | yes |

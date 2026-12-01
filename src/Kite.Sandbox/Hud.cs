@@ -95,7 +95,7 @@ internal static class Hud
             T($"shake {rs:F2}/{es:F2} deg  horizon {rh:F2}/{eh:F2} deg  (gimbal/EIS)  EIS {(on ? "ON" : "off")} [E]{(host.Stabilizer.Saturated ? " CROP LIMIT" : "")}", rx, ry + tex.Height + 22, 14, on ? Good : Dim);
             ry += tex.Height + 50;
         }
-        Raylib.DrawRectangle(rx - 4, ry, 488, 150, Panel);
+        Raylib.DrawRectangle(rx - 4, ry, 488, 184, Panel);
         T("LAPTOP / AI", rx + 6, ry + 8, 18, Dim);
         var laptop = host.Laptop;
         {
@@ -130,7 +130,30 @@ internal static class Hud
             Raylib.DrawRectangleRec(fl, new Color(active ? 120 : 190, 40, 40, hover ? 255 : 215));
             T(active ? "FORCED LANDING" : "FORCE LAND [Shift+G]", (int)fl.X + 8, (int)fl.Y + 5, 14, Color.White);
         }
-        app.Wind.Draw(host, rx, ry + 158);
+        {
+            // operator dashboard: take-off with its target height, land / abort landing
+            var mp = Raylib.GetMousePosition();
+            bool Over(Rectangle r) => mp.X >= r.X && mp.X <= r.X + r.Width && mp.Y >= r.Y && mp.Y <= r.Y + r.Height;
+            bool onGround = tel.Mode == FlightMode.Idle && host.World.OnGround;
+            var tk = new Rectangle(rx + 6, ry + 151, 150, 24);
+            var dn = new Rectangle(rx + 162, ry + 151, 26, 24);
+            var up = new Rectangle(rx + 256, ry + 151, 26, 24);
+            var ld = new Rectangle(rx + 318, ry + 151, 160, 24);
+            app.TakeoffButton = tk; app.AltitudeDownButton = dn; app.AltitudeUpButton = up; app.LandButton = ld;
+            Raylib.DrawRectangleRec(tk, onGround ? new Color(40, 120, 70, Over(tk) ? 255 : 220) : new Color(50, 55, 62, 200));
+            T(app.LaunchPending && onGround ? "TAKING OFF..." : "TAKE OFF [T]", (int)tk.X + 8, (int)tk.Y + 5, 14, onGround ? Color.White : Dim);
+            foreach (var (r, s) in new[] { (dn, "-"), (up, "+") })
+            {
+                Raylib.DrawRectangleRec(r, new Color(55, 60, 72, Over(r) ? 255 : 220));
+                T(s, (int)r.X + 9, (int)r.Y + 4, 16, Text);
+            }
+            string alt = $"{app.TakeoffAltitudeM:F0} m";
+            T(alt, (int)(dn.X + dn.Width + (up.X - dn.X - dn.Width - Ui.Measure(alt, 15)) / 2), (int)tk.Y + 4, 15, Text);
+            bool landing = tel.Mode == FlightMode.Land && !host.World.OnGround;
+            Raylib.DrawRectangleRec(ld, landing ? new Color(200, 140, 30, Over(ld) ? 255 : 220) : new Color(55, 60, 72, Over(ld) ? 255 : 220));
+            T(landing ? "ABORT LANDING [G]" : "LAND [G]", (int)ld.X + 8, (int)ld.Y + 5, 14, landing ? Color.White : Text);
+        }
+        app.Wind.Draw(host, rx, ry + 192);
 
         // ---- event log ---------------------------------------------------------------------------------------------
         var log = app.Log;

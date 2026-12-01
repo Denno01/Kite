@@ -90,7 +90,8 @@ drone brakes to a hover. It stays in Shot mode, so the stream can resume.
 | `startShot` | yes | no | only in flight, from Hold, with the pilot's RC switch in SHOT |
 | `stopShot` | yes | yes | back to Hold |
 | `resumeShot` | yes | no | clear warnings and go back to Shot after a failsafe, pilot or operator hold: in flight, from Hold (or a return home not caused by the pilot's switch), RC switch in SHOT, no blocking failsafe active. The laptop then continues its paused plan |
-| `hold`, `land`, `returnHome` | yes | yes | not while the pilot is flying manually (`hold`), not during a forced landing |
+| `hold`, `land`, `returnHome` | yes | yes | not while the pilot is flying manually (`hold`), not during a forced landing; `hold` and `returnHome` during a landing follow the `abortLanding` rule |
+| `abortLanding` | yes | no | call off a landing before touchdown and hold, at least 3 m above the ground. Only for a landing the operator or the AI asked for (`land`, or the end of a `returnHome` they asked for) while no failsafe that requires it (RC loss, battery low/critical, GNSS or estimator failure, attitude upset) is active. A failsafe, pilot or forced landing cannot be aborted from the laptop |
 | `forceLand` | yes | no | forced landing in place whatever the wind: descends at the landing rates, accepts wind drift. Afterwards no laptop command can change the mode; only the pilot can take over |
 | `trafficAvoid` | yes | yes | manned aircraft seen: abort the shot, descend to 10 m, hold |
 | `arm`, `disarm` | only if `AllowOperatorArm` | no | arming is from the RC by default |
@@ -148,6 +149,19 @@ much as the gimbal's pan range (±90°, kept 15° inside it) requires. Without i
 camera. This lets the server model describe the shot ("film the tower while flying north, then pan the skyline")
 without planning the vehicle's yaw. Example:
 [samples/plans/citylife-tour.json](../samples/plans/citylife-tour.json).
+
+Waypoints without a hover are **flown through on a curve** instead of being stopped at: `Kite.Shots.RoutePath` joins
+the straight legs with circular turns sized for the speed (radius v² / 2 m/s², so 8 m/s gives 32 m), cut back so a turn
+uses at most 45% of either leg, with the speed reduced to √(2·R) where a turn had to be tightened. The waypoint counts
+as passed half way round its curve. `turnRadiusM` sets the radius by hand; `0` makes the drone stop at the waypoint and
+then turn. Hovers, the last waypoint, hairpins (> 165°) and nearly vertical legs are always stops. The executor streams
+a point moving along this path with the path velocity as feed-forward, and never more than about 6 m (or 1.5 s) ahead
+of the drone, so a drone held back by wind is not pulled across a corner.
+
+The path is computed from the waypoints alone, so it can be checked before flight: `RoutePlanning.Check` samples the
+curves, not the straight lines, and `RoutePlanning.FitCorners` tightens a curve (down to a stop) that would come closer
+to an obstacle, a no-fly zone or the edge of the area than the waypoint itself. The map planner flies the fitted
+waypoints (S53).
 
 Routes are still flown as ordinary objectives, so the fly-by-wire validates and clips every one of them. Check a route
 before flight with `Kite.Shots.RoutePlanning.Check` (operating area, ceiling, no-fly zones with their height bands,

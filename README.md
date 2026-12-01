@@ -26,8 +26,9 @@ back during a flight.
 
 A first flight in the sandbox:
 
-1. Press **Enter** to arm (RC arm switch).
-2. Press **T** to take off.
+1. Press **Enter** to arm (RC arm switch), or skip it: the take-off button arms for you.
+2. Press **T**, or **TAKE OFF** on the laptop panel, to take off to the height shown next to it (**-**/**+**, Shift for
+   5 m steps, or **PgUp**/**PgDn**; 12 m by default).
 3. Press **3** to put the RC switch in SHOT, which enables AI authority.
 4. Press **F5** to follow the red car, or **F9** for the brief's example: «segui l'auto rossa, tienila sulla destra
    dell'inquadratura e poi allontanati lentamente per mostrare il paesaggio».
@@ -57,6 +58,9 @@ Then try:
   * **T** adds targets to record: click a car or a person to track it, or a building or the ground for a fixed point;
   * each waypoint picks what the camera films on its leg: a target, a fixed compass direction with tilt and an
     optional pan (e.g. a 360° skyline pan while hovering), or straight ahead; plus a hover time and recording on/off;
+  * waypoints without a hover are flown through on a curve sized for the speed (no stop-and-go); the map draws the
+    curved path, **Curve through** off makes the drone stop there, and the check tightens a curve that would pass too
+    close to a building;
   * **Independent camera** (toggle above the route): the nose follows the route and the gimbal aims the camera, the
     drone turning only when the gimbal's ±90° pan is not enough. Off: the whole drone turns to point the camera;
   * the pre-flight check flags legs through no-fly zones, points outside the area or the VLOS ring, and buildings in
@@ -66,6 +70,8 @@ Then try:
   * the camera view shows **REC** and the map counts the seconds each target was in frame;
 * moving a stick or a switch during **FLY MISSION**'s automatic launch cancels it (the pilot always wins); if a
   pre-arm check keeps failing, the launch stops after 10 s and says why;
+* **G**, or **LAND**: an ordinary landing; **G** again (**ABORT LANDING**) before touchdown stops it and holds, at least
+  3 m up. A landing started by a failsafe (low battery, lost RC link...) cannot be aborted from the laptop;
 * **Shift+G**, or the red **FORCE LAND** button: the drone descends in place whatever the wind (try it with the wind
   sliders at maximum). Only the pilot's sticks or switches can take over.
 

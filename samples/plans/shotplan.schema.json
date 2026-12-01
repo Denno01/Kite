@@ -189,6 +189,12 @@
                   "maximum": 600,
                   "description": "hover time once reached"
                 },
+                "turnRadiusM": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 500,
+                  "description": "without a hover: omit to fly through on a curve sized for the speed, a radius in metres for that curve, 0 to stop here and then turn"
+                },
                 "lookAt": {
                   "type": "string",
                   "description": "id of a target to keep in frame on the way here; omit to look ahead or to use camera"

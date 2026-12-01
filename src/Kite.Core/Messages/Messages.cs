@@ -131,6 +131,13 @@ public enum CommandType
     /// from the operator or the AI: only the pilot (sticks, mode switch, kill switch) can take over.
     /// </summary>
     ForceLand,
+    /// <summary>
+    /// Operator only: stop a landing before touchdown and hold (at least <c>FlightComputer.AbortLandingMinHeightM</c>
+    /// above the ground). Accepted only for a landing the operator or the AI asked for (a land command, or the end of a
+    /// return home they asked for) while nothing that requires the landing is still active; never for a failsafe or
+    /// forced landing, which only the pilot can take over.
+    /// </summary>
+    AbortLanding,
 }
 
 /// <summary>Discrete command. Param meaning depends on the type (Takeoff: altitude AGL in m, 0 = default).</summary>

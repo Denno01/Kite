@@ -98,14 +98,15 @@ internal sealed class MissionPlanner
         _selTarget = null;
     }
 
-    public ShotPlan ToPlan() => new()
+    /// <summary>The route as edited, or (<paramref name="flown"/>) with the curves fitted around obstacles: what the drone flies.</summary>
+    public ShotPlan ToPlan(bool flown = false) => new()
     {
         Name = $"{_app.Host.Scene.Title} mission",
         SubjectId = Targets.FirstOrDefault(t => t.SubjectId is not null)?.SubjectId,
         Targets = Targets.ToArray(),
         EndAction = EndAction,
         IndependentCamera = IndependentCamera,
-        Segments = [new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Description = "map planner route", Waypoints = Waypoints.ToArray() }],
+        Segments = [new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Description = "map planner route", Waypoints = flown && _flown.Length == Waypoints.Count ? _flown : Waypoints.ToArray() }],
     };
 
     public static ShotPlan? Example(string env) => env switch
@@ -160,6 +161,11 @@ internal sealed class MissionPlanner
         catch (Exception ex) { Toast("Load failed: " + ex.Message); }
     }
 
+    private Waypoint[] _flown = [];
+
+    /// <summary>The path the drone will fly (curves fitted to the map), or null without waypoints.</summary>
+    public RoutePath? PlannedPath { get; private set; }
+
     private Vec3 RouteStart()
     {
         var host = _app.Host;
@@ -172,19 +178,16 @@ internal sealed class MissionPlanner
 
     private void Recheck()
     {
-        var key = string.Join(";", Waypoints.Select(w => $"{w.North:F1},{w.East:F1},{w.HeightM},{w.SpeedMps},{w.HoldS},{w.LookAt},{w.Camera}"))
+        var key = string.Join(";", Waypoints.Select(w => $"{w.North:F1},{w.East:F1},{w.HeightM},{w.SpeedMps},{w.HoldS},{w.TurnRadiusM},{w.LookAt},{w.Camera}"))
                   + "|" + string.Join(";", Targets.Select(t => t.Id)) + "|" + EndAction + "|" + (_app.Host.Airborne ? "air" : "ground");
         if (key == _checkKey) return;
         _checkKey = key;
         var host = _app.Host;
         var scene = host.Scene;
-        string? ObstacleAt(Vec3 p)
-        {
-            foreach (var o in scene.Obstacles)
-                if (o.Intersects(p, o.Kind == ObstacleKind.Tree ? 2.5 : 6)) return o.Label ?? (o.Kind == ObstacleKind.Tree ? "a tree" : $"a building ({o.Height:F0} m)");
-            return null;
-        }
+        string? ObstacleAt(Vec3 p) => scene.ObstacleNear(p);
         _issues = Waypoints.Count == 0 ? new() : RoutePlanning.Check(Waypoints, Targets, host.FlightControlConfig.Site, host.FlightControlConfig.Limits, RouteStart(), ObstacleAt);
+        _flown = RoutePlanning.FitCorners(Waypoints, host.FlightControlConfig.Site, host.FlightControlConfig.Limits, RouteStart(), ObstacleAt);
+        PlannedPath = Waypoints.Count == 0 ? null : RoutePath.Build(RouteStart(), _flown, host.FlightControlConfig.Limits);
         if (Waypoints.Count > 0)
             foreach (var e in ShotPlanJson.Validate(ToPlan()))
                 _issues.Add(new RouteIssue(RouteIssueLevel.Error, -1, false, e));
@@ -448,10 +451,30 @@ internal sealed class MissionPlanner
             float alpha = i == _sel ? 0.8f : 0.22f;
             MapRenderer.Dashed(View.S(new Vec2(Waypoints[i].North, Waypoints[i].East)), TargetScreen(t), 1.5f, Ui.A(Ui.Magenta, alpha), 5);
         }
+        // the straight lines through the waypoints (faint), then the path that is actually flown: curves at fly-by waypoints
         if (Waypoints.Count > 0)
         {
-            var start = View.S(RouteStart());
-            MapRenderer.Dashed(start, View.S(new Vec2(Waypoints[0].North, Waypoints[0].East)), 2, new Color(170, 200, 255, 150), 6);
+            var start = View.S(running?.Path?.Start ?? RouteStart());
+            MapRenderer.Dashed(start, View.S(new Vec2(Waypoints[0].North, Waypoints[0].East)), 1, new Color(170, 200, 255, 70), 6);
+            for (int i = 1; i < Waypoints.Count; i++)
+                Raylib.DrawLineEx(View.S(new Vec2(Waypoints[i - 1].North, Waypoints[i - 1].East)), View.S(new Vec2(Waypoints[i].North, Waypoints[i].East)), 1, new Color(170, 200, 255, 60));
+        }
+        if ((running?.Path ?? PlannedPath) is { } flown)
+        {
+            var pts = flown.Samples(1.5).Select(q => (P: View.S(q.Point.Horizontal), q.Leg)).ToList();
+            for (int pass = 0; pass < 2; pass++)
+                for (int k = 1; k < pts.Count; k++)
+                {
+                    var (a, _) = pts[k - 1];
+                    var (b, leg) = pts[k];
+                    if (Vector2.DistanceSquared(a, b) < 0.01f) continue;
+                    if (pass == 0) { Raylib.DrawLineEx(a, b, 6, new Color(0, 0, 0, 90)); continue; }
+                    bool bad = errorLegs.Contains(leg);
+                    bool active = running is not null && running.WaypointIndex == leg;
+                    var c = bad ? Ui.Bad : active ? Ui.Good : leg == 0 ? new Color(170, 200, 255, 170) : new Color(92, 172, 255, 255);
+                    Raylib.DrawLineEx(a, b, bad ? 3 : 3.5f, c);
+                    Raylib.DrawCircleV(b, (bad ? 3 : 3.5f) / 2, c);
+                }
         }
         for (int i = 1; i < Waypoints.Count; i++)
         {
@@ -460,8 +483,6 @@ internal sealed class MissionPlanner
             bool bad = errorLegs.Contains(i);
             bool active = running is not null && running.WaypointIndex == i;
             var c = bad ? Ui.Bad : active ? Ui.Good : new Color(92, 172, 255, 255);
-            Raylib.DrawLineEx(a, b, 6, new Color(0, 0, 0, 90));
-            Raylib.DrawLineEx(a, b, bad ? 3 : 3.5f, c);
             // direction chevron and leg label
             var mid = (a + b) / 2; var dir = Vector2.Normalize(b - a); var nrm = new Vector2(-dir.Y, dir.X);
             if (Vector2.Distance(a, b) > 40)
@@ -536,7 +557,7 @@ internal sealed class MissionPlanner
             Ui.TextCentered((i + 1).ToString(), new Rectangle(p.X - 11, p.Y - 11, 22, 22), 13, sel ? new Color(20, 30, 50, 255) : Color.White);
             if (Layers.Labels)
             {
-                string tag = $"{w.HeightM:F0} m" + (w.HoldS > 0 ? $" · hold {w.HoldS:F0} s" : "") + (w.Record ? "" : " · no rec");
+                string tag = $"{w.HeightM:F0} m" + (w.HoldS > 0 ? $" · hold {w.HoldS:F0} s" : w.TurnRadiusM == 0 && i < Waypoints.Count - 1 ? " · stop" : "") + (w.Record ? "" : " · no rec");
                 Ui.Text(tag, p.X + 15, p.Y + 3, 11, new Color(0, 0, 0, 200));
                 Ui.Text(tag, p.X + 14, p.Y + 2, 11, new Color(210, 226, 255, 255));
             }
@@ -682,6 +703,15 @@ internal sealed class MissionPlanner
             double hgt = Ui.Stepper(new Rectangle(x, y, cw, 26), "Height above ground", wp.HeightM, 5, 5, System.Math.Min(115, host.FlightControlConfig.Limits.MaxAltitudeAgl), "{0:F0} m"); y += 30;
             double spd = Ui.Stepper(new Rectangle(x, y, cw, 26), "Speed on the leg", wp.SpeedMps, 1, 1, host.FlightControlConfig.Limits.MaxHorizontalSpeed, "{0:F0} m/s"); y += 30;
             double hold = Ui.Stepper(new Rectangle(x, y, cw, 26), "Hover when reached", wp.HoldS, 5, 0, 120, "{0:F0} s"); y += 30;
+            bool last = _sel == Waypoints.Count - 1;
+            bool canCurve = hold == 0 && !last;
+            var pp = PlannedPath;
+            string curveLabel = !canCurve ? (last ? "Stops here (last waypoint)" : "Stops here (hovers)")
+                : wp.TurnRadiusM == 0 ? "Curve through (off: stops, then turns)"
+                : pp is not null && _sel < pp.Radius.Length && pp.Radius[_sel] > 0 ? $"Curve through (radius {pp.Radius[_sel]:F0} m)"
+                : "Curve through";
+            bool curve = Ui.Toggle(new Rectangle(x, y, cw, 26), curveLabel, canCurve && wp.TurnRadiusM != 0, canCurve, 13); y += 30;
+            double? turnR = !canCurve ? wp.TurnRadiusM : curve ? (wp.TurnRadiusM == 0 ? null : wp.TurnRadiusM) : 0;
             Ui.Text("Camera", x, y + 6, 14, Ui.Dim);
             var options = new List<string?> { null, FixedDirection };
             options.AddRange(Targets.Select(t => t.Id));
@@ -706,7 +736,7 @@ internal sealed class MissionPlanner
             }
             bool rec = Ui.Toggle(new Rectangle(x, y, 150, 26), "Record this leg", wp.Record);
             if (Ui.Button(new Rectangle(x + cw - 110, y, 110, 26), "Delete", Ui.Style.Ghost, true, 13)) { DeleteSelected(); }
-            else Edit(wp with { HeightM = hgt, SpeedMps = spd, HoldS = hold, LookAt = lookAt, Camera = camAim, Record = rec });
+            else Edit(wp with { HeightM = hgt, SpeedMps = spd, HoldS = hold, TurnRadiusM = turnR, LookAt = lookAt, Camera = camAim, Record = rec });
             y += 36;
         }
         else if (_selTarget is string tid && Targets.FirstOrDefault(t => t.Id == tid) is { } tg)
@@ -827,6 +857,6 @@ internal sealed class MissionPlanner
         Recheck();
         if (Waypoints.Count == 0) { Toast("Add waypoints first"); return; }
         if (HasErrors) { Toast("Fix the errors in the pre-flight check first"); return; }
-        _app.LaunchMission(ToPlan());
+        _app.LaunchMission(ToPlan(flown: true));
     }
 }

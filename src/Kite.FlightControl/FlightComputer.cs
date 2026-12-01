@@ -59,6 +59,15 @@ public sealed class FlightComputer : IFlightComputer
     private double _lastLaptopMsg = double.NegativeInfinity;
     private bool _laptopOk;
     private double _linkLossHoldStart = double.NaN;
+    // who asked for the current landing / return: the operator or the AI (abortable) or a failsafe / the pilot (not)
+    private bool _landCommanded, _rthCommanded;
+
+    /// <summary>An aborted landing holds at least this high above the ground (m): out of ground effect, above heads.</summary>
+    public const double AbortLandingMinHeightM = 3.0;
+
+    /// <summary>Failsafes that require the drone to come down or come home: while any is active a landing cannot be aborted.</summary>
+    private const FailsafeFlags RequiresLanding = FailsafeFlags.RcLinkLost | FailsafeFlags.BatteryLow | FailsafeFlags.BatteryCritical
+        | FailsafeFlags.GnssLost | FailsafeFlags.EstimatorFailure | FailsafeFlags.AttitudeUpset;
     private bool _linkLossReturnDone;
 
     // failsafes
@@ -554,6 +563,10 @@ public sealed class FlightComputer : IFlightComputer
         var old = _mode;
         bool needsShaperReset = !_shaperValid || old is FlightMode.Idle or FlightMode.ManualAltitude or FlightMode.EmergencyLand or FlightMode.Terminated;
 
+        // a return or a landing is a failsafe's (or the pilot's) unless a laptop command says otherwise right after
+        if (mode == FlightMode.ReturnHome) _rthCommanded = false;
+        if (mode == FlightMode.Land) _landCommanded = old == FlightMode.ReturnHome && _rthCommanded;
+
         switch (mode)
         {
             case FlightMode.Idle:
@@ -908,17 +921,32 @@ public sealed class FlightComputer : IFlightComputer
                 return Ok("taking off");
             case CommandType.Land:
                 if (!Airborne) return Reject(src, seq, RejectReason.WrongMode, "on the ground", receivedAt);
+                if (_mode == FlightMode.Land) return Ok("already landing");
                 SetMode(_est.HorizontalPositionValid ? FlightMode.Land : FlightMode.EmergencyLand, $"{src} land command");
+                _landCommanded = _mode == FlightMode.Land;
                 return Ok("landing");
             case CommandType.ReturnHome:
                 if (!Airborne || !hasPos) return Reject(src, seq, RejectReason.WrongMode, "not flying or no position", receivedAt);
+                if (_mode == FlightMode.Land && LandingAbortBlocker() is string noRth) return Reject(src, seq, RejectReason.NotAuthorized, noRth, receivedAt);
+                bool wasReturning = _mode == FlightMode.ReturnHome;
                 SetMode(FlightMode.ReturnHome, $"{src} return command");
+                if (!wasReturning) _rthCommanded = true;
                 return Ok("returning");
             case CommandType.Hold:
                 if (!Airborne || !hasPos) return Reject(src, seq, RejectReason.WrongMode, "not flying or no position", receivedAt);
                 if (_mode is FlightMode.Manual or FlightMode.ManualAltitude) return Reject(src, seq, RejectReason.NotAuthorized, "the pilot is flying", receivedAt);
+                if (_mode == FlightMode.Land && LandingAbortBlocker() is string noHold) return Reject(src, seq, RejectReason.NotAuthorized, noHold, receivedAt);
                 SetMode(FlightMode.Hold, $"{src} hold command");
                 return Ok("holding");
+            case CommandType.AbortLanding:
+            {
+                if (src != MessageSource.Operator) return Reject(src, seq, RejectReason.NotAuthorized, "only the operator can abort a landing", receivedAt);
+                if (_mode != FlightMode.Land) return Reject(src, seq, RejectReason.WrongMode, $"not landing ({_mode})", receivedAt);
+                if (LandingAbortBlocker() is string why) return Reject(src, seq, RejectReason.NotAuthorized, why, receivedAt);
+                SetMode(FlightMode.Hold, "operator aborted the landing");
+                if (-_holdTarget.Z < AbortLandingMinHeightM) _holdTarget = _holdTarget.WithZ(-AbortLandingMinHeightM);
+                return Ok("landing aborted: holding");
+            }
             case CommandType.StartShot:
                 if (!Airborne || !hasPos || _mode is not (FlightMode.Hold or FlightMode.Shot))
                     return Reject(src, seq, RejectReason.WrongMode, "start a shot from Hold, in flight", receivedAt);
@@ -962,6 +990,18 @@ public sealed class FlightComputer : IFlightComputer
                 return Ok("traffic avoidance");
         }
         return Reject(src, seq, RejectReason.Malformed, "unknown command", receivedAt);
+    }
+
+    /// <summary>
+    /// Why the current landing may not be called off from the laptop, or null if it may: only a landing the operator or
+    /// the AI asked for, while no failsafe that requires it is active, and before touchdown.
+    /// </summary>
+    private string? LandingAbortBlocker()
+    {
+        if (!_landCommanded) return "this landing was started by a failsafe or the pilot: only the pilot can take over";
+        if ((_fs & RequiresLanding) is var f and not 0) return $"still active: {f}";
+        if (_landDet.Landed || _s.AltitudeAgl < 0.3) return "already touching down";
+        return null;
     }
 
     public void OnHeartbeat(HeartbeatMessage message, double receivedAt)

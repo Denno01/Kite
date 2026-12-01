@@ -77,6 +77,13 @@ internal sealed class SandboxApp : IDisposable
     /// <summary>Screen rectangle of the "clear warnings and resume" button, set by the HUD.</summary>
     internal Rectangle ResumeButton { get; set; }
     internal Rectangle ForceLandButton { get; set; }
+    internal Rectangle TakeoffButton { get; set; }
+    internal Rectangle AltitudeDownButton { get; set; }
+    internal Rectangle AltitudeUpButton { get; set; }
+    internal Rectangle LandButton { get; set; }
+
+    /// <summary>Operator's take-off height (m above the ground), set on the dashboard.</summary>
+    internal double TakeoffAltitudeM { get; private set; } = 12;
 
     private AppScreen _screen = AppScreen.Flight;
     private string _envId = "default";
@@ -86,6 +93,7 @@ internal sealed class SandboxApp : IDisposable
     private bool _sessionStarted;
     private ShotPlan? _launchPlan;
     private bool _launchTakeoffSent;
+    private bool _launchTakeoffOnly;
     private double _launchWaitSince = double.NaN;
     private const double LaunchTimeoutS = 10;
     private double _armOffUntil = double.NaN;
@@ -288,13 +296,13 @@ internal sealed class SandboxApp : IDisposable
             : File.Exists(mission) ? ShotPlanJson.Deserialize(File.ReadAllText(mission)) : null;
         if (plan is null) { Banner($"mission '{mission}' not found"); return; }
         Planner.Load(plan);
-        if (Planner.CheckNow()) LaunchMission(plan);
+        if (Planner.CheckNow()) LaunchMission(Planner.ToPlan(flown: true));
         else Banner($"mission '{mission}' not flown: {Planner.Issues.First(i => i.Level == RouteIssueLevel.Error).Message}", 12);
     }
 
     // ---- mission launch: the simulated pilot and operator do the steps a crew would do -----------------------------
 
-    internal bool LaunchPending => _launchPlan is not null;
+    internal bool LaunchPending => _launchPlan is not null || _launchTakeoffOnly;
     internal string LaunchStatus { get; private set; } = "";
 
     /// <summary>Arms (pilot), takes off (operator), enables AI authority (pilot switch to SHOT) and starts the route.</summary>
@@ -307,6 +315,7 @@ internal sealed class SandboxApp : IDisposable
             return;
         }
         _launchPlan = plan;
+        _launchTakeoffOnly = false;
         _launchTakeoffSent = false;
         _launchWaitSince = double.NaN;
         RecordedS.Clear();
@@ -316,13 +325,15 @@ internal sealed class SandboxApp : IDisposable
 
     private void UpdateLaunch()
     {
-        if (_launchPlan is not { } plan) return;
+        if (_launchPlan is null && !_launchTakeoffOnly) return;
+        var plan = _launchPlan;
         var fbw = _host.Fbw;
         var pilot = _host.Pilot;
+        string what = plan is null ? "Take-off" : "Mission launch";
         if (fbw.Mode is FlightMode.ReturnHome or FlightMode.Land or FlightMode.EmergencyLand or FlightMode.Terminated)
         {
-            _launchPlan = null;
-            Banner($"Mission launch cancelled: the drone is in {fbw.Mode}");
+            _launchPlan = null; _launchTakeoffOnly = false;
+            Banner($"{what} cancelled: the drone is in {fbw.Mode}");
             return;
         }
         if (!fbw.Armed)
@@ -334,8 +345,8 @@ internal sealed class SandboxApp : IDisposable
                 LaunchStatus = $"waiting for pre-arm checks: {notReady}";
                 if (_host.Time - _launchWaitSince > LaunchTimeoutS)
                 {
-                    _launchPlan = null;
-                    Banner($"Mission launch stopped after {LaunchTimeoutS:F0} s: {notReady}. Fix it or arm by hand (Enter), then FLY again.", 12);
+                    _launchPlan = null; _launchTakeoffOnly = false;
+                    Banner($"{what} stopped after {LaunchTimeoutS:F0} s: {notReady}. Fix it or arm by hand (Enter), then try again.", 12);
                 }
                 return;
             }
@@ -353,8 +364,8 @@ internal sealed class SandboxApp : IDisposable
         {
             if (!_launchTakeoffSent)
             {
-                double alt = plan.Segments.FirstOrDefault()?.Waypoints?.FirstOrDefault()?.HeightM ?? 20;
-                _host.Laptop.SendCommand(CommandType.Takeoff, System.Math.Clamp(alt, 5, 40));
+                double alt = plan is null ? TakeoffAltitudeM : System.Math.Clamp(plan.Segments.FirstOrDefault()?.Waypoints?.FirstOrDefault()?.HeightM ?? 20, 5, 40);
+                _host.Laptop.SendCommand(CommandType.Takeoff, alt);
                 _launchTakeoffSent = true;
             }
             LaunchStatus = "taking off...";
@@ -362,6 +373,12 @@ internal sealed class SandboxApp : IDisposable
         }
         if (fbw.Mode is FlightMode.Manual or FlightMode.ManualAltitude) { pilot.ModeSwitch = RcModeSwitch.Hold; LaunchStatus = "pilot hands over (HOLD)..."; return; }
         if (fbw.Mode == FlightMode.Takeoff) { LaunchStatus = "climbing..."; return; }
+        if (plan is null)
+        {
+            _launchTakeoffOnly = false;
+            Banner($"Take-off complete: holding at {_host.World.Truth.AltitudeAgl:F0} m");
+            return;
+        }
         pilot.ModeSwitch = RcModeSwitch.Shot;
         // start only once the drone has actually received the SHOT switch position over the RC link
         if (_host.LastRcFrameSeen.ModeSwitch != RcModeSwitch.Shot) { LaunchStatus = "pilot enables AI authority (SHOT)..."; return; }
@@ -372,7 +389,7 @@ internal sealed class SandboxApp : IDisposable
 
     internal void StopMission()
     {
-        _launchPlan = null;
+        _launchPlan = null; _launchTakeoffOnly = false;
         _host.Laptop.StopShot();
         Banner("Operator: mission stopped, holding");
     }
@@ -570,11 +587,11 @@ internal sealed class SandboxApp : IDisposable
         if (P(KeyboardKey.E)) { _host.Stabilizer.Enabled = !_host.Stabilizer.Enabled; Banner("Electronic image stabilisation " + (_host.Stabilizer.Enabled ? "ON" : "OFF")); }
 
         // manual override: any pilot input cancels the automatic launch sequence (the pilot always wins)
-        if (_launchPlan is not null && !ctrl && (P(KeyboardKey.One) || P(KeyboardKey.Two) || P(KeyboardKey.Three) || P(KeyboardKey.Enter) || P(KeyboardKey.R)
+        if (LaunchPending && !ctrl && (P(KeyboardKey.One) || P(KeyboardKey.Two) || P(KeyboardKey.Three) || P(KeyboardKey.Enter) || P(KeyboardKey.R)
             || Raylib.IsKeyDown(KeyboardKey.W) || Raylib.IsKeyDown(KeyboardKey.S) || Raylib.IsKeyDown(KeyboardKey.A) || Raylib.IsKeyDown(KeyboardKey.D)
             || Raylib.IsKeyDown(KeyboardKey.Up) || Raylib.IsKeyDown(KeyboardKey.Down) || Raylib.IsKeyDown(KeyboardKey.Left) || Raylib.IsKeyDown(KeyboardKey.Right)))
         {
-            _launchPlan = null;
+            _launchPlan = null; _launchTakeoffOnly = false;
             Banner("Pilot input: automatic launch cancelled, you have control");
         }
 
@@ -590,8 +607,10 @@ internal sealed class SandboxApp : IDisposable
             if (P(KeyboardKey.L)) { pilot.LowSpeed = !pilot.LowSpeed; Banner("RC low-speed switch " + (pilot.LowSpeed ? "ON" : "OFF")); }
 
             // ---- operator dashboard -------------------------------------------------------------------------------
-            if (P(KeyboardKey.T)) { laptop.SendCommand(CommandType.Takeoff, 12); Banner("Operator: take off to 12 m"); }
-            if (P(KeyboardKey.G) && !shift) { laptop.SendCommand(CommandType.Land); Banner("Operator: land"); }
+            if (P(KeyboardKey.T)) Takeoff();
+            if (P(KeyboardKey.PageUp)) SetTakeoffAltitude(TakeoffAltitudeM + 1);
+            if (P(KeyboardKey.PageDown)) SetTakeoffAltitude(TakeoffAltitudeM - 1);
+            if (P(KeyboardKey.G) && !shift) LandOrAbort();
             if (P(KeyboardKey.G) && shift) ForceLand();
             if (P(KeyboardKey.H)) { laptop.SendCommand(CommandType.ReturnHome); Banner("Operator: return home"); }
             if (P(KeyboardKey.Space)) { laptop.SendCommand(CommandType.Hold); Banner("Operator: hold"); }
@@ -649,6 +668,14 @@ internal sealed class SandboxApp : IDisposable
         var fb = ForceLandButton;
         if (Raylib.IsMouseButtonPressed(MouseButton.Left) && mouse.X >= fb.X && mouse.X <= fb.X + fb.Width && mouse.Y >= fb.Y && mouse.Y <= fb.Y + fb.Height)
             ForceLand();
+        bool Hit(Rectangle r) => r.Width > 0 && mouse.X >= r.X && mouse.X <= r.X + r.Width && mouse.Y >= r.Y && mouse.Y <= r.Y + r.Height;
+        if (Raylib.IsMouseButtonPressed(MouseButton.Left))
+        {
+            if (Hit(TakeoffButton)) Takeoff();
+            else if (Hit(LandButton)) LandOrAbort();
+            else if (Hit(AltitudeDownButton)) SetTakeoffAltitude(TakeoffAltitudeM - (shift ? 5 : 1));
+            else if (Hit(AltitudeUpButton)) SetTakeoffAltitude(TakeoffAltitudeM + (shift ? 5 : 1));
+        }
         Wind.HandleInput(_host);
 
         // ---- orbit camera -------------------------------------------------------------------------------------------
@@ -671,6 +698,45 @@ internal sealed class SandboxApp : IDisposable
         if (_bridge is not null) { Banner("Warnings cleared (external AI mode: the external process resumes its shot)"); return; }
         bool resuming = _host.Laptop.ResumeShot();
         Banner(resuming ? "Operator: warnings cleared, resuming the shot (needs RC switch in SHOT)" : "Operator: warnings cleared (no paused shot to resume)");
+    }
+
+    internal void SetTakeoffAltitude(double m)
+        => TakeoffAltitudeM = System.Math.Clamp(System.Math.Round(m), 2, System.Math.Min(40, _host.FlightControlConfig.Limits.EffectiveCeilingAgl));
+
+    /// <summary>
+    /// Operator dashboard: take off to <see cref="TakeoffAltitudeM"/>. On the ground and disarmed, the simulated pilot
+    /// arms first (same steps as a mission launch, cancelled by any pilot input); armed on the ground, the operator
+    /// sends the take-off at once.
+    /// </summary>
+    internal void Takeoff()
+    {
+        var fbw = _host.Fbw;
+        if (fbw.Mode != FlightMode.Idle || !_host.World.OnGround) { Banner($"Already flying ({fbw.Mode})"); return; }
+        if (fbw.Armed)
+        {
+            _host.Laptop.SendCommand(CommandType.Takeoff, TakeoffAltitudeM);
+            Banner($"Operator: take off to {TakeoffAltitudeM:F0} m");
+            return;
+        }
+        _launchPlan = null;
+        _launchTakeoffOnly = true;
+        _launchTakeoffSent = false;
+        _launchWaitSince = double.NaN;
+        LaunchStatus = "take-off...";
+        Banner($"Take-off to {TakeoffAltitudeM:F0} m: the pilot arms, the operator takes off (any pilot input cancels)");
+    }
+
+    /// <summary>Operator dashboard: land; while an ordinary landing is in progress, abort it (hold, at least 3 m up).</summary>
+    internal void LandOrAbort()
+    {
+        if (_host.Fbw.Mode == FlightMode.Land && !_host.World.OnGround)
+        {
+            _host.Laptop.SendCommand(CommandType.AbortLanding);
+            Banner("Operator: abort landing - hold (refused if a failsafe started the landing)");
+            return;
+        }
+        _host.Laptop.SendCommand(CommandType.Land);
+        Banner("Operator: land (G again to abort before touchdown)");
     }
 
     /// <summary>Operator dashboard: forced landing in place, whatever the wind. Only the pilot can take over afterwards.</summary>
@@ -798,14 +864,20 @@ internal sealed class SandboxApp : IDisposable
             var routeC = new Color(90, 170, 255, 255);
             Vector3? last = null;
             int active = _host.Laptop.Shot?.CurrentSegment?.Preset == ShotPreset.Route ? _host.Laptop.Shot.WaypointIndex : -1;
+            // the path actually flown (curves at fly-by waypoints): the running one, or the planned one
+            if ((_host.Laptop.Shot?.Path ?? pl.PlannedPath) is { } flown)
+                foreach (var (q, _, _) in flown.Samples(2.0))
+                {
+                    var v = R.V(q.Horizontal, -q.Z);
+                    if (last is Vector3 lv && Vector3.DistanceSquared(lv, v) > 1e-4f) Raylib.DrawLine3D(lv, v, routeC);
+                    last = v;
+                }
             for (int i = 0; i < pl.Waypoints.Count; i++)
             {
                 var wp = pl.Waypoints[i];
                 var v = R.V(new Vec2(wp.North, wp.East), wp.HeightM);
-                if (last is Vector3 lv) Raylib.DrawLine3D(lv, v, routeC);
                 Raylib.DrawSphere(v, i == active ? 1.4f : 0.9f, i == active ? Color.Lime : routeC);
                 Raylib.DrawLine3D(v, R.V(new Vec2(wp.North, wp.East), 0.1), R.A(routeC, 0.35f));
-                last = v;
             }
             foreach (var t in pl.Targets)
             {

@@ -34,8 +34,8 @@ public sealed class ShotExecutor
     private double _wpArrivedAt = double.NaN;
     private bool _routeDone;
     private double _routeCourse = double.NaN;
-    private Vec2 _legStart;
-    private int _legOf = -1;
+    private RoutePath? _path;
+    private double _pathS, _pathV, _pathT = double.NaN;
 
     public ShotExecutor(ShotPlan plan, OperationalLimits limits, CameraSpec camera)
     {
@@ -59,6 +59,10 @@ public sealed class ShotExecutor
     public bool WaitingForSubject { get; private set; }
     public bool IsPaused => !double.IsNaN(_pausedAt);
 
+    /// <summary>Route segments: the path being flown (straight legs and curves), once the segment has started.</summary>
+    public RoutePath? Path => _path;
+    /// <summary>Route segments: how far along <see cref="Path"/> the objective is (m).</summary>
+    public double PathDistance => _pathS;
     /// <summary>Route segments: index of the waypoint being flown to (0-based).</summary>
     public int WaypointIndex => _wp;
     /// <summary>Route segments: the target the camera should keep in frame now, if any.</summary>
@@ -189,7 +193,7 @@ public sealed class ShotExecutor
             _routeDone = false;
             _wp = 0;
             _wpArrivedAt = double.NaN;
-            _legOf = -1;
+            _path = null;
             CameraBearingDeg = NoseBearingDeg = null;
             SegmentIndex++;
             if (SegmentIndex >= _plan.Segments.Length)
@@ -309,31 +313,61 @@ public sealed class ShotExecutor
             }
             case ShotPreset.Route when seg.Waypoints is { Length: > 0 } wps:
             {
+                // The route is flown along a precomputed path (straight legs, curves at fly-by waypoints): a point moves
+                // along it with the speed profile, and the objective is that point plus the path velocity. It never runs
+                // more than a few metres ahead of the drone, so a drone held back by wind is not dragged across a corner.
+                if (_path is null)
+                {
+                    _path = RoutePath.Build(_segStartDrone, wps, _limits);
+                    _pathS = 0; _pathV = 0; _pathT = double.NaN;
+                }
+                var path = _path;
                 if (_wp >= wps.Length) _wp = wps.Length - 1;
+                double dt = double.IsNaN(_pathT) ? 0 : MathUtil.Clamp(time - _pathT, 0, 0.5);
+                _pathT = time;
                 var w = wps[_wp];
+                bool holding0 = !double.IsNaN(_wpArrivedAt);
+                if (!holding0)
+                {
+                    double v = System.Math.Min(path.SpeedAt(_pathS), _pathV + RoutePath.SpeedUpAccel * dt);
+                    double next = _pathS + v * dt;
+                    if (path.Stop[_wp]) next = System.Math.Min(next, path.LegEnd[_wp]);
+                    double sDrone = path.Project(drone, _pathS - 30, _pathS + 10);
+                    double lead = System.Math.Max(6, 1.5 * v);
+                    if (next > sDrone + lead) next = System.Math.Max(_pathS, sDrone + lead);
+                    _pathV = dt > 0 ? (next - _pathS) / dt : 0;
+                    _pathS = next;
+                    // fly-by waypoints are passed in the middle of their curve
+                    while (_wp + 1 < wps.Length && !path.Stop[_wp] && _pathS >= path.LegEnd[_wp]) { _wp++; w = wps[_wp]; }
+                }
                 var target = RoutePlanning.Pos(w);
                 double dH = (target - drone).HorizontalLength;
-                if (double.IsNaN(_wpArrivedAt) && dH < 2.5 && System.Math.Abs(target.Z - drone.Z) < 2.0) _wpArrivedAt = time;
+                if (double.IsNaN(_wpArrivedAt) && path.Stop[_wp] && _pathS >= path.LegEnd[_wp] - 1e-6
+                    && dH < 2.5 && System.Math.Abs(target.Z - drone.Z) < 2.0) _wpArrivedAt = time;
                 if (!double.IsNaN(_wpArrivedAt) && time - _wpArrivedAt >= w.HoldS)
                 {
                     if (_wp + 1 < wps.Length)
                     {
                         _wp++;
                         _wpArrivedAt = double.NaN;
+                        _pathV = 0;
                         w = wps[_wp];
                         target = RoutePlanning.Pos(w);
                         dH = (target - drone).HorizontalLength;
                     }
                     else _routeDone = true;
                 }
-                pos = target;
-                vel3 = Vec3.Zero;
+                var tangent = path.TangentAt(_pathS);
+                pos = path.PositionAt(_pathS);
+                vel3 = double.IsNaN(_wpArrivedAt) ? tangent * _pathV : Vec3.Zero;
                 speedLimit = w.SpeedMps;
                 subjectForEnvelope = null;
-                if (_legOf != _wp) { _legOf = _wp; _legStart = drone.Horizontal; }
                 if (double.IsNaN(_routeCourse)) _routeCourse = telemetry.Attitude.Yaw;
-                if (dH > 4) _routeCourse = System.Math.Atan2(target.Y - drone.Y, target.X - drone.X);
+                if (tangent.HorizontalLength > 0.2) _routeCourse = System.Math.Atan2(tangent.Y, tangent.X);
+                else if (dH > 4) _routeCourse = System.Math.Atan2(target.Y - drone.Y, target.X - drone.X);
                 double course = _routeCourse;
+                double legFrom = _wp == 0 ? 0 : path.LegEnd[_wp - 1], legTo = path.LegEnd[_wp];
+                bool moving = double.IsNaN(_wpArrivedAt) && (!path.Stop[_wp] || legTo - _pathS > 4);
 
                 // where the camera points: a target, a compass direction (with an optional pan), or ahead
                 var look = ActiveTarget;
@@ -345,11 +379,7 @@ public sealed class ShotExecutor
                 {
                     double progress;
                     if (w.HoldS > 0) progress = double.IsNaN(_wpArrivedAt) ? 0 : MathUtil.Clamp01((time - _wpArrivedAt) / w.HoldS);
-                    else
-                    {
-                        double legLen = (target.Horizontal - _legStart).Length;
-                        progress = legLen < 1 ? 1 : MathUtil.Clamp01(1 - dH / legLen);
-                    }
+                    else progress = legTo - legFrom < 1 ? 1 : MathUtil.Clamp01((_pathS - legFrom) / (legTo - legFrom));
                     camBearing = MathUtil.WrapPi((cam.BearingDeg + cam.SweepDeg * progress) * MathUtil.Deg2Rad);
                     camPitch = MathUtil.Clamp(cam.PitchDeg, -90, 30) * MathUtil.Deg2Rad;
                     // a far point in that direction: the gimbal solves pan and tilt in the world frame
@@ -374,7 +404,7 @@ public sealed class ShotExecutor
                 {
                     // the drone turns to point the camera; the gimbal tilts and trims
                     nose = camBearing;
-                    heading = look is null && w.Camera is null ? (dH > 4 ? HeadingTarget.Towards(target) : HeadingTarget.Hold) : HeadingTarget.Absolute(camBearing);
+                    heading = look is null && w.Camera is null ? (moving ? HeadingTarget.Absolute(course) : HeadingTarget.Hold) : HeadingTarget.Absolute(camBearing);
                     if (look is not null && aim is Vec3 at) heading = HeadingTarget.Towards(at);
                     gimbal = aim is Vec3 ap ? GimbalTarget.Aim(ap) : GimbalTarget.Angles(camPitch, 0);
                 }
