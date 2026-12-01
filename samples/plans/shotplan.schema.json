@@ -258,6 +258,10 @@
             "type": "string",
             "description": "tracker id of a moving subject; omit for a fixed point"
           },
+          "briefed": {
+            "type": "boolean",
+            "description": "tracked subject only: the people being filmed are involved persons, informed of the risks and explicitly agreed to take part (UAS.OPEN.050). Required before a route films them"
+          },
           "north": {
             "type": "number"
           },
@@ -272,6 +276,13 @@
           }
         }
       }
+    },
+    "category": {
+      "enum": [
+        "openA3",
+        "specific"
+      ],
+      "description": "category the plan is meant for (default openA3: the pre-flight check keeps 150 m from residential, commercial, industrial and recreational areas); specific = flown under an operational authorisation or a declared standard scenario"
     },
     "endAction": {
       "enum": [

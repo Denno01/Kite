@@ -143,6 +143,12 @@ tracked subject (`subjectId`, the laptop's tracker follows it) or a fixed point 
 upper floors of a tower). Without `lookAt` the camera looks ahead, slightly down. `endAction` (`hold`, `returnHome`,
 `land`) is what the laptop asks for when the plan ends.
 
+A tracked target carries `"briefed": true` once the operator confirms the people filmed are involved persons who were
+told the risks and agreed to take part (UAS.OPEN.050); the pre-flight check refuses a route that films an unconfirmed
+subject. `category` (`openA3`, the default, or `specific`) says what the plan is meant for: in `openA3` the check also
+refuses a route that comes within 150 m of a residential, commercial, industrial or recreational area on the map
+(UAS.OPEN.040(2)). See [REGULATORY.md](REGULATORY.md).
+
 Instead of a target, a waypoint can give a `camera` direction: `bearingDeg` (compass), `pitchDeg` (tilt) and an
 optional `sweepDeg` pan (during the hover, or along the leg without one; `360` = a full clockwise turn). With
 `"independentCamera": true` the gimbal aims the camera and the nose keeps following the route; the drone only turns as

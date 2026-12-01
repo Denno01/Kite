@@ -102,6 +102,27 @@ public static class CityLifeScene
             B($"residences-se-{x}", null, x, y, 34, 48, h, -10);
         B("fontana", "Fontana delle Quattro Stagioni", 422, 792, 14, 14, 2);
         B("castello-pozzi", "Castello Pozzi", 130, 722, 22, 22, 16);
+        // ---- land use (the Open A3 150 m rule): the whole district is residential, commercial or recreational ----------
+        foreach (var a in scene.Areas.Where(a => a.Kind is AreaKind.Park or AreaKind.Plaza))
+            scene.LandUse.Add(new LandUseArea(LandUseKind.Recreational, a.Kind == AreaKind.Park ? "Parco Tre Torri" : "Piazza Tre Torri", new Polygon2 { Vertices = a.Polygon }));
+        foreach (var o in scene.Obstacles.Where(o => o.Kind == ObstacleKind.Building))
+        {
+            var (kind, name) = o.Name switch
+            {
+                "vigorelli" => (LandUseKind.Recreational, "Velodromo Vigorelli"),
+                "fontana" => (LandUseKind.Recreational, "Fontana delle Quattro Stagioni"),
+                var id when id.StartsWith("hadid") => (LandUseKind.Residential, "Residenze Hadid"),
+                var id when id.StartsWith("libeskind") => (LandUseKind.Residential, "Residenze Libeskind"),
+                var id when id.StartsWith("residences") => (LandUseKind.Residential, "residences on Via Senofonte"),
+                "castello-pozzi" => (LandUseKind.Residential, "Castello Pozzi"),
+                _ => (LandUseKind.Commercial, o.Label ?? "offices"),
+            };
+            scene.LandUse.Add(new LandUseArea(kind, name, new Polygon2 { Vertices = o.Footprint() }));
+        }
+        scene.CategoryNote = "Specific category only: the whole district is residential, commercial or recreational " +
+                             "(Open A3 keeps 150 m from them) and Milan has UAS geographical zones. Flying here for real " +
+                             "needs an ENAC operational authorisation or a declared standard scenario.";
+
         scene.MapLabels.Add(("Parco Tre Torri", P(230, 300)));
         scene.MapLabels.Add(("Piazza Tre Torri", P(490, 470)));
         scene.MapLabels.Add(("construction site", P(560, 215)));
@@ -123,7 +144,9 @@ public static class CityLifeScene
                 if (scene.Roads.Any(r => DistanceToRoad(r, c) < r.WidthM / 2 + size * 0.6)) continue;
                 bool villini = y > 700 && y < 880;
                 double h = villini ? 10 + rng.Next(10) : 16 + rng.Next(14);
-                scene.Obstacles.Add(new Obstacle($"block-{++n}", ObstacleKind.Building, c, new Vec2(size, size * (0.8 + rng.NextDouble() * 0.4)), 0, h, Deg(rng.Next(-4, 5))));
+                var block = new Obstacle($"block-{++n}", ObstacleKind.Building, c, new Vec2(size, size * (0.8 + rng.NextDouble() * 0.4)), 0, h, Deg(rng.Next(-4, 5)));
+                scene.Obstacles.Add(block);
+                scene.LandUse.Add(new LandUseArea(LandUseKind.Residential, "city blocks (homes and shops)", new Polygon2 { Vertices = block.Footprint() }));
             }
         }
 

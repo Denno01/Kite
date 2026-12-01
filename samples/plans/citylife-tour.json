@@ -2,9 +2,10 @@
   "name": "CityLife tour",
   "prompt": "Fai un giro del Parco Tre Torri: riprendi il jogger nel parco, poi la parte alta della Torre Generali, poi fai una panoramica a 360 gradi dello skyline e torna a casa.",
   "targets": [
-    { "id": "jogger", "name": "jogger", "subjectId": "hiker" },
+    { "id": "jogger", "name": "jogger", "subjectId": "hiker", "briefed": true },
     { "id": "generali", "name": "Torre Generali (upper floors)", "north": 115.5, "east": 79.2, "heightM": 120 }
   ],
+  "category": "specific",
   "endAction": "returnHome",
   "independentCamera": true,
   "segments": [

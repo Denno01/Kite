@@ -21,6 +21,20 @@ public enum ShotPreset
     Route,
 }
 
+/// <summary>
+/// Under which category the plan is meant to be flown. The pre-flight check applies the Open A3 distances only to
+/// <see cref="OpenA3"/>; <see cref="Specific"/> means the operator holds an authorisation (or declared a standard
+/// scenario) whose own limits apply instead. The fly-by-wire enforces the drone's memory in both cases.
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter<OperatingCategory>))]
+public enum OperatingCategory
+{
+    /// <summary>Open category, subcategory A3 (privately built drone): 150 m from residential, commercial, industrial and recreational areas.</summary>
+    OpenA3,
+    /// <summary>Specific category, under an operational authorisation or a declared standard scenario.</summary>
+    Specific,
+}
+
 /// <summary>What the laptop asks the drone to do when the plan is finished.</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<PlanEndAction>))]
 public enum PlanEndAction
@@ -84,6 +98,13 @@ public sealed record RecordTarget
     public string? Name { get; init; }
     /// <summary>Tracker id of a moving subject; null = fixed point.</summary>
     public string? SubjectId { get; init; }
+    /// <summary>
+    /// For a tracked subject (a person, or a vehicle with people in it): the operator confirms they are involved
+    /// persons, informed of the risks and explicitly agreed to take part (Reg. (EU) 2019/947, UAS.OPEN.050). Filming
+    /// identifiable people is also personal-data processing (GDPR). The pre-flight check refuses a route that films an
+    /// unconfirmed subject.
+    /// </summary>
+    public bool Briefed { get; init; }
     public double North { get; init; }
     public double East { get; init; }
     public double HeightM { get; init; }
@@ -153,6 +174,8 @@ public sealed record ShotPlan
     public RecordTarget[]? Targets { get; init; }
     /// <summary>What to do when the last segment ends.</summary>
     public PlanEndAction EndAction { get; init; } = PlanEndAction.Hold;
+    /// <summary>Category the plan is meant for (default Open A3); see <see cref="OperatingCategory"/>.</summary>
+    public OperatingCategory Category { get; init; } = OperatingCategory.OpenA3;
     /// <summary>
     /// Route segments: the camera is aimed independently of the vehicle's heading. The nose follows the route; the
     /// gimbal pans and tilts to the waypoint's target or direction, and the drone only turns as much as the gimbal's

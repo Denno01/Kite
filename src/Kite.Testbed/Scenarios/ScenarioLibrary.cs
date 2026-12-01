@@ -215,7 +215,13 @@ public static class ScenarioLibrary
     }
 
     /// <summary>The S50 tour, as the map planner would produce it (positions from the CityLife reference image).</summary>
-    public static ShotPlan CityLifeTour()
+    public static ShotPlan CityLifeTour() => CityLifeTourPlan() with
+    {
+        // urban district: flown under a Specific-category authorisation; the jogger is a briefed member of the crew
+        Category = OperatingCategory.Specific,
+    };
+
+    private static ShotPlan CityLifeTourPlan()
     {
         var img = CityLifeScene.Image;
         Waypoint W(double x, double y, double h, string? look, double hold = 0, double speed = 6)
@@ -229,7 +235,7 @@ public static class ScenarioLibrary
             Name = "CityLife tour",
             Targets =
             [
-                new RecordTarget { Id = "jogger", Name = "jogger", SubjectId = "hiker" },
+                new RecordTarget { Id = "jogger", Name = "jogger", SubjectId = "hiker", Briefed = true },
                 new RecordTarget { Id = "generali", Name = "Torre Generali (upper floors)", North = generali.X, East = generali.Y, HeightM = 120 },
             ],
             EndAction = PlanEndAction.ReturnHome,

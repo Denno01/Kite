@@ -65,6 +65,10 @@ Then try:
     drone turning only when the gimbal's ±90° pan is not enough. Off: the whole drone turns to point the camera;
   * the pre-flight check flags legs through no-fly zones, points outside the area or the VLOS ring, and buildings in
     the way; it also estimates time and battery;
+  * **Category**: *Open A3* (default) also keeps the route 150 m from residential, commercial, industrial and
+    recreational areas (outlined on the map); *Specific (authorised)* is for flights under an ENAC authorisation. The
+    boot menu marks CityLife "Specific category only";
+  * a tracked person or vehicle must be marked **Briefed and agreed to take part** before a route can film it;
   * **FLY MISSION** (Enter) does the pilot's steps for you (arm, take off, switch to SHOT) and starts the route;
   * **Save/Load** use `missions/<environment>.json`, and **Example** loads a ready-made tour;
   * the camera view shows **REC** and the map counts the seconds each target was in frame;

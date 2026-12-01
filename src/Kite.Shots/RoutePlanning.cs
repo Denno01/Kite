@@ -1,4 +1,5 @@
 using Kite.Core;
+using Kite.Core.Geo;
 using Kite.Core.Math;
 using Kite.Core.Vehicle;
 
@@ -24,8 +25,11 @@ public static class RoutePlanning
 
     /// <param name="start">Where the route begins (the drone, or the home pad at the first waypoint's height).</param>
     /// <param name="obstacleAt">Returns the name of an obstacle too close to a point, or null (map knowledge).</param>
+    /// <param name="landUse">Residential, commercial, industrial and recreational areas on the map: with
+    /// <paramref name="category"/> Open A3 the flown path must stay 150 m from them (UAS.OPEN.040(2)).</param>
     public static List<RouteIssue> Check(IReadOnlyList<Waypoint> waypoints, IReadOnlyList<RecordTarget>? targets, SiteConfig site,
-        OperationalLimits limits, Vec3 start, Func<Vec3, string?>? obstacleAt = null)
+        OperationalLimits limits, Vec3 start, Func<Vec3, string?>? obstacleAt = null,
+        IReadOnlyList<LandUseArea>? landUse = null, OperatingCategory category = OperatingCategory.OpenA3)
     {
         var issues = new List<RouteIssue>();
         if (waypoints.Count == 0) { issues.Add(new(RouteIssueLevel.Error, -1, false, "the route has no waypoints")); return issues; }
@@ -48,6 +52,16 @@ public static class RoutePlanning
             if (w.SpeedMps > limits.MaxHorizontalSpeed) issues.Add(new(RouteIssueLevel.Warning, i, true, $"leg to {at}: {w.SpeedMps:F0} m/s will be capped to {limits.MaxHorizontalSpeed:F0} m/s"));
             if (obstacleAt?.Invoke(p) is string ob) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is inside or too close to {ob}"));
             if (w.LookAt is string id && targets?.Any(t => t.Id == id) != true) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} looks at an unknown target '{id}'"));
+        }
+
+        // people being filmed must be involved persons who were briefed and agreed (UAS.OPEN.050); a vehicle has people in it
+        foreach (var t in targets ?? [])
+        {
+            if (t.SubjectId is null || t.Briefed) continue;
+            int first = waypoints.ToList().FindIndex(w => w.LookAt == t.Id);
+            if (first < 0) continue;
+            issues.Add(new(RouteIssueLevel.Error, first, false,
+                $"'{t.Name ?? t.Id}' is filmed from WP{first + 1}: confirm they are briefed and agreed to take part (involved person, UAS.OPEN.050)"));
         }
 
         // the legs as they will be flown: straight lines joined by curves, each curve tightened (or turned into a stop)
@@ -76,7 +90,41 @@ public static class RoutePlanning
                 issues.Add(new(RouteIssueLevel.Error, i, true, $"{leg} passes too close to {ob}"));
             }
         }
+        if (category == OperatingCategory.OpenA3 && landUse is { Count: > 0 }) CheckA3Distance(path, landUse, issues);
         return issues;
+    }
+
+    /// <summary>
+    /// Open A3: the flown path (take-off point included) must stay <see cref="LandUseArea.A3DistanceM"/> horizontally from
+    /// residential, commercial, industrial and recreational areas. One error per area that is too close (the closest
+    /// three, then a count), on the leg that comes closest.
+    /// </summary>
+    private static void CheckA3Distance(RoutePath path, IReadOnlyList<LandUseArea> areas, List<RouteIssue> issues)
+    {
+        const double d0 = LandUseArea.A3DistanceM;
+        var pts = path.Samples(SampleM).Select(q => (P: q.Point.Horizontal, q.Leg)).Prepend((P: path.Start.Horizontal, Leg: 0)).ToList();
+        double minN = pts.Min(q => q.P.X) - d0, maxN = pts.Max(q => q.P.X) + d0, minE = pts.Min(q => q.P.Y) - d0, maxE = pts.Max(q => q.P.Y) + d0;
+        var close = new List<(LandUseArea Area, double D, int Leg)>();
+        foreach (var a in areas)
+        {
+            var v = a.Area.Vertices;
+            if (v.Length == 0 || v.Max(p => p.X) < minN || v.Min(p => p.X) > maxN || v.Max(p => p.Y) < minE || v.Min(p => p.Y) > maxE) continue;
+            double best = double.PositiveInfinity; int leg = 0;
+            foreach (var (p, l) in pts)
+            {
+                double d = a.DistanceTo(p);
+                if (d < best) { best = d; leg = l; }
+            }
+            if (best < d0) close.Add((a, best, leg));
+        }
+        if (close.Count == 0) return;
+        // the same name can cover several pieces (a park made of convex parts): report each name once
+        var byName = close.GroupBy(c => c.Area.Name).Select(g => g.MinBy(c => c.D)).OrderBy(c => c.D).ToList();
+        foreach (var (a, d, leg) in byName.Take(3))
+            issues.Add(new(RouteIssueLevel.Error, leg, true,
+                $"Open A3: the route comes {(d < 0.5 ? "over" : $"{d:F0} m from")} {a.Kind.ToString().ToLowerInvariant()} area '{a.Name}' (A3 keeps 150 m). Plan it elsewhere, or fly it as Specific category with an authorisation"));
+        if (byName.Count > 3)
+            issues.Add(new(RouteIssueLevel.Error, -1, false, $"Open A3: {byName.Count - 3} more residential, commercial or recreational areas within 150 m"));
     }
 
     /// <summary>

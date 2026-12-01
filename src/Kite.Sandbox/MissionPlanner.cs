@@ -31,8 +31,10 @@ internal sealed class MissionPlanner
     public PlanEndAction EndAction { get; private set; } = PlanEndAction.ReturnHome;
     /// <summary>Camera aimed by the gimbal independently of the nose (see <see cref="ShotPlan.IndependentCamera"/>).</summary>
     public bool IndependentCamera { get; private set; }
+    /// <summary>Open A3 (the check keeps 150 m from residential, commercial, industrial and recreational areas) or Specific (authorised).</summary>
+    public OperatingCategory Category { get; private set; } = OperatingCategory.OpenA3;
 
-    private sealed record Draft(Waypoint[] W, RecordTarget[] T, PlanEndAction E, bool Ind);
+    private sealed record Draft(Waypoint[] W, RecordTarget[] T, PlanEndAction E, bool Ind, OperatingCategory C);
     private const string FixedDirection = "@direction";
     public string EnvironmentId { get; }
 
@@ -69,7 +71,7 @@ internal sealed class MissionPlanner
     // model
     // ==================================================================================================================
 
-    private Draft Snapshot() => new(Waypoints.ToArray(), Targets.ToArray(), EndAction, IndependentCamera);
+    private Draft Snapshot() => new(Waypoints.ToArray(), Targets.ToArray(), EndAction, IndependentCamera, Category);
 
     private void PushUndo() { _undo.Push(Snapshot()); if (_undo.Count > 100) { var keep = _undo.Take(60).Reverse().ToList(); _undo.Clear(); keep.ForEach(_undo.Push); } }
 
@@ -79,6 +81,7 @@ internal sealed class MissionPlanner
         Targets.Clear(); Targets.AddRange(s.T);
         EndAction = s.E;
         IndependentCamera = s.Ind;
+        Category = s.C;
         _sel = System.Math.Min(_sel, Waypoints.Count - 1);
         if (_selTarget is not null && Targets.All(t => t.Id != _selTarget)) _selTarget = null;
     }
@@ -94,6 +97,7 @@ internal sealed class MissionPlanner
         if (plan.Targets is { } t) Targets.AddRange(t);
         EndAction = plan.EndAction;
         IndependentCamera = plan.IndependentCamera;
+        Category = plan.Category;
         _sel = Waypoints.Count > 0 ? 0 : -1;
         _selTarget = null;
     }
@@ -106,6 +110,7 @@ internal sealed class MissionPlanner
         Targets = Targets.ToArray(),
         EndAction = EndAction,
         IndependentCamera = IndependentCamera,
+        Category = Category,
         Segments = [new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Description = "map planner route", Waypoints = flown && _flown.Length == Waypoints.Count ? _flown : Waypoints.ToArray() }],
     };
 
@@ -115,7 +120,7 @@ internal sealed class MissionPlanner
         "default" => new ShotPlan
         {
             Name = "Test field: lap of the road loop",
-            Targets = [new RecordTarget { Id = "car", Name = "red car", SubjectId = "red-car" }, new RecordTarget { Id = "farm", Name = "farmhouse", North = 150, East = -90, HeightM = 6 }],
+            Targets = [new RecordTarget { Id = "car", Name = "red car", SubjectId = "red-car", Briefed = true }, new RecordTarget { Id = "farm", Name = "farmhouse", North = 150, East = -90, HeightM = 6 }],
             EndAction = PlanEndAction.ReturnHome,
             Segments =
             [
@@ -179,13 +184,13 @@ internal sealed class MissionPlanner
     private void Recheck()
     {
         var key = string.Join(";", Waypoints.Select(w => $"{w.North:F1},{w.East:F1},{w.HeightM},{w.SpeedMps},{w.HoldS},{w.TurnRadiusM},{w.LookAt},{w.Camera}"))
-                  + "|" + string.Join(";", Targets.Select(t => t.Id)) + "|" + EndAction + "|" + (_app.Host.Airborne ? "air" : "ground");
+                  + "|" + string.Join(";", Targets.Select(t => $"{t.Id}:{t.Briefed}")) + "|" + EndAction + "|" + Category + "|" + (_app.Host.Airborne ? "air" : "ground");
         if (key == _checkKey) return;
         _checkKey = key;
         var host = _app.Host;
         var scene = host.Scene;
         string? ObstacleAt(Vec3 p) => scene.ObstacleNear(p);
-        _issues = Waypoints.Count == 0 ? new() : RoutePlanning.Check(Waypoints, Targets, host.FlightControlConfig.Site, host.FlightControlConfig.Limits, RouteStart(), ObstacleAt);
+        _issues = Waypoints.Count == 0 ? new() : RoutePlanning.Check(Waypoints, Targets, host.FlightControlConfig.Site, host.FlightControlConfig.Limits, RouteStart(), ObstacleAt, scene.LandUse, Category);
         _flown = RoutePlanning.FitCorners(Waypoints, host.FlightControlConfig.Site, host.FlightControlConfig.Limits, RouteStart(), ObstacleAt);
         PlannedPath = Waypoints.Count == 0 ? null : RoutePath.Build(RouteStart(), _flown, host.FlightControlConfig.Limits);
         if (Waypoints.Count > 0)
@@ -214,6 +219,7 @@ internal sealed class MissionPlanner
         MapRenderer.Begin(View);
         MapRenderer.World(View, host.Scene, _app.AerialFor(host.Scene), Layers);
         MapRenderer.Memory(View, host.FlightControlConfig.Site, host.FlightControlConfig.Limits, Layers, _hoverWorld);
+        if (Layers.Zones && Category == OperatingCategory.OpenA3) DrawLandUse(host.Scene);
         DrawRoute();
         MapRenderer.Live(View, host, _app.Trail, _app.TrackedId, Layers);
         MapRenderer.End();
@@ -230,6 +236,23 @@ internal sealed class MissionPlanner
             Ui.Box(r, new Color(24, 30, 42, 240));
             Ui.Outline(r, Ui.Accent);
             Ui.TextCentered(_toast, r, 15, Ui.Fg);
+        }
+    }
+
+    /// <summary>Open A3: outlines of the residential, commercial, industrial and recreational areas the route must keep 150 m from.</summary>
+    private void DrawLandUse(WorldScene scene)
+    {
+        foreach (var a in scene.LandUse)
+        {
+            var c = a.Kind switch
+            {
+                LandUseKind.Residential => new Color(255, 200, 90, 110),
+                LandUseKind.Commercial => new Color(200, 140, 255, 110),
+                LandUseKind.Industrial => new Color(170, 170, 170, 110),
+                _ => new Color(110, 230, 130, 110),
+            };
+            var v = a.Area.Vertices;
+            for (int i = 0; i < v.Length; i++) Raylib.DrawLineEx(View.S(v[i]), View.S(v[(i + 1) % v.Length]), 1.5f, c);
         }
     }
 
@@ -652,7 +675,8 @@ internal sealed class MissionPlanner
         // ---- header ----
         Ui.Text("Mission", x, y, 20, Ui.Fg);
         int errors = _issues.Count(i => i.Level == RouteIssueLevel.Error), warnings = _issues.Count - errors;
-        var (chip, cc) = Waypoints.Count == 0 ? ("EMPTY", Ui.Faint) : errors > 0 ? ($"{errors} ERROR{(errors > 1 ? "S" : "")}", Ui.Bad) : warnings > 0 ? ("READY · CHECK WARNINGS", Ui.Warn) : ("READY", Ui.Good);
+        string ready = Category == OperatingCategory.Specific ? "READY · SPECIFIC" : "READY · A3";
+        var (chip, cc) = Waypoints.Count == 0 ? ("EMPTY", Ui.Faint) : errors > 0 ? ($"{errors} ERROR{(errors > 1 ? "S" : "")}", Ui.Bad) : warnings > 0 ? (ready + " · WARNINGS", Ui.Warn) : (ready, Ui.Good);
         Ui.Chip(chip, x0 + SideW - 18 - Ui.Measure(chip, 12) - 14, y + 4, cc);
         y += 36;
 
@@ -750,6 +774,18 @@ internal sealed class MissionPlanner
                 if (hh != tg.HeightM) { PushUndo(); Targets[Targets.IndexOf(tg)] = tg with { HeightM = hh }; }
                 y += 30;
             }
+            if (tg.SubjectId is string sid)
+            {
+                // UAS.OPEN.050: the people filmed must be involved persons, informed of the risks and explicitly agreeing
+                var simSubject = host.Scene.Subjects.FirstOrDefault(s => s.Id == sid);
+                bool canBrief = simSubject?.Involved != false;
+                bool br = Ui.Toggle(new Rectangle(x, y, cw, 26), canBrief ? "Briefed and agreed to take part" : "Not part of the shoot: cannot be filmed", tg.Briefed && canBrief, canBrief, 13);
+                if (br != tg.Briefed && canBrief) { PushUndo(); Targets[Targets.IndexOf(tg)] = tg with { Briefed = br }; }
+                y += 30;
+                y += Ui.Wrapped(canBrief
+                    ? "Involved person (or the people in this vehicle): told the risks and explicitly agreed (UAS.OPEN.050). Filming them is personal data (GDPR)."
+                    : "This person is uninvolved (a passer-by). Keep away from them; never make them a target.", x, y, cw, 12, canBrief ? Ui.Faint : Ui.Bad) + 6;
+            }
             var used = Waypoints.Select((wpt, i) => (wpt, i)).Where(p => p.wpt.LookAt == tid).Select(p => (p.i + 1).ToString()).ToList();
             Ui.Text(used.Count > 0 ? $"filmed from waypoint {string.Join(", ", used)}" : "not used yet: pick it as Camera on a waypoint", x, y, 13, used.Count > 0 ? Ui.Fg : Ui.Warn);
             if (Ui.Button(new Rectangle(x + cw - 110, y - 4, 110, 26), "Delete", Ui.Style.Ghost, true, 13)) DeleteSelected();
@@ -770,7 +806,8 @@ internal sealed class MissionPlanner
             else Raylib.DrawRing(ic, 4, 6.5f, 0, 360, 20, Ui.Magenta);
             Ui.Text(Ui.Clip(t.Name ?? t.Id, 200, 13), x + 24, y + 3, 13, Ui.Fg);
             double sec = _app.RecordedS.GetValueOrDefault(t.Id);
-            Ui.Text(sec > 0 ? $"in frame {sec:F0} s" : t.SubjectId is null ? $"{t.HeightM:F0} m" : "tracked", x + cw - 96, y + 3, 12, sec > 0 ? Ui.Good : Ui.Faint);
+            Ui.Text(sec > 0 ? $"in frame {sec:F0} s" : t.SubjectId is null ? $"{t.HeightM:F0} m" : t.Briefed ? "tracked, briefed" : "NOT BRIEFED", x + cw - 110, y + 3, 12,
+                sec > 0 ? Ui.Good : t.SubjectId is not null && !t.Briefed ? Ui.Bad : Ui.Faint);
             y += 24;
         }
         if (Targets.Count > 5) { Ui.Text($"+{Targets.Count - 5} more", x, y, 12, Ui.Faint); y += 16; }
@@ -778,6 +815,19 @@ internal sealed class MissionPlanner
 
         // ---- checks ----
         Ui.SectionTitle("Pre-flight check", x, y, x + cw); y += 20;
+        Ui.Text("Category", x, y + 6, 14, Ui.Dim);
+        int cat = Ui.Segmented(new Rectangle(x + 90, y, cw - 90, 28), ["Open A3", "Specific (authorised)"], (int)Category, 13);
+        if (cat != (int)Category)
+        {
+            PushUndo();
+            Category = (OperatingCategory)cat;
+            Toast(Category == OperatingCategory.Specific
+                ? "Specific category: only with an ENAC operational authorisation or a declared standard scenario; the A3 distances are not checked"
+                : "Open A3: the route must keep 150 m from residential, commercial, industrial and recreational areas");
+        }
+        y += 34;
+        if (host.Scene.CategoryNote is string note)
+            y += Ui.Wrapped(note, x, y, cw, 12, Category == OperatingCategory.Specific ? Ui.Faint : Ui.Warn, Category == OperatingCategory.Specific ? 1 : 3) + 6;
         if (Waypoints.Count == 0) { Ui.Text("-", x, y, 13, Ui.Faint); y += 20; }
         else if (_issues.Count == 0)
         {
@@ -790,7 +840,7 @@ internal sealed class MissionPlanner
             int shown = 0;
             foreach (var i in _issues.OrderBy(i => i.Level))
             {
-                if (shown == 4 || y > h - 240) { Ui.Text($"+{_issues.Count - shown} more", x + 14, y, 12, Ui.Faint); y += 16; break; }
+                if (shown == 4 || (shown >= 2 && y > h - 240)) { Ui.Text($"+{_issues.Count - shown} more", x + 14, y, 12, Ui.Faint); y += 16; break; }
                 var c = i.Level == RouteIssueLevel.Error ? Ui.Bad : Ui.Warn;
                 Raylib.DrawCircle(x + 4, y + 8, 4, c);
                 y += Ui.Wrapped(i.Message, x + 14, y, cw - 14, 13, c, 2);

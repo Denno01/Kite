@@ -75,6 +75,10 @@ public sealed class WorldScene
     public List<(string Text, Vec2 At)> MapLabels { get; } = new();
     public MapImage? Image { get; set; }
     public List<Obstacle> Obstacles { get; } = new();
+    /// <summary>Residential, commercial, industrial and recreational areas (planning: the Open A3 150 m rule).</summary>
+    public List<LandUseArea> LandUse { get; } = new();
+    /// <summary>Which category the scene can realistically be flown in, shown in the menu and the planner (null = Open A3 is possible).</summary>
+    public string? CategoryNote { get; set; }
     public List<Road> Roads { get; } = new();
     public List<SimSubject> Subjects { get; } = new();
     public SiteConfig SuggestedSite { get; set; } = new();
@@ -146,6 +150,9 @@ public sealed class WorldScene
                 new Vec2(8 + rng.Next(6), 8 + rng.Next(8)), 0, 6 + rng.Next(8), rng.NextDouble()));
         }
         scene.Obstacles.Add(new Obstacle("church", ObstacleKind.Building, villageCentre + new Vec2(5, -5), new Vec2(12, 24), 0, 22, 0));
+        // the village is a residential area: A3 keeps 150 m from it (the no-fly zone below includes that buffer). The isolated
+        // farmhouse is not tagged as an area; it has its own keep-out zone, and the 1:1 rule protects the people there.
+        scene.LandUse.Add(new LandUseArea(LandUseKind.Residential, "village", Polygon2.Circle(villageCentre, 60, 16)));
 
         // --- tree rows -------------------------------------------------------------------------------------------
         for (int i = 0; i < 12; i++)

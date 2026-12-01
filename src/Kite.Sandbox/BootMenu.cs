@@ -109,6 +109,9 @@ internal sealed class BootMenu : IDisposable
             Ui.Outline(r, sel ? Ui.Accent : hover ? Ui.Faint : Ui.Line, sel ? 2.5f : 1.5f, 0.4f);
             int ty = (int)r.Y + thumbH + 14;
             Ui.Text(c.Env.Title, r.X + 18, ty, 22, Ui.Fg);
+            // which category the place can realistically be flown in (the Open A3 150 m rule, geographical zones)
+            Ui.Chip(c.Scene.CategoryNote is null ? "OPEN A3" : "SPECIFIC CATEGORY ONLY", (int)r.X + 18 + Ui.Measure(c.Env.Title, 22) + 14, ty + 4,
+                c.Scene.CategoryNote is null ? Ui.Good : Ui.Warn, 11);
             if (sel) Ui.Chip("SELECTED", (int)(r.X + cw - 100), ty + 4, Ui.Accent, 11);
             ty += 34;
             ty += Ui.Wrapped(c.Env.Description, (int)r.X + 18, ty, cw - 36, 14, Ui.Dim, 3) + 6;

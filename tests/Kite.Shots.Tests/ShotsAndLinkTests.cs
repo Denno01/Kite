@@ -593,3 +593,64 @@ public class CornerFittingTests
         Assert.True(flyBy.DistanceM < stops.DistanceM);
     }
 }
+
+public class ComplianceCheckTests
+{
+    private static readonly SiteConfig Site = new()
+    {
+        PilotPosition = Vec3.Zero,
+        Geofence = new Geofence { KeepIn = Polygon2.Rectangle(-500, -500, 500, 500) },
+    };
+
+    private static readonly LandUseArea Houses = new(LandUseKind.Residential, "houses", Polygon2.Rectangle(200, -20, 240, 20));
+
+    private static Waypoint[] Route(double north) => [new Waypoint { North = north, East = 0, HeightM = 30 }];
+
+    [Fact]
+    public void OpenA3_RouteWithin150mOfAResidentialArea_IsAnError()
+    {
+        var near = RoutePlanning.Check(Route(100), null, Site, OperationalLimits.Default, new Vec3(0, 0, -30), landUse: [Houses]);
+        Assert.Contains(near, i => i.Level == RouteIssueLevel.Error && i.Message.Contains("Open A3") && i.Message.Contains("100 m from residential area 'houses'"));
+        var far = RoutePlanning.Check(Route(40), null, Site, OperationalLimits.Default, new Vec3(0, 0, -30), landUse: [Houses]);
+        Assert.DoesNotContain(far, i => i.Message.Contains("Open A3"));
+    }
+
+    [Fact]
+    public void Specific_DoesNotApplyTheA3Distance()
+    {
+        var issues = RoutePlanning.Check(Route(100), null, Site, OperationalLimits.Default, new Vec3(0, 0, -30), landUse: [Houses], category: OperatingCategory.Specific);
+        Assert.DoesNotContain(issues, i => i.Message.Contains("Open A3"));
+    }
+
+    [Fact]
+    public void FilmingATrackedSubject_NeedsTheirAgreement()
+    {
+        var wp = new[] { new Waypoint { North = 40, HeightM = 30, LookAt = "jogger" } };
+        var notBriefed = new RecordTarget { Id = "jogger", SubjectId = "hiker" };
+        var issues = RoutePlanning.Check(wp, [notBriefed], Site, OperationalLimits.Default, new Vec3(0, 0, -30));
+        Assert.Contains(issues, i => i.Level == RouteIssueLevel.Error && i.Message.Contains("briefed"));
+        issues = RoutePlanning.Check(wp, [notBriefed with { Briefed = true }], Site, OperationalLimits.Default, new Vec3(0, 0, -30));
+        Assert.DoesNotContain(issues, i => i.Message.Contains("briefed"));
+        // fixed points (a building) need no agreement
+        var tower = new RecordTarget { Id = "jogger", North = 80, HeightM = 50 };
+        Assert.DoesNotContain(RoutePlanning.Check(wp, [tower], Site, OperationalLimits.Default, new Vec3(0, 0, -30)), i => i.Message.Contains("briefed"));
+    }
+
+    [Fact]
+    public void CategoryAndBriefed_RoundTripThroughJson()
+    {
+        var plan = new ShotPlan
+        {
+            Category = OperatingCategory.Specific,
+            Targets = [new RecordTarget { Id = "j", SubjectId = "hiker", Briefed = true }],
+            Segments = [new ShotSegment { Preset = ShotPreset.Route, Waypoints = [new Waypoint { North = 10, HeightM = 20, LookAt = "j" }] }],
+        };
+        string json = ShotPlanJson.Serialize(plan);
+        Assert.Contains("\"category\": \"specific\"", json);
+        Assert.Contains("\"briefed\": true", json);
+        var back = ShotPlanJson.Deserialize(json);
+        Assert.Equal(OperatingCategory.Specific, back.Category);
+        Assert.True(back.Targets![0].Briefed);
+        Assert.Equal(OperatingCategory.OpenA3, ShotPlanJson.Deserialize("{\"segments\":[{\"preset\":\"hold\"}]}").Category);
+    }
+}
