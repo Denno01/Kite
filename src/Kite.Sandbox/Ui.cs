@@ -103,10 +103,30 @@ internal static class Ui
     public static Color Mix(Color a, Color b, float t) => new(
         (byte)(a.R + (b.R - a.R) * t), (byte)(a.G + (b.G - a.G) * t), (byte)(a.B + (b.B - a.B) * t), (byte)(a.A + (b.A - a.A) * t));
 
+    /// <summary>
+    /// While set, widgets react to the mouse only inside this rectangle (logical coordinates): a scrolled panel clips
+    /// its drawing with a scissor, and this keeps widgets scrolled out of view from being clicked.
+    /// </summary>
+    public static Rectangle? ClipRect { get; set; }
+
     public static bool Hover(Rectangle r)
     {
         var m = Raylib.GetMousePosition();
+        if (ClipRect is Rectangle c && !(m.X >= c.X && m.X < c.X + c.Width && m.Y >= c.Y && m.Y < c.Y + c.Height)) return false;
         return m.X >= r.X && m.X < r.X + r.Width && m.Y >= r.Y && m.Y < r.Y + r.Height;
+    }
+
+    /// <summary>Starts clipping drawing and mouse input to <paramref name="r"/> (logical coordinates).</summary>
+    public static void BeginClip(Rectangle r)
+    {
+        ClipRect = r;
+        Raylib.BeginScissorMode((int)(r.X * Scale), (int)(r.Y * Scale), (int)System.Math.Ceiling(r.Width * Scale), (int)System.Math.Ceiling(r.Height * Scale));
+    }
+
+    public static void EndClip()
+    {
+        Raylib.EndScissorMode();
+        ClipRect = null;
     }
 
     public static bool Clicked(Rectangle r) => Hover(r) && Raylib.IsMouseButtonPressed(MouseButton.Left);

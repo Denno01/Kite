@@ -1,5 +1,6 @@
 {
   "name": "Milano CityLife mission",
+  "subjectId": "hiker",
   "segments": [
     {
       "preset": "route",
@@ -29,96 +30,143 @@
       "description": "map planner route",
       "waypoints": [
         {
-          "north": 101.5,
-          "east": -48.5,
+          "north": 163.8,
+          "east": -70.7,
+          "heightM": 30,
+          "speedMps": 12,
+          "holdS": 0,
+          "lookAt": "hiker",
+          "record": true
+        },
+        {
+          "north": 234.2,
+          "east": -22.5,
+          "heightM": 30,
+          "speedMps": 6,
+          "holdS": 0,
+          "lookAt": "shopping-district",
+          "record": true
+        },
+        {
+          "north": 186,
+          "east": 70.1,
+          "heightM": 115,
+          "speedMps": 6,
+          "holdS": 0,
+          "lookAt": "torre-generali",
+          "record": true
+        },
+        {
+          "north": 143.9,
+          "east": 146.6,
+          "heightM": 115,
+          "speedMps": 12,
+          "holdS": 5,
+          "lookAt": "torre-allianz",
+          "record": true
+        },
+        {
+          "north": 34.5,
+          "east": 178.8,
+          "heightM": 105,
+          "speedMps": 12,
+          "holdS": 0,
+          "lookAt": "torre-pwc",
+          "record": true
+        },
+        {
+          "north": 25.7,
+          "east": 172.8,
+          "heightM": 30,
+          "speedMps": 6,
+          "holdS": 0,
+          "record": true,
+          "camera": {
+            "bearingDeg": 210,
+            "pitchDeg": -10,
+            "sweepDeg": 45
+          }
+        },
+        {
+          "north": 17.7,
+          "east": 163.7,
+          "heightM": 30,
+          "speedMps": 6,
+          "holdS": 0,
+          "turnRadiusM": 0,
+          "record": true
+        },
+        {
+          "north": 14.6,
+          "east": 143.5,
           "heightM": 30,
           "speedMps": 6,
           "holdS": 0,
           "record": true
         },
         {
-          "north": 209.7,
-          "east": -38.4,
+          "north": 1,
+          "east": 29.8,
           "heightM": 30,
           "speedMps": 6,
           "holdS": 0,
           "record": true
         },
         {
-          "north": 220.1,
-          "east": 91.5,
-          "heightM": 30,
-          "speedMps": 6,
-          "holdS": 0,
-          "record": true
-        },
-        {
-          "north": 141.6,
-          "east": 192.7,
-          "heightM": 30,
-          "speedMps": 6,
-          "holdS": 0,
-          "record": true
-        },
-        {
-          "north": 132,
-          "east": 276.5,
-          "heightM": 30,
-          "speedMps": 6,
-          "holdS": 0,
-          "record": true
-        },
-        {
-          "north": 56.1,
-          "east": 314.4,
-          "heightM": 30,
-          "speedMps": 6,
-          "holdS": 0,
-          "record": true
-        },
-        {
-          "north": -18.9,
-          "east": 230.7,
-          "heightM": 30,
-          "speedMps": 6,
-          "holdS": 0,
-          "record": true
-        },
-        {
-          "north": 124.2,
-          "east": 145.2,
-          "heightM": 30,
-          "speedMps": 6,
-          "holdS": 0,
-          "record": true
-        },
-        {
-          "north": 189.2,
-          "east": 66.7,
-          "heightM": 30,
-          "speedMps": 6,
-          "holdS": 0,
-          "record": true
-        },
-        {
-          "north": 14.3,
-          "east": 51.4,
-          "heightM": 30,
-          "speedMps": 6,
-          "holdS": 0,
-          "record": true
-        },
-        {
-          "north": -0.1,
-          "east": 1.3,
-          "heightM": 30,
-          "speedMps": 6,
-          "holdS": 0,
+          "north": -0.3,
+          "east": 12.4,
+          "heightM": 115,
+          "speedMps": 12,
+          "holdS": 5,
           "record": true
         }
       ]
     }
   ],
-  "targets": [],
-  "endAction": "returnHome"
+  "targets": [
+    {
+      "id": "hiker",
+      "name": "jogger",
+      "subjectId": "hiker",
+      "briefed": true,
+      "north": 0,
+      "east": 0,
+      "heightM": 0
+    },
+    {
+      "id": "shopping-district",
+      "name": "CityLife Shopping District",
+      "briefed": false,
+      "north": 139.3,
+      "east": 13.5,
+      "heightM": 17
+    },
+    {
+      "id": "torre-pwc",
+      "name": "Torre PwC (Libeskind) 175 m",
+      "briefed": false,
+      "north": 57.4,
+      "east": 238.5,
+      "heightM": 140
+    },
+    {
+      "id": "torre-allianz",
+      "name": "Torre Allianz (Isozaki) 209 m",
+      "briefed": false,
+      "north": 215.9,
+      "east": 194.1,
+      "heightM": 140
+    },
+    {
+      "id": "torre-generali",
+      "name": "Torre Generali (Hadid) 177 m",
+      "briefed": false,
+      "north": 127.1,
+      "east": 87.7,
+      "heightM": 140
+    }
+  ],
+  "endAction": "hold",
+  "category": "specific",
+  "independentCamera": false
 }

@@ -51,6 +51,7 @@ internal sealed class MissionPlanner
     private string _checkKey = "";
     private bool _fitted;
     private int _listScroll;
+    private float _sideScroll;
     private Vec2? _hoverWorld;
     private string _toast = "";
     private double _toastUntil;
@@ -680,6 +681,15 @@ internal sealed class MissionPlanner
         Ui.Chip(chip, x0 + SideW - 18 - Ui.Measure(chip, 12) - 14, y + 4, cc);
         y += 36;
 
+        // everything between the header and the buttons at the bottom scrolls (mouse wheel) when it does not fit
+        int contentTop = y, contentBottom = h - 104 - 42;
+        // (the clip starts a little higher: the first row's toggle sits 6 px above its line)
+        var contentR = new Rectangle(x0, contentTop - 8, SideW, contentBottom - contentTop + 8);
+        float wheel = Raylib.GetMouseWheelMove();
+        bool wheelUsed = false;
+        Ui.BeginClip(contentR);
+        y = contentTop - (int)_sideScroll;
+
         // ---- route list ----
         Ui.SectionTitle($"Route · {Waypoints.Count} waypoint{(Waypoints.Count == 1 ? "" : "s")}", x, y, x + cw - 178);
         bool ind = Ui.Toggle(new Rectangle(x + cw - 170, y - 6, 170, 24), "Independent camera", IndependentCamera, true, 12);
@@ -693,7 +703,11 @@ internal sealed class MissionPlanner
         else
         {
             var listR = new Rectangle(x, y, cw, rows * rowH);
-            if (Ui.Hover(listR)) _listScroll = System.Math.Clamp(_listScroll - (int)Raylib.GetMouseWheelMove(), 0, System.Math.Max(0, Waypoints.Count - rows));
+            if (Ui.Hover(listR) && Waypoints.Count > rows && wheel != 0)
+            {
+                _listScroll = System.Math.Clamp(_listScroll - System.Math.Sign(wheel), 0, Waypoints.Count - rows);
+                wheelUsed = true;
+            }
             _listScroll = System.Math.Clamp(_listScroll, 0, System.Math.Max(0, Waypoints.Count - rows));
             var bad = _issues.Where(i => i.Level == RouteIssueLevel.Error).Select(i => i.Waypoint).ToHashSet();
             for (int k = 0; k < rows && k + _listScroll < Waypoints.Count; k++)
@@ -840,7 +854,7 @@ internal sealed class MissionPlanner
             int shown = 0;
             foreach (var i in _issues.OrderBy(i => i.Level))
             {
-                if (shown == 4 || (shown >= 2 && y > h - 240)) { Ui.Text($"+{_issues.Count - shown} more", x + 14, y, 12, Ui.Faint); y += 16; break; }
+                if (shown == 6) { Ui.Text($"+{_issues.Count - shown} more", x + 14, y, 12, Ui.Faint); y += 16; break; }
                 var c = i.Level == RouteIssueLevel.Error ? Ui.Bad : Ui.Warn;
                 Raylib.DrawCircle(x + 4, y + 8, 4, c);
                 y += Ui.Wrapped(i.Message, x + 14, y, cw - 14, 13, c, 2);
@@ -860,6 +874,24 @@ internal sealed class MissionPlanner
         Ui.Text("At the end", x, y + 6, 14, Ui.Dim);
         int end = Ui.Segmented(new Rectangle(x + 90, y, cw - 90, 28), ["Hold", "Return home", "Land"], (int)EndAction, 13);
         if (end != (int)EndAction) { PushUndo(); EndAction = (PlanEndAction)end; }
+        y += 40;
+
+        // ---- end of the scrolling part: clamp, wheel, scroll bar and a fade where more content is hidden ----
+        Ui.EndClip();
+        float contentH = y + _sideScroll - contentTop, viewH = contentBottom - contentTop;
+        float maxScroll = System.Math.Max(0, contentH - viewH);
+        if (!wheelUsed && wheel != 0 && Ui.Hover(contentR)) _sideScroll -= wheel * 48;
+        _sideScroll = System.Math.Clamp(_sideScroll, 0, maxScroll);
+        if (maxScroll > 0)
+        {
+            float barH = System.Math.Max(30, viewH * viewH / contentH);
+            float barY = contentTop + (viewH - barH) * (_sideScroll / maxScroll);
+            Raylib.DrawRectangleRounded(new Rectangle(x0 + SideW - 7, barY, 4, barH), 1, 4, Ui.A(Ui.Faint, 0.8f));
+            if (_sideScroll < maxScroll - 1)
+                Raylib.DrawRectangleGradientV(x0 + 1, contentBottom - 28, SideW - 10, 28, Ui.A(Ui.Panel, 0f), Ui.Panel);
+            if (_sideScroll > 1)
+                Raylib.DrawRectangleGradientV(x0 + 1, contentTop, SideW - 10, 20, Ui.Panel, Ui.A(Ui.Panel, 0f));
+        }
 
         // ---- actions (anchored to the bottom) ----
         int by = h - 104;
