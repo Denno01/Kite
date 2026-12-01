@@ -26,13 +26,15 @@ internal sealed class BootMenu : IDisposable
     public static readonly double[] WindSpeeds = [0, 5, 10, 20];
     private static readonly string[] WindLabels = ["Calm", "5 m/s", "10 m/s", "20 m/s storm"];
 
-    public BootMenu(SandboxApp app, string selectedId)
+    public BootMenu(SandboxApp app, string selectedId, float scale = 1)
     {
         _app = app;
+        // thumbnails rendered at the physical size they are shown at
+        float k = System.Math.Max(1, scale);
         foreach (var env in Environments.All)
         {
             var scene = env.Create();
-            _cards.Add(new Card(env, scene, RenderThumb(scene, 560, 400), Stats(scene)));
+            _cards.Add(new Card(env, scene, RenderThumb(scene, (int)(560 * k), (int)(400 * k)), Stats(scene)));
         }
         Selected = System.Math.Max(0, _cards.FindIndex(c => c.Env.Id == selectedId));
     }
@@ -93,7 +95,7 @@ internal sealed class BootMenu : IDisposable
         int optW = 360, top = 176;
         int cardsW = w - 2 * m - optW - 32;
         int n = _cards.Count;
-        int cw = System.Math.Min(560, (cardsW - (n - 1) * 24) / n);
+        int cw = System.Math.Min(760, (cardsW - (n - 1) * 24) / n);
         int thumbH = (int)System.Math.Min(cw * 400.0 / 560, h - top - 250);
         int ch = thumbH + 170;
         for (int i = 0; i < n; i++)

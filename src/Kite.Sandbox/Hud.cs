@@ -76,9 +76,10 @@ internal static class Hud
         int rx = w - 500, ry = 40;
         if (app.ShowPip)
         {
-            var tex = app.PipTexture.Texture;
+            var pip = app.PipTexture.Texture;
+            var tex = (Width: 480, Height: 270); // logical size; the texture itself is rendered at the physical size
             Raylib.DrawRectangle(rx - 4, ry - 4, tex.Width + 8, tex.Height + 44, Panel);
-            Raylib.DrawTextureRec(tex, new Rectangle(0, 0, tex.Width, -tex.Height), new Vector2(rx, ry), Color.White);
+            Raylib.DrawTexturePro(pip, new Rectangle(0, 0, pip.Width, -pip.Height), new Rectangle(rx, ry, tex.Width, tex.Height), Vector2.Zero, 0, Color.White);
             if (app.RecordingTarget is string rec)
             {
                 bool blink = ((int)(Raylib.GetTime() * 2) & 1) == 0;

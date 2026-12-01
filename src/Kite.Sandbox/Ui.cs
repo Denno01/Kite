@@ -20,6 +20,9 @@ internal static class Ui
     public static readonly Color Magenta = new(236, 92, 220, 255);
 
     private static Font _font;
+
+    /// <summary>Current UI scale (logical to physical pixels), for the few calls that work in physical pixels (scissor).</summary>
+    public static float Scale { get; set; } = 1;
     private static bool _custom;
     private static string? _active;
 
@@ -35,8 +38,12 @@ internal static class Ui
         var path = candidates.FirstOrDefault(File.Exists);
         if (path is null) { _font = Raylib.GetFontDefault(); return; }
         var cps = Enumerable.Range(32, 224).Concat([0x2192, 0x2190, 0x2022, 0x2013, 0x2014, 0x2026, 0x00B0]).ToArray();
-        _font = Raylib.LoadFontEx(path, 40, cps, cps.Length);
-        Raylib.SetTextureFilter(_font.Texture, TextureFilter.Bilinear);
+        // large glyphs + mipmaps: sharp at every UI scale, from 11 px labels to 54 px titles on a 1440p screen
+        _font = Raylib.LoadFontEx(path, 96, cps, cps.Length);
+        var tex = _font.Texture;
+        Raylib.GenTextureMipmaps(ref tex);
+        _font.Texture = tex;
+        Raylib.SetTextureFilter(_font.Texture, TextureFilter.Trilinear);
         _custom = true;
     }
 

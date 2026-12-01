@@ -119,7 +119,8 @@ internal static class MapRenderer
 
     public static void Begin(MapView v)
     {
-        Raylib.BeginScissorMode((int)v.Rect.X, (int)v.Rect.Y, (int)v.Rect.Width, (int)v.Rect.Height);
+        float s = Ui.Scale; // the scissor works in physical pixels
+        Raylib.BeginScissorMode((int)(v.Rect.X * s), (int)(v.Rect.Y * s), (int)(v.Rect.Width * s), (int)(v.Rect.Height * s));
         Rlgl.DisableBackfaceCulling();
     }
 

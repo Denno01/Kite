@@ -7,6 +7,8 @@ using Kite.Sandbox;
 //   dotnet run --project src/Kite.Sandbox -- --external-ai      let an external AI fly it over UDP 14550 -> 14551
 //   dotnet run --project src/Kite.Sandbox -- --env citylife     skip the boot menu (environments: default, citylife)
 //   dotnet run --project src/Kite.Sandbox -- --env citylife --mission example   load the example route and fly it
+//   dotnet run --project src/Kite.Sandbox -- --fullscreen       borderless at the monitor's resolution (Alt+Enter toggles)
+//   dotnet run --project src/Kite.Sandbox -- --size 3440x1440    exact window size; --ui-scale 1.6 fixes the UI scale (Ctrl+= / Ctrl+- live)
 //   options: --screen boot|flight|map  --seed N  --wind M/S  --key HEX  --screenshot file.png --at SECONDS --camera chase|orbit|pilot|topdown|gimbal  --auto-arm manual|hold|shot
 
 CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
@@ -30,6 +32,14 @@ for (int i = 0; i < args.Length; i++)
         case "--screen": opt = opt with { Screen = args[++i] }; break;
         case "--mission": opt = opt with { Mission = args[++i] }; break;
         case "--wind-tab": opt = opt with { WindTab = args[++i] }; break;
+        case "--size":
+        {
+            var parts = args[++i].ToLowerInvariant().Split('x');
+            opt = opt with { Size = (int.Parse(parts[0], CultureInfo.InvariantCulture), int.Parse(parts[1], CultureInfo.InvariantCulture)) };
+            break;
+        }
+        case "--fullscreen": opt = opt with { Fullscreen = true }; break;
+        case "--ui-scale": opt = opt with { UiScale = double.Parse(args[++i], CultureInfo.InvariantCulture) }; break;
         default:
             Console.Error.WriteLine($"unknown option {args[i]}");
             return 2;

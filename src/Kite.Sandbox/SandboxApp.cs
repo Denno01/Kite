@@ -32,6 +32,12 @@ public sealed record SandboxOptions
     public string? Mission { get; init; }
     /// <summary>Wind panel tab to show: horizontal or vertical.</summary>
     public string? WindTab { get; init; }
+    /// <summary>Window (or screenshot) size in pixels; null = 90 % of the monitor.</summary>
+    public (int W, int H)? Size { get; init; }
+    /// <summary>Start in borderless fullscreen at the monitor's resolution.</summary>
+    public bool Fullscreen { get; init; }
+    /// <summary>Fixed UI scale; 0 = automatic (window height / 900).</summary>
+    public double UiScale { get; init; }
 }
 
 internal enum CamMode { Chase, Orbit, Pilot, TopDown, Gimbal }
@@ -129,12 +135,19 @@ internal sealed class SandboxApp : IDisposable
     {
         bool shot = _opt.ScreenshotPath is not null;
         Raylib.SetConfigFlags(shot ? ConfigFlags.HiddenWindow : ConfigFlags.ResizableWindow | ConfigFlags.Msaa4xHint | ConfigFlags.VSyncHint);
-        Raylib.InitWindow(1600, 900, "Kite sandbox - fly-by-wire software-in-the-loop");
+        var (iw, ih) = _opt.Size ?? (1600, 900);
+        Raylib.InitWindow(iw, ih, "Kite sandbox - fly-by-wire software-in-the-loop");
+        if (!shot)
+        {
+            Raylib.SetWindowMinSize(960, 600);
+            if (_opt.Size is null) FitToMonitor(0.9);
+            if (_opt.Fullscreen) Raylib.ToggleBorderlessWindowed();
+        }
         Raylib.SetTargetFPS(60);
         Raylib.SetExitKey(KeyboardKey.Null);
         Ui.Load();
         if (_opt.WindTab == "vertical") Wind.Tab = 1;
-        _pipTex = Raylib.LoadRenderTexture(480, 270);
+        if (shot) UpdateUiScale(iw, ih); else UpdateUiScale(Raylib.GetScreenWidth(), Raylib.GetScreenHeight());
         bool skipBoot = _opt.ScenarioId is not null || _opt.Env is not null || _opt.ExternalAi || (shot && _opt.Screen != "boot");
         Reset();
         _sessionStarted = skipBoot;
@@ -152,11 +165,15 @@ internal sealed class SandboxApp : IDisposable
             {
                 double dt = System.Math.Min(Raylib.GetFrameTime(), 0.1);
                 Raylib.SetMouseCursor(MouseCursor.Default);
+                WindowKeys();
+                UpdateUiScale(Raylib.GetScreenWidth(), Raylib.GetScreenHeight());
                 if (_screen == AppScreen.Boot)
                 {
-                    _boot ??= new BootMenu(this, _envId) { Wind = _windIdx };
+                    BootMenuFor(_uiScale);
                     Raylib.BeginDrawing();
-                    var act = _boot.Frame(Raylib.GetScreenWidth(), Raylib.GetScreenHeight(), _sessionStarted);
+                    BeginUi();
+                    var act = _boot!.Frame(UiW, UiH, _sessionStarted);
+                    EndUi();
                     Raylib.EndDrawing();
                     if (act == BootMenu.Action.Quit) quit = true;
                     else if (act == BootMenu.Action.Resume) _screen = AppScreen.Flight;
@@ -169,7 +186,7 @@ internal sealed class SandboxApp : IDisposable
                 if (!_paused) Advance(dt * _timeScale);
                 if (_screen == AppScreen.Flight) RenderPip();
                 Raylib.BeginDrawing();
-                if (_screen == AppScreen.Map) Planner.Frame(Raylib.GetScreenWidth(), Raylib.GetScreenHeight());
+                if (_screen == AppScreen.Map) { BeginUi(); Planner.Frame(UiW, UiH); EndUi(); }
                 else DrawFrame();
                 Raylib.EndDrawing();
             }
@@ -182,6 +199,73 @@ internal sealed class SandboxApp : IDisposable
     }
 
     /// <summary>Planner of the current environment (one draft per environment, kept across resets).</summary>
+    // ---- resolution and UI scale -------------------------------------------------------------------------------------
+    // All 2D (HUD, map planner, boot menu) is laid out for a logical screen about 900 px high and drawn through a scale
+    // matrix, so text and lines are rendered at the native resolution, never stretched as a bitmap. The 3D view and the
+    // camera picture-in-picture render at full resolution.
+
+    private float _uiScale = 1, _uiUser = 1;
+    private int _physW = 1600, _physH = 900;
+    internal int UiW => (int)(_physW / _uiScale);
+    internal int UiH => (int)(_physH / _uiScale);
+    internal float UiScale => _uiScale;
+
+    private void FitToMonitor(double fraction)
+    {
+        int m = Raylib.GetCurrentMonitor();
+        int mw = Raylib.GetMonitorWidth(m), mh = Raylib.GetMonitorHeight(m);
+        if (mw <= 0 || mh <= 0) return;
+        int w = (int)(mw * fraction), h = (int)(mh * fraction);
+        var pos = Raylib.GetMonitorPosition(m);
+        Raylib.SetWindowSize(w, h);
+        Raylib.SetWindowPosition((int)pos.X + (mw - w) / 2, (int)pos.Y + (mh - h) / 2);
+    }
+
+    private void UpdateUiScale(int w, int h)
+    {
+        _physW = System.Math.Max(1, w);
+        _physH = System.Math.Max(1, h);
+        double auto = _opt.UiScale > 0 ? _opt.UiScale : System.Math.Clamp(_physH / 900.0, 1.0, 3.0);
+        float s = (float)(System.Math.Round(auto * _uiUser * 20) / 20);
+        s = System.Math.Clamp(s, 0.75f, 4f);
+        _uiScale = s;
+        Ui.Scale = s;
+        Raylib.SetMouseScale(1 / s, 1 / s);
+        // the camera picture-in-picture is 480 x 270 logical pixels: render it at the physical size it is shown at
+        int pw = (int)(480 * s), ph = (int)(270 * s);
+        if (_pipTex.Id == 0 || _pipTex.Texture.Width != pw || _pipTex.Texture.Height != ph)
+        {
+            if (_pipTex.Id != 0) Raylib.UnloadRenderTexture(_pipTex);
+            _pipTex = Raylib.LoadRenderTexture(pw, ph);
+            Raylib.SetTextureFilter(_pipTex.Texture, TextureFilter.Bilinear);
+        }
+    }
+
+    private void BeginUi() { Rlgl.PushMatrix(); Rlgl.Scalef(_uiScale, _uiScale, 1); }
+    private void EndUi() { Rlgl.DrawRenderBatchActive(); Rlgl.PopMatrix(); }
+
+    private float _bootScale;
+    private void BootMenuFor(float scale)
+    {
+        if (_boot is not null && System.Math.Abs(_bootScale - scale) < 0.01f) return;
+        int sel = _boot?.Selected ?? -1, wind = _boot?.Wind ?? _windIdx;
+        bool map = _boot?.StartInMap ?? false;
+        _boot?.Dispose();
+        _boot = new BootMenu(this, _envId, scale) { Wind = wind, StartInMap = map };
+        if (sel >= 0) _boot.Selected = sel;
+        _bootScale = scale;
+    }
+
+    /// <summary>Alt+Enter: borderless fullscreen. Ctrl+= / Ctrl+-: UI scale.</summary>
+    private void WindowKeys()
+    {
+        bool alt = Raylib.IsKeyDown(KeyboardKey.LeftAlt) || Raylib.IsKeyDown(KeyboardKey.RightAlt);
+        bool ctrl = Raylib.IsKeyDown(KeyboardKey.LeftControl) || Raylib.IsKeyDown(KeyboardKey.RightControl);
+        if (alt && Raylib.IsKeyPressed(KeyboardKey.Enter)) Raylib.ToggleBorderlessWindowed();
+        if (ctrl && (Raylib.IsKeyPressed(KeyboardKey.Equal) || Raylib.IsKeyPressed(KeyboardKey.KpAdd))) { _uiUser = System.Math.Min(2.5f, _uiUser * 1.1f); Banner($"UI scale {_uiScale * 1.1:0.00}"); }
+        if (ctrl && (Raylib.IsKeyPressed(KeyboardKey.Minus) || Raylib.IsKeyPressed(KeyboardKey.KpSubtract))) { _uiUser = System.Math.Max(0.5f, _uiUser / 1.1f); Banner($"UI scale {_uiScale / 1.1:0.00}"); }
+    }
+
     private MissionPlanner Planner => _planners.TryGetValue(_host.Scene.Id, out var p) ? p : (_planners[_host.Scene.Id] = new MissionPlanner(this, _host.Scene.Id));
 
     private void StartFromBoot()
@@ -308,14 +392,16 @@ internal sealed class SandboxApp : IDisposable
             // with an external AI the simulation must run in real time
             if (_bridge is not null) { double ahead = _host.Time - clock.Elapsed.TotalSeconds; if (ahead > 0) Thread.Sleep((int)(ahead * 1000)); }
         }
-        int w = 1600, h = 900;
+        var (w, h) = _opt.Size ?? (1600, 900);
+        UpdateUiScale(w, h);
+        if (_screen == AppScreen.Boot) BootMenuFor(_uiScale);
         var rt = Raylib.LoadRenderTexture(w, h);
         for (int i = 0; i < 3; i++)
         {
             RenderPip();
             Raylib.BeginTextureMode(rt);
-            if (_screen == AppScreen.Map) Planner.Frame(w, h);
-            else if (_screen == AppScreen.Boot) { _boot ??= new BootMenu(this, _envId) { Wind = _windIdx }; _boot.Frame(w, h, false); }
+            if (_screen == AppScreen.Map) { BeginUi(); Planner.Frame(UiW, UiH); EndUi(); }
+            else if (_screen == AppScreen.Boot) { BeginUi(); _boot!.Frame(UiW, UiH, false); EndUi(); }
             else DrawFrame(w, h);
             Raylib.EndTextureMode();
         }
@@ -498,7 +584,7 @@ internal sealed class SandboxApp : IDisposable
             if (P(KeyboardKey.One)) { pilot.ModeSwitch = RcModeSwitch.Manual; Banner("RC mode switch: MANUAL"); }
             if (P(KeyboardKey.Two)) { pilot.ModeSwitch = RcModeSwitch.Hold; Banner("RC mode switch: HOLD"); }
             if (P(KeyboardKey.Three)) { pilot.ModeSwitch = RcModeSwitch.Shot; Banner("RC mode switch: SHOT (AI authority enabled)"); }
-            if (P(KeyboardKey.Enter)) { pilot.ArmSwitch = !pilot.ArmSwitch; Banner("RC arm switch " + (pilot.ArmSwitch ? "ON" : "OFF")); }
+            if (P(KeyboardKey.Enter) && !Raylib.IsKeyDown(KeyboardKey.LeftAlt) && !Raylib.IsKeyDown(KeyboardKey.RightAlt)) { pilot.ArmSwitch = !pilot.ArmSwitch; Banner("RC arm switch " + (pilot.ArmSwitch ? "ON" : "OFF")); }
             if (P(KeyboardKey.K) && shift) { pilot.KillSwitch = !pilot.KillSwitch; Banner("RC KILL switch " + (pilot.KillSwitch ? "ON" : "OFF")); }
             if (P(KeyboardKey.R)) { pilot.ReturnSwitch = !pilot.ReturnSwitch; Banner("RC return switch " + (pilot.ReturnSwitch ? "ON" : "OFF")); }
             if (P(KeyboardKey.L)) { pilot.LowSpeed = !pilot.LowSpeed; Banner("RC low-speed switch " + (pilot.LowSpeed ? "ON" : "OFF")); }
@@ -568,7 +654,7 @@ internal sealed class SandboxApp : IDisposable
         // ---- orbit camera -------------------------------------------------------------------------------------------
         if (Raylib.IsMouseButtonDown(MouseButton.Right))
         {
-            var d = Raylib.GetMouseDelta();
+            var d = Raylib.GetMouseDelta() * _uiScale;
             _orbitYaw -= d.X * 0.005f;
             _orbitPitch = System.Math.Clamp(_orbitPitch + d.Y * 0.005f, 0.05f, 1.5f);
             if (_cam != CamMode.Orbit) _cam = CamMode.Orbit;
@@ -767,7 +853,9 @@ internal sealed class SandboxApp : IDisposable
         Raylib.BeginMode3D(MainCamera(w, h));
         DrawScene(_cam != CamMode.Gimbal);
         Raylib.EndMode3D();
-        Hud.Draw(this, w, h);
+        BeginUi();
+        Hud.Draw(this, UiW, UiH);
+        EndUi();
     }
 
     internal static Color ModeColor(FlightMode m) => m switch

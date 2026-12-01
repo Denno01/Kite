@@ -48,6 +48,8 @@ Then try:
 * **Ctrl+B** to hide the subject from the camera (trees, dust, glare): the drone keeps following the subject's last
   known direction and picks it up again when it reappears;
 * **F11**, or the **CLEAR WARNINGS & RESUME** button in the LAPTOP panel, after a failsafe has paused the shot;
+* **Ctrl+=** / **Ctrl+-** to make the whole interface bigger or smaller (it scales with the window height by default:
+  1.6x on a 1440 p screen), **Alt+Enter** for borderless fullscreen;
 * **Tab** (or **M**) for the full-screen **map planner**:
   * it shows the map and, separately, what the drone has in memory: operating area, no-fly zones (red, or orange when
     they only apply below a height) and the VLOS ring;
@@ -71,6 +73,8 @@ Other ways to run the sandbox:
 
 ```powershell
 dotnet run --project src/Kite.Sandbox -- --scenario S36           # watch a validation scenario in 3D
+dotnet run --project src/Kite.Sandbox -- --fullscreen            # borderless at the monitor's resolution (Alt+Enter toggles)
+dotnet run --project src/Kite.Sandbox -- --size 3440x1440         # exact window size; the UI scales with the height
 dotnet run --project src/Kite.Sandbox -- --env citylife           # skip the menu
 dotnet run --project src/Kite.Sandbox -- --env citylife --mission example   # load the example tour and fly it
 dotnet run --project src/Kite.Sandbox -- --scenario S50           # the CityLife tour as a validation scenario
