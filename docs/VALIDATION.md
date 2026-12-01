@@ -78,6 +78,7 @@ unexpected violation of these invariants.
 | MIS-02 | Independent camera: the nose follows the route (< 12°) while the gimbal holds a compass direction (< 10°); a 360° pan while hovering is tracked (RMS < 12°) | S51 |
 | FS-08 | Land in wind beyond the drone's capability (20 m/s, 5 m/s gusts) at a controlled sink rate (< 2.4 m/s), never stalling; operator forced landing that only the pilot can cancel | S38, S39 |
 | FS-09 | Return home climbs only as the cone above home requires: no climb 5 m from the pad at 8 m, a climb to 30 m from 150 m away | S55 |
+| FS-10 | Critical battery: the forced landing is announced >= 20 s ahead (estimate within 35 %); at critical the drone stops and counts down 10 s, then lands in place; the pilot can take over during the countdown and land elsewhere; the laptop cannot fly it away; at the 5 % reserve it lands by itself | S32, S56, S57 |
 | PRE-01 | Refuse to arm with an invalid operator registration string (EASA Opinion 06/2026 proposal) | S40 |
 
 Monte Carlo runs (S03, S04, S09, S30, S31) draw these per seed:

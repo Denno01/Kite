@@ -66,7 +66,13 @@ public sealed class FlightComputer : IFlightComputer
     public const double AbortLandingMinHeightM = 3.0;
 
     /// <summary>Failsafes that require the drone to come down or come home: while any is active a landing cannot be aborted.</summary>
-    private const FailsafeFlags RequiresLanding = FailsafeFlags.RcLinkLost | FailsafeFlags.BatteryLow | FailsafeFlags.BatteryCritical
+    // critical battery countdown (NaN = none), last-reserve landing, drain rate for the advance estimate
+    private double _critLandAt = double.NaN;
+    private bool _reserveHandled;
+    private double _drainRate = double.NaN, _drainRem = double.NaN, _drainT = double.NaN, _lastCountdownWarn = double.PositiveInfinity;
+    private double _batReserveSince = double.NaN;
+
+    private const FailsafeFlags RequiresLanding = FailsafeFlags.BatteryReserve | FailsafeFlags.RcLinkLost | FailsafeFlags.BatteryLow | FailsafeFlags.BatteryCritical
         | FailsafeFlags.GnssLost | FailsafeFlags.EstimatorFailure | FailsafeFlags.AttitudeUpset;
     private bool _linkLossReturnDone;
 
@@ -333,7 +339,8 @@ public sealed class FlightComputer : IFlightComputer
         _rateCtl.Reset();
         _idleArmedSince = t;
         _autoDisarmDelay = _cfg.AutoDisarmDelayS;
-        _batteryLowHandled = _batteryCriticalHandled = false;
+        _batteryLowHandled = _batteryCriticalHandled = _reserveHandled = false;
+        _critLandAt = double.NaN;
         SetMode(FlightMode.Idle, $"armed ({source})");
         Event(EventSeverity.Notice, "arming", $"ARMED by {source}");
         return true;
@@ -378,7 +385,7 @@ public sealed class FlightComputer : IFlightComputer
     private bool Airborne => !_landDet.Landed;
 
     /// <summary>Failsafes that forbid starting or resuming a shot while they are active.</summary>
-    private const FailsafeFlags BlockingShot = FailsafeFlags.RcLinkLost | FailsafeFlags.BatteryLow | FailsafeFlags.BatteryCritical
+    private const FailsafeFlags BlockingShot = FailsafeFlags.BatteryReserve | FailsafeFlags.RcLinkLost | FailsafeFlags.BatteryLow | FailsafeFlags.BatteryCritical
         | FailsafeFlags.GeofenceBreach | FailsafeFlags.PilotDistanceExceeded | FailsafeFlags.AltitudeCeilingBreach | FailsafeFlags.GnssLost
         | FailsafeFlags.EstimatorFailure | FailsafeFlags.PositionTrackingLost | FailsafeFlags.AttitudeUpset;
 
@@ -396,6 +403,9 @@ public sealed class FlightComputer : IFlightComputer
         _batCritSince = rem < _lim.BatteryCriticalFraction ? (double.IsNaN(_batCritSince) ? t : _batCritSince) : double.NaN;
         if (!double.IsNaN(_batLowSince) && t - _batLowSince > 2) fs |= FailsafeFlags.BatteryLow;
         if (!double.IsNaN(_batCritSince) && t - _batCritSince > 2) fs |= FailsafeFlags.BatteryCritical;
+        _batReserveSince = rem < _lim.BatteryReserveFraction ? (double.IsNaN(_batReserveSince) ? t : _batReserveSince) : double.NaN;
+        if (!double.IsNaN(_batReserveSince) && t - _batReserveSince > 2) fs |= FailsafeFlags.BatteryReserve;
+        UpdateDrainRate(t, rem);
 
         bool shaped = _shaperValid && _mode is FlightMode.Shot or FlightMode.Hold or FlightMode.ReturnHome;
         if (shaped && (_ref.Position - _s.Position).Length > _lim.TrackingLossDistance)
@@ -446,12 +456,28 @@ public sealed class FlightComputer : IFlightComputer
         }
 
         // 3. battery
-        if ((fs & FailsafeFlags.BatteryCritical) != 0 && !_batteryCriticalHandled)
+        if ((fs & FailsafeFlags.BatteryReserve) != 0 && !_reserveHandled)
+        {
+            // last reserve: no countdown, whatever happened before (the pilot can still override)
+            _reserveHandled = _batteryCriticalHandled = _batteryLowHandled = true;
+            _critLandAt = double.NaN;
+            if (Airborne && _mode is not (FlightMode.Land or FlightMode.EmergencyLand))
+                SetMode(FlightMode.EmergencyLand, "battery reserve reached: landing in place now", EventSeverity.Critical);
+        }
+        else if ((fs & FailsafeFlags.BatteryCritical) != 0 && !_batteryCriticalHandled)
         {
             _batteryCriticalHandled = true;
             _batteryLowHandled = true;
-            if (_mode is not (FlightMode.Land or FlightMode.EmergencyLand))
-                SetMode(FlightMode.EmergencyLand, "battery critical: landing now", EventSeverity.Critical);
+            if (Airborne && _mode is not (FlightMode.Land or FlightMode.EmergencyLand))
+            {
+                // a countdown only makes sense if the pilot can take over and the drone can hold its position
+                if (_lim.BatteryCriticalGraceS > 0 && _rcOk && hasPos)
+                {
+                    SetMode(FlightMode.Hold, $"battery critical: forced landing in {_lim.BatteryCriticalGraceS:F0} s; pilot, take over to land elsewhere", EventSeverity.Critical);
+                    _critLandAt = t + _lim.BatteryCriticalGraceS;
+                }
+                else SetMode(FlightMode.EmergencyLand, "battery critical: landing now", EventSeverity.Critical);
+            }
         }
         else if ((fs & FailsafeFlags.BatteryLow) != 0 && !_batteryLowHandled)
         {
@@ -459,6 +485,29 @@ public sealed class FlightComputer : IFlightComputer
             if (_mode is not (FlightMode.ReturnHome or FlightMode.Land or FlightMode.EmergencyLand) && hasPos)
                 SetMode(FlightMode.ReturnHome, "battery low: returning home", EventSeverity.Warning);
         }
+        if (!double.IsNaN(_critLandAt))
+        {
+            // the countdown ends early when the pilot takes over (Manual, return switch) or a landing starts
+            if (_mode != FlightMode.Hold)
+            {
+                if (_mode is FlightMode.Manual or FlightMode.ManualAltitude or FlightMode.ReturnHome)
+                    Event(EventSeverity.Warning, "failsafe", $"pilot took over the battery-critical landing ({_mode}); the drone lands by itself at {_lim.BatteryReserveFraction * 100:F0} %");
+                _critLandAt = double.NaN;
+            }
+            else if (t >= _critLandAt)
+            {
+                _critLandAt = double.NaN;
+                SetMode(FlightMode.EmergencyLand, "battery critical: countdown over, landing in place", EventSeverity.Critical);
+            }
+        }
+        if (ForcedLandingInS is double eta)
+        {
+            // one warning when the estimate crosses 60 s and one at 30 s (a single one if both are crossed at once)
+            if (double.IsNaN(_critLandAt) && new[] { 60.0, 30.0 }.Any(mark => eta <= mark && _lastCountdownWarn > mark))
+                Event(EventSeverity.Warning, "battery", $"forced landing in about {System.Math.Ceiling(eta / 5) * 5:F0} s: choose a landing spot");
+            _lastCountdownWarn = eta;
+        }
+        else _lastCountdownWarn = double.PositiveInfinity;
 
         // 4. laptop link
         if ((fs & FailsafeFlags.LaptopLinkLost) != 0)
@@ -896,6 +945,9 @@ public sealed class FlightComputer : IFlightComputer
         if (_mode == FlightMode.EmergencyLand && Airborne && cmd.Type is CommandType.Land or CommandType.ReturnHome or CommandType.Hold
                 or CommandType.StartShot or CommandType.ResumeShot or CommandType.TrafficAvoid)
             return Reject(src, seq, RejectReason.NotAuthorized, "forced landing in progress: only the pilot can take over", receivedAt);
+        // the critical-battery countdown: the laptop may land sooner, but not fly anywhere
+        if (!double.IsNaN(_critLandAt) && cmd.Type is CommandType.ReturnHome or CommandType.StartShot or CommandType.ResumeShot)
+            return Reject(src, seq, RejectReason.NotAuthorized, "battery critical: landing in place; only the pilot can take over", receivedAt);
 
         switch (cmd.Type)
         {
@@ -992,6 +1044,38 @@ public sealed class FlightComputer : IFlightComputer
         return Reject(src, seq, RejectReason.Malformed, "unknown command", receivedAt);
     }
 
+    /// <summary>Battery drain (fraction per second), low-pass filtered over about 10 s, while flying.</summary>
+    private void UpdateDrainRate(double t, double rem)
+    {
+        if (!Airborne || !double.IsFinite(rem)) { _drainRate = _drainRem = _drainT = double.NaN; return; }
+        if (double.IsNaN(_drainT)) { _drainT = t; _drainRem = rem; return; }
+        // a step in the gauge (recalibration, a pack swap in the simulator) is not drain: restart from the new level
+        if (System.Math.Abs(rem - _drainRem) > 0.01 && t - _drainT < 2.0) { _drainT = t; _drainRem = rem; return; }
+        if (t - _drainT < 1.0) return;
+        double r = (_drainRem - rem) / (t - _drainT);
+        _drainRate = double.IsNaN(_drainRate) ? r : _drainRate + 0.1 * (r - _drainRate);
+        _drainT = t; _drainRem = rem;
+    }
+
+    /// <summary>
+    /// Seconds until the battery forces a landing: the critical countdown while it runs, else an estimate from the drain
+    /// rate to the next battery landing (critical + countdown, or the last reserve after a pilot takeover), under 5 min.
+    /// </summary>
+    public double? ForcedLandingInS
+    {
+        get
+        {
+            if (!double.IsNaN(_critLandAt)) return System.Math.Max(0, _critLandAt - _time);
+            if (!Airborne || _mode is FlightMode.Land or FlightMode.EmergencyLand or FlightMode.Idle || _reserveHandled) return null;
+            if (!(_drainRate > 1e-6)) return null;
+            double rem = _battery.RemainingFraction;
+            double eta = _batteryCriticalHandled
+                ? (rem - _lim.BatteryReserveFraction) / _drainRate
+                : (rem - _lim.BatteryCriticalFraction) / _drainRate + 2 + _lim.BatteryCriticalGraceS;
+            return eta < 300 ? System.Math.Max(0, eta) : null;
+        }
+    }
+
     /// <summary>
     /// Why the current landing may not be called off from the laptop, or null if it may: only a landing the operator or
     /// the AI asked for, while no failsafe that requires it is active, and before touchdown.
@@ -1042,6 +1126,7 @@ public sealed class FlightComputer : IFlightComputer
             Gimbal = _gimbalState,
             BatteryVoltage = _battery.Voltage,
             BatteryRemaining = _battery.RemainingFraction,
+            ForcedLandingInS = ForcedLandingInS,
             LaptopLinkOk = _laptopOk,
             RcLinkOk = _rcOk,
             Failsafes = _fs,

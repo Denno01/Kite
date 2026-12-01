@@ -40,7 +40,7 @@ Specific-category authorisation.
 | Max speed 19 m/s (C1; also proposed for privately built A3 drones) | yes, absolute cap 18 m/s |
 | Low-speed mode, 3 m/s (C2) or 5 m/s (C5/STS-01) | yes, pilot switch, `LowSpeedLimit` |
 | Predictable loss-of-link behaviour | yes, for the laptop link, the RC link and both (scenarios S30, S31, S34) |
-| Low-battery warning with time to land | yes, battery low = return home, critical = land in place |
+| Low-battery warning with time to land | yes: the time until the battery forces a landing is estimated from the drain rate and shown to the pilot (warnings at 60 and 30 s); battery low = return home; critical = stop, 10 s countdown in which the pilot can take over and land elsewhere, then land in place; 5 % reserve = land in place |
 | Geo-awareness | partial: zones and fence are enforced; no zone-database loader or integrity check yet |
 | Remote ID broadcast (Part 6) | not implemented: fit a Part 6 direct-RID add-on module. The FBW already validates the operator registration string |
 | Flight termination independent of the flight controller (C5) | **not yet**: the kill switch is handled by the FBW. A real build needs an independent path (receiver channel to a separate cut-off and, for Specific operations, a parachute) |

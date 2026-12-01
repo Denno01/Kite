@@ -108,7 +108,8 @@ not in Shot mode the laptop should stop streaming objectives (they are only reje
 
 * `telemetry` (10 Hz): mode, armed, landed, position, velocity, attitude `[w,x,y,z]`, altitude, distances from home and
   pilot, gimbal, battery, link states, active failsafes, estimator health, reference and active target, last verdict,
-  pre-arm failures, status text, low-speed mode, current speed limit.
+  pre-arm failures, status text, low-speed mode, current speed limit, `forcedLandingInS` (seconds until the battery
+  forces a landing: the critical countdown, or an estimate from the drain rate when under 5 minutes).
 * `verdict` (one per objective or command):
   `{"time":..,"source":"ai","sequence":42,"kind":"modified","constraints":"altitudeCeiling, noFlyZone","reject":"none","detail":null}`
 * `event`: mode changes, failsafes, rejections (rate-limited): `{"time":..,"severity":"warning","category":"mode","message":".."}`

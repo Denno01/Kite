@@ -130,7 +130,8 @@ stateDiagram-v2
 | Objective stream stops | active objective TTL expired | brake to a hover, stay in Shot | yes |
 | RC link lost | receiver failsafe or no frames for 0.5 s | return home (emergency land without position); arming blocked | n/a |
 | Battery low | fuel gauge < 25 % | return home once | yes |
-| Battery critical | fuel gauge < 12 % | forced landing in place | yes |
+| Battery critical | fuel gauge < 12 % | stop and count down 10 s (`BatteryCriticalGraceS`; the laptop may land sooner but not fly away), then forced landing in place. No countdown without RC link or position. Telemetry `forcedLandingInS` announces it beforehand from the drain rate | yes: sticks, MANUAL or return switch during the countdown |
+| Battery reserve | fuel gauge < 5 % | forced landing in place at once, also after a pilot takeover | yes |
 | Operator forced landing | operator `forceLand` | forced landing in place, whatever the wind | yes (only the pilot) |
 | Operator aborts a landing | operator `abortLanding` before touchdown | hold, at least 3 m up; refused for failsafe, pilot and forced landings | n/a |
 | Landing stalled | normal landing has not descended 0.5 m in 6 s | forced landing in place | yes |

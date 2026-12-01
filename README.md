@@ -70,6 +70,9 @@ Then try:
   * the camera view shows **REC** and the map counts the seconds each target was in frame;
 * moving a stick or a switch during **FLY MISSION**'s automatic launch cancels it (the pilot always wins); if a
   pre-arm check keeps failing, the launch stops after 10 s and says why;
+* **Ctrl+5** sets the battery to 20 %: the drone returns home, and the battery line shows **LANDS IN … s** as the time
+  to the forced landing runs out. At critical (12 %) it stops and counts down 10 s: take over with the sticks, **1**
+  (MANUAL) or **R** to land somewhere better, or let it land in place. At 5 % it lands in place anyway;
 * **G**, or **LAND**: an ordinary landing; **G** again (**ABORT LANDING**) before touchdown stops it and holds, at least
   3 m up. A landing started by a failsafe (low battery, lost RC link...) cannot be aborted from the laptop;
 * **Shift+G**, or the red **FORCE LAND** button: the drone descends in place whatever the wind (try it with the wind

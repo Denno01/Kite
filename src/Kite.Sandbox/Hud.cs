@@ -32,6 +32,19 @@ internal static class Hud
         if (app.Bridge is { } br) sim += $"   external AI: rx {br.Received} rej {br.Rejected} tx {br.Sent}";
         T(sim, 10, 7, 16);
 
+        // critical battery: the countdown before the forced landing, and what the pilot can do about it
+        if (tel.Mode == FlightMode.Hold && (tel.Failsafes & FailsafeFlags.BatteryCritical) != 0 && tel.ForcedLandingInS is double cd)
+        {
+            string a = $"BATTERY CRITICAL - FORCED LANDING IN {cd:F0} s";
+            const string hint = "pilot: sticks, MANUAL (1) or return switch (R) to land somewhere else";
+            int bw = System.Math.Max(Ui.Measure(a, 24), Ui.Measure(hint, 15)) + 40;
+            var r = new Rectangle((w - bw) / 2f, 90, bw, 70);
+            bool blink = ((int)(Raylib.GetTime() * 2) & 1) == 0;
+            Raylib.DrawRectangleRec(r, new Color(blink ? 170 : 130, 30, 30, 235));
+            T(a, (int)(r.X + (bw - Ui.Measure(a, 24)) / 2), (int)r.Y + 10, 24, Color.White);
+            T(hint, (int)(r.X + (bw - Ui.Measure(hint, 15)) / 2), (int)r.Y + 44, 15, Color.White);
+        }
+
         // ---- flight panel ------------------------------------------------------------------------------------------
         int x = 10, y = 40, pw = 330;
         Raylib.DrawRectangle(x, y, pw, 330, Panel);
@@ -43,7 +56,8 @@ internal static class Hud
         Line("altitude AGL", $"{truth.AltitudeAgl:F1} m  (est {tel.AltitudeAgl:F1})");
         Line("ground speed", $"{truth.Velocity.HorizontalLength:F1} m/s  limit {tel.SpeedLimit:F0}{(tel.LowSpeedMode ? " LOW" : "")}", tel.LowSpeedMode ? Warn : null);
         Line("home / pilot", $"{tel.DistanceFromHome:F0} m / {tel.DistanceFromPilot:F0} m");
-        Line("battery", $"{tel.BatteryRemaining * 100:F0} %  {tel.BatteryVoltage:F1} V", tel.BatteryRemaining < 0.25 ? Bad : null);
+        Line("battery", $"{tel.BatteryRemaining * 100:F0} %  {tel.BatteryVoltage:F1} V" + (tel.ForcedLandingInS is double flIn ? $"  LANDS IN {flIn:F0} s" : ""),
+            tel.BatteryRemaining < 0.25 || tel.ForcedLandingInS is < 60 ? Bad : tel.ForcedLandingInS is not null ? Warn : null);
         Line("RC link", tel.RcLinkOk ? "OK" : "LOST", tel.RcLinkOk ? Good : Bad);
         Line("laptop link", tel.LaptopLinkOk ? "OK" : "LOST", tel.LaptopLinkOk ? Good : Bad);
         Line("GNSS / estimator", tel.Estimator.HorizontalPositionValid ? $"OK  err {(fbw.EstimatedState.Position - truth.Position).Length:F1} m" : "NO POSITION", tel.Estimator.HorizontalPositionValid ? Good : Bad);

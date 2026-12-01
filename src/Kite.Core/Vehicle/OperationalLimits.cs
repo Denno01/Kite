@@ -103,8 +103,16 @@ public sealed record OperationalLimits
     public double RcLinkTimeout { get; init; } = 0.5;
     /// <summary>Return home when the battery estimate falls below this fraction.</summary>
     public double BatteryLowFraction { get; init; } = 0.25;
-    /// <summary>Land immediately when the battery estimate falls below this fraction.</summary>
+    /// <summary>Forced landing when the battery estimate falls below this fraction (after <see cref="BatteryCriticalGraceS"/>).</summary>
     public double BatteryCriticalFraction { get; init; } = 0.12;
+    /// <summary>
+    /// At critical battery the drone first stops and holds for this long, counting down, so the pilot can take over
+    /// (sticks, MANUAL, return switch) and land somewhere better; then it lands in place. 0 = land at once. Only with
+    /// the RC link up and a position: otherwise there is nobody to take over and it lands at once.
+    /// </summary>
+    public double BatteryCriticalGraceS { get; init; } = 10.0;
+    /// <summary>Last reserve: below this fraction the drone lands in place at once, even after a pilot takeover (the pilot can still override).</summary>
+    public double BatteryReserveFraction { get; init; } = 0.05;
     /// <summary>If the vehicle stays farther than this from its reference for <see cref="TrackingLossTime"/>, it holds and alerts.</summary>
     public double TrackingLossDistance { get; init; } = 15.0;
     public double TrackingLossTime { get; init; } = 3.0;

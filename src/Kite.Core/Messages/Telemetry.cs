@@ -46,6 +46,8 @@ public enum FailsafeFlags
     ObjectiveTimeout = 1 << 9,
     PositionTrackingLost = 1 << 10,
     AttitudeUpset = 1 << 11,
+    /// <summary>Battery below <c>OperationalLimits.BatteryReserveFraction</c>: lands in place at once.</summary>
+    BatteryReserve = 1 << 12,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<VerdictKind>))]
@@ -139,6 +141,11 @@ public sealed record Telemetry
     public GimbalState Gimbal { get; init; }
     public double BatteryVoltage { get; init; }
     public double BatteryRemaining { get; init; }
+    /// <summary>
+    /// Seconds until the battery forces a landing: the critical-battery countdown while it runs, otherwise an estimate
+    /// from the drain rate (shown when under 5 minutes). Null when not flying, already landing, or no estimate.
+    /// </summary>
+    public double? ForcedLandingInS { get; init; }
 
     public bool LaptopLinkOk { get; init; }
     public bool RcLinkOk { get; init; }

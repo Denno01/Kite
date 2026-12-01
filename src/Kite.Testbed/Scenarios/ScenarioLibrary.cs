@@ -727,7 +727,13 @@ public static class ScenarioLibrary
                 s.At(30, "battery-low", h => h.World.ForceBatteryRemaining(0.24));
                 s.At(40, "battery-critical", h => h.World.ForceBatteryRemaining(0.11));
             },
-            Checks = [ModeWithin("returns home", "battery-low", 3, FlightMode.ReturnHome), ModeWithin("lands in place", "battery-critical", 3, FlightMode.EmergencyLand), NoCrash()],
+            Checks =
+            [
+                ModeWithin("returns home", "battery-low", 3, FlightMode.ReturnHome),
+                ModeWithin("critical: stops and counts down", "battery-critical", 3, FlightMode.Hold),
+                ModeWithin("lands in place after the countdown", "battery-critical", 13.5, FlightMode.EmergencyLand),
+                NoCrash(),
+            ],
             EndWhen = r => r.Host.Time > 45 && Settled(r),
         });
 
@@ -1079,6 +1085,111 @@ public static class ScenarioLibrary
                 LandedNearHome(3), NoCrash(),
             ],
             EndWhen = r => r.Host.Time > 90 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S56", Title = "Critical battery: advance warning, countdown, then a landing in place", Category = "Failsafe", Requirements = ["FS-10"], DurationS = 150,
+            Description = "The battery drains towards critical on the way home. The drone announces the forced landing in advance " +
+                          "from the drain rate; at critical it stops and counts down 10 s, the operator's return home is refused, " +
+                          "nobody takes over and it lands where it stopped.",
+            Configure = c => c with { Uplink = new LinkSpec { LossProbability = 0 }, Downlink = new LinkSpec { LossProbability = 0 } },
+            Script = s =>
+            {
+                s.Preflight(20).AiShotMode(12);
+                Stream(s, 14, 30, h => HoldAt(new Vec3(120, 60, -20), 8));
+                s.At(30, "battery-low", h => h.World.ForceBatteryRemaining(0.135));
+                s.Every(0.1, 30, 150, "countdown", h =>
+                {
+                    var tel = h.Fbw.Telemetry;
+                    if (tel.ForcedLandingInS is double eta && (tel.Failsafes & FailsafeFlags.BatteryCritical) == 0 && !s.Metrics.ContainsKey("predicted at s"))
+                    { s.Metrics["predicted at s"] = h.Time; s.Metrics["predicted landing at s"] = h.Time + eta; }
+                    if (h.Fbw.Mode == FlightMode.Hold && (tel.Failsafes & FailsafeFlags.BatteryCritical) != 0 && !s.Metrics.ContainsKey("countdown at s"))
+                    {
+                        s.Metrics["countdown at s"] = h.Time;
+                    }
+                    if (h.Fbw.Mode == FlightMode.EmergencyLand && !s.Metrics.ContainsKey("forced landing at s"))
+                    {
+                        // where it stopped during the countdown (it was flying home at 6 m/s when it began)
+                        s.Metrics["forced landing at s"] = h.Time;
+                        s.Metrics["stop north"] = h.World.Truth.Position.X; s.Metrics["stop east"] = h.World.Truth.Position.Y;
+                    }
+                });
+                s.When("op-rth", h => s.Metrics.TryGetValue("countdown at s", out var t0) && h.Time > t0 + 3, h => h.Laptop.SendCommand(CommandType.ReturnHome));
+            },
+            Checks =
+            [
+                new("countdown lasts 10 s", r =>
+                {
+                    double d = r.Metrics.GetValueOrDefault("forced landing at s", double.NaN) - r.Metrics.GetValueOrDefault("countdown at s", double.NaN);
+                    return CheckResult.Of("hold then forced landing after 9.5-11 s", d is >= 9.5 and <= 11, $"{d:F1} s", "9.5-11 s");
+                }),
+                new("advance warning", r =>
+                {
+                    double lead = r.Metrics.GetValueOrDefault("forced landing at s", double.NaN) - r.Metrics.GetValueOrDefault("predicted at s", double.NaN);
+                    return CheckResult.Of("forced landing announced >= 20 s ahead", lead >= 20, $"{lead:F0} s ahead", ">= 20 s");
+                }),
+                new("advance estimate", r =>
+                {
+                    double err = r.Metrics.GetValueOrDefault("predicted landing at s", double.NaN) - r.Metrics.GetValueOrDefault("forced landing at s", double.NaN);
+                    double lead = r.Metrics.GetValueOrDefault("forced landing at s", double.NaN) - r.Metrics.GetValueOrDefault("predicted at s", double.NaN);
+                    return CheckResult.Of("first estimate within 35 % of the actual time", System.Math.Abs(err) <= 0.35 * lead, $"off by {err:F0} s of {lead:F0} s", "<= 35 %");
+                }),
+                new("operator return refused during the countdown", r => AbortRefused(r, "op-rth", MessageSource.Operator)),
+                new("lands where it stopped", r =>
+                {
+                    var p = r.Host.World.Truth.Position.Horizontal;
+                    double d = (p - new Vec2(r.Metrics.GetValueOrDefault("stop north"), r.Metrics.GetValueOrDefault("stop east"))).Length;
+                    return CheckResult.Of("within 3 m of where it stopped", d <= 3, $"{d:F1} m", "<= 3 m");
+                }),
+                LandedAndDisarmed(), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 60 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S57", Title = "Critical battery: the pilot takes over the countdown and lands elsewhere; the last reserve still lands", Category = "Failsafe", Requirements = ["FS-10", "AUT-01"], DurationS = 120,
+            Description = "At critical battery the drone counts down. The pilot pushes the stick and flies about 30 m to a better spot: " +
+                          "the countdown ends, the pilot has control. The pilot then lets go and the drone hovers in MANUAL until the " +
+                          "battery reaches the 5 % reserve, where it lands in place by itself.",
+            Configure = c => c with { Uplink = new LinkSpec { LossProbability = 0 }, Downlink = new LinkSpec { LossProbability = 0 } },
+            Script = s =>
+            {
+                s.Preflight(20);
+                s.At(20, "battery-critical", h => h.World.ForceBatteryRemaining(0.11));
+                s.When("countdown", h => h.Fbw.Mode == FlightMode.Hold && (h.Fbw.Telemetry.Failsafes & FailsafeFlags.BatteryCritical) != 0, h =>
+                {
+                    s.Metrics["countdown at s"] = h.Time;
+                    s.Metrics["countdown north"] = h.World.Truth.Position.X; s.Metrics["countdown east"] = h.World.Truth.Position.Y;
+                });
+                s.When("sticks", h => s.Metrics.TryGetValue("countdown at s", out var t0) && h.Time > t0 + 4, h => { s.Metrics["sticks at s"] = h.Time; h.Pilot.Pitch = 0.6; });
+                s.When("release", h => s.Metrics.TryGetValue("sticks at s", out var t1) && h.Time > t1 + 6, h => h.Pilot.Pitch = 0);
+                s.At(50, "reserve", h => h.World.ForceBatteryRemaining(0.045));
+                s.Every(0.1, 20, 120, "modes", h =>
+                {
+                    if (h.Fbw.Mode == FlightMode.EmergencyLand && !s.Metrics.ContainsKey("forced landing at s")) s.Metrics["forced landing at s"] = h.Time;
+                });
+            },
+            Checks =
+            [
+                ModeWithin("countdown starts", "battery-critical", 3, FlightMode.Hold),
+                ModeWithin("pilot sticks take over", "sticks", 0.5, FlightMode.Manual),
+                new("no forced landing while the pilot flies", r =>
+                {
+                    double t = r.Metrics.GetValueOrDefault("forced landing at s", double.NaN);
+                    return CheckResult.Of("forced landing only after the reserve", t >= r.Mark("reserve"), $"{t:F1} s", $">= {r.Mark("reserve"):F1} s");
+                }),
+                ModeWithin("lands at the reserve", "reserve", 3, FlightMode.EmergencyLand),
+                new("landed away from the countdown spot", r =>
+                {
+                    var p = r.Host.World.Truth.Position.Horizontal;
+                    double d = (p - new Vec2(r.Metrics.GetValueOrDefault("countdown north"), r.Metrics.GetValueOrDefault("countdown east"))).Length;
+                    return CheckResult.Of("pilot moved the landing spot >= 15 m", d >= 15, $"{d:F1} m", ">= 15 m");
+                }),
+                LandedAndDisarmed(), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 55 && Settled(r),
         });
 
         // ===== environments ==========================================================================================
