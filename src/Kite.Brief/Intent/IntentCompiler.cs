@@ -437,9 +437,11 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                                 AngleDeg = (s.Side ?? "behind").ToLowerInvariant() switch { "right" => 90, "front" => 0, "left" => 270, _ => 180 },
                             },
                         },
+                        // the move's own length plus a few seconds at the end: "until done" never ends on a moving subject
                         "dolly" => new ShotSegment
                         {
-                            Preset = ShotPreset.Dolly, DurationS = s.DurationS ?? 0,
+                            Preset = ShotPreset.Dolly,
+                            DurationS = s.DurationS ?? System.Math.Round(System.Math.Abs(System.Math.Clamp(s.DistanceM ?? 40, 5, 150) - System.Math.Clamp(s.RadiusM ?? 12, 5, 150)) / Speed(s.SpeedMps, 2) + 5),
                             Parameters = new ShotParameters
                             {
                                 DollyStartDistanceM = System.Math.Clamp(s.DistanceM ?? 40, 5, 150), DollyEndDistanceM = System.Math.Clamp(s.RadiusM ?? 12, 5, 150),
@@ -583,6 +585,19 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
         return outp;
     }
 
+    /// <summary>Common names of the formats ("4K", "1080p", "Full HD", "3840×2160") as WIDTHxHEIGHT; anything else unchanged.</summary>
+    public static string? Resolution(string? r)
+    {
+        if (r is null) return null;
+        string t = r.Trim().ToLowerInvariant().Replace(" ", "").Replace('×', 'x').Replace('*', 'x');
+        return t switch
+        {
+            "4k" or "uhd" or "4kuhd" or "uhd4k" or "2160p" or "2160" => "3840x2160",
+            "1080p" or "1080" or "fullhd" or "fhd" or "hd1080" => "1920x1080",
+            _ => System.Text.RegularExpressions.Regex.IsMatch(t, @"^\d{3,4}x\d{3,4}$") ? t : r,
+        };
+    }
+
     /// <summary>The model's look as a camera setup; unknown words come back as problems.</summary>
     private static CameraSetup? ToSetup(IntentLook? l, int step, List<IntentProblem> problems)
     {
@@ -596,7 +611,7 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
         }
         var settings = new CameraSettings
         {
-            Resolution = l.Resolution, FrameRate = l.FrameRate, Profile = Parse<PictureProfile>(l.Profile, "profile"),
+            Resolution = Resolution(l.Resolution), FrameRate = l.FrameRate, Profile = Parse<PictureProfile>(l.Profile, "profile"),
             Exposure = Parse<ExposureMode>(l.Exposure, "exposure mode"), ShutterAngleDeg = l.ShutterAngleDeg, Aperture = l.Aperture,
             IsoMax = l.IsoMax, Nd = l.Nd, WhiteBalanceK = l.WhiteBalanceK, Focus = Parse<FocusMode>(l.Focus, "focus mode"), FocalLengthMm = l.FocalLengthMm,
         };

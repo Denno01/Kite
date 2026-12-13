@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
 using Kite.Brief;
+using Kite.Brief.Eval;
 using Kite.Brief.Intent;
 using Kite.Brief.Llm;
 using Kite.Brief.Map;
@@ -635,5 +636,236 @@ public class TransitHeightTests
             Assert.False(flight.Crashed, $"seed {seed}: {flight.CrashReason}");
             Assert.True(flight.Completed, $"seed {seed}: {flight.LastShotStatus}");
         }
+    }
+}
+
+public class EvalTests
+{
+    private static string Json(MissionIntent i) => IntentJson.Serialize(i);
+
+    private static string SuitePath()
+    {
+        var d = new DirectoryInfo(AppContext.BaseDirectory);
+        while (d is not null && !File.Exists(Path.Combine(d.FullName, "samples", "eval", "brief-suite.json"))) d = d.Parent;
+        return Path.Combine(d?.FullName ?? ".", "samples", "eval", "brief-suite.json");
+    }
+
+    private static readonly EvalCase OrbitThenFollow = new()
+    {
+        Id = "t",
+        Request = "Fai un giro attorno al boschetto a 40 metri, poi segui l'auto rossa da dietro per 30 secondi e torna a casa.",
+        Expect = new EvalExpect
+        {
+            Ready = true,
+            Steps = [new EvalStep { Action = "orbit", Place = "copse", HeightM = 40 }, new EvalStep { Action = "follow", Subject = "red-car", Side = "behind", DurationS = 30 }],
+            End = "returnHome",
+            OperatorChecks = ["red car"],
+        },
+    };
+
+    private static MissionIntent Good(double orbitHeight = 40) => new()
+    {
+        Summary = "Giro attorno al boschetto, poi seguo l'auto rossa da dietro e torno a casa.",
+        Steps = [new IntentStep { Action = "orbit", Place = "boschetto", HeightM = orbitHeight }, new IntentStep { Action = "follow", Subject = "red car", Side = "behind", DurationS = 30 }],
+        End = "returnHome",
+    };
+
+    // the last reply repeats (a model that does not change its answer when asked again)
+    private static Task<EvalCaseResult> Run(EvalCase c, params string[] replies) =>
+        EvalRunner.RunCaseAsync(c, new ScriptedLlmClient(replies.Length == 0 ? [] : [.. replies, replies[^1], replies[^1]]), Fixture.Context(Fixture.Default()));
+
+    [Fact]
+    public void TheSuite_Loads_AndEveryIdIsOnItsMap()
+    {
+        var suite = EvalSuite.Load(SuitePath());
+        Assert.True(suite.Cases.Length >= 10);
+        Assert.Equal(suite.Cases.Length, suite.Cases.Select(c => c.Id).Distinct().Count());
+        foreach (var c in suite.Cases)
+        {
+            var env = Environments.Find(c.Env);
+            Assert.True(env is not null, $"{c.Id}: environment {c.Env}");
+            var scene = env!.Create();
+            var map = Fixture.Map((scene, SimulationHost.DefaultFlightControl(scene).Site));
+            var e = c.Expect;
+            var ids = (e.Steps ?? []).Concat(e.Avoid ?? []).SelectMany(s => new[] { s.Place, s.Subject, s.LookAt, s.Road })
+                .Concat(e.Forbid ?? []).Concat(c.Briefed ?? []).OfType<string>().SelectMany(s => s.Split('|'));
+            foreach (var id in ids)
+                Assert.True(map.FindPlace(id)?.Id == id || map.FindSubject(id)?.Id == id || map.FindRoad(id)?.Id == id, $"{c.Id}: '{id}' is not a map id");
+            Assert.NotEmpty(c.Request);
+        }
+    }
+
+    [Fact]
+    public async Task APlanAsAsked_PassesEveryCheck_NamesResolvedToIds()
+    {
+        var r = await Run(OrbitThenFollow, Json(Good()));
+        Assert.True(r.Passed, string.Join("; ", r.Checks.Where(c => !c.Pass).Select(c => $"{c.Name}: {c.Detail}")));
+        Assert.Contains(r.Checks, c => c.Name == "summary in Italian");
+        Assert.True(r.FirstRoundOk);
+        Assert.Empty(r.Invented);
+    }
+
+    [Fact]
+    public async Task WrongNumbers_MissingSteps_AndOrder_AreNamed()
+    {
+        var r = await Run(OrbitThenFollow, Json(Good(orbitHeight: 70)));
+        var height = Assert.Single(r.Checks, c => c.Name == "step: orbit copse");
+        Assert.False(height.Pass);
+        Assert.Contains("height 70", height.Detail);
+        Assert.False(r.Passed);
+
+        var swapped = Good() with { Steps = [Good().Steps![1], Good().Steps![0]] };
+        var r2 = await Run(OrbitThenFollow, Json(swapped));
+        Assert.Contains(r2.Checks, c => !c.Pass && c.Detail!.StartsWith("out of order"));
+
+        var onlyOrbit = Good() with { Steps = [Good().Steps![0]] };
+        var r3 = await Run(OrbitThenFollow, Json(onlyOrbit));
+        Assert.Contains(r3.Checks, c => c.Name == "step: follow red-car" && !c.Pass && c.Detail!.StartsWith("missing"));
+        Assert.Contains(r3.Checks, c => c.Name == "operator check 'red car'" && !c.Pass);
+    }
+
+    [Fact]
+    public async Task EnglishSummary_ForAnItalianRequest_Fails()
+    {
+        var r = await Run(OrbitThenFollow, Json(Good() with { Summary = "Orbit the copse, then follow the red car from behind and return home." }));
+        Assert.Contains(r.Checks, c => c.Name == "summary in Italian" && !c.Pass);
+    }
+
+    [Fact]
+    public async Task InventedPlaces_AreCounted_EvenWhenTheModelFixesThem()
+    {
+        var bad = Good() with { Steps = [new IntentStep { Action = "orbit", Place = "castello", HeightM = 40 }, Good().Steps![1]] };
+        var r = await Run(OrbitThenFollow, Json(bad), Json(Good()));
+        Assert.True(r.Passed);
+        Assert.Equal(["castello"], r.Invented);
+        Assert.Equal(2, r.Rounds);
+        Assert.False(r.FirstRoundOk);
+    }
+
+    [Fact]
+    public async Task Forbid_Avoid_AndAsks()
+    {
+        var c = new EvalCase
+        {
+            Id = "walker", Request = "Riprendi il passante sulla stradina est.",
+            Expect = new EvalExpect { Forbid = ["walker"], Avoid = [new EvalStep { Action = "orbit", Place = "village-church|village" }] },
+        };
+        var looksAtWalker = new MissionIntent { Summary = "Riprendo il passante.", Steps = [new IntentStep { Action = "goto", Place = "east-lane", LookAt = "walker" }] };
+        var r = await Run(c, Json(looksAtWalker), Json(looksAtWalker), Json(looksAtWalker));
+        Assert.Contains(r.Checks, x => x.Name == "never films walker" && !x.Pass);
+        Assert.Contains(r.Checks, x => x.Name.StartsWith("no orbit") && x.Pass);
+
+        var orbitChurch = new MissionIntent { Summary = "Giro attorno alla chiesa.", Steps = [new IntentStep { Action = "orbit", Place = "chiesa", HeightM = 30 }] };
+        var r2 = await Run(c, Json(orbitChurch), Json(orbitChurch), Json(orbitChurch));
+        Assert.Contains(r2.Checks, x => x.Name.StartsWith("no orbit") && !x.Pass);
+
+        var ask = new EvalCase { Id = "ask", Request = "Vai là e fai una bella ripresa.", Expect = new EvalExpect { Asks = true } };
+        var r3 = await Run(ask, Json(new MissionIntent { Summary = "Non è chiaro dove andare e cosa riprendere.", Questions = ["Quale posto intendi?"], Steps = [] }));
+        Assert.True(r3.Passed, string.Join("; ", r3.Checks.Where(x => !x.Pass).Select(x => x.Name)));
+    }
+
+    [Fact]
+    public async Task Look_IsScoredAfterTheRequestCoverage_FormatNamesAccepted_AndTheReportSumsUp()
+    {
+        var c = new EvalCase
+        {
+            Id = "look", Request = "Follow the red car from the front for 20 seconds. 1080p at 60 fps, keep it sharp.",
+            Expect = new EvalExpect { Look = new IntentLook { Resolution = "1920x1080", FrameRate = 60, Focus = "subject", Profile = "log" } },
+        };
+        var intent = new MissionIntent { Summary = "Follow the red car from the front.", Look = new IntentLook { Resolution = "1080p" }, Steps = [new IntentStep { Action = "follow", Subject = "red-car", Side = "front", DurationS = 20 }] };
+        var r = await Run(c, Json(intent));
+        Assert.True(r.Checks.Single(x => x.Name == "look resolution = 1920x1080").Pass);
+        Assert.True(r.Checks.Single(x => x.Name == "look frameRate = 60").Pass);          // filled in from the request
+        Assert.True(r.Checks.Single(x => x.Name == "look focus = subject").Pass);
+        Assert.False(r.Checks.Single(x => x.Name == "look profile = log").Pass);
+        Assert.Equal(1, r.Rounds);                                                       // "1080p" is read as 1920x1080
+        Assert.Equal(2, r.FilledIn);
+
+        var report = new EvalReport { Model = "scripted", Cases = { r } };
+        Assert.StartsWith("0/1 cases", report.Totals());
+        Assert.Contains("look profile = log", report.ToMarkdown());
+        Assert.Contains("\"checks\"", report.ToJson());
+    }
+
+    [Fact]
+    public async Task ModelErrors_AreAFailedCase_NotACrash()
+    {
+        var r = await Run(OrbitThenFollow);                       // the scripted model has nothing to say
+        Assert.False(r.Passed);
+        Assert.NotNull(r.Error);
+    }
+
+    [Fact]
+    public async Task Flight_IsScoredWhenGiven()
+    {
+        var r = await EvalRunner.RunCaseAsync(OrbitThenFollow, new ScriptedLlmClient(Json(Good())), Fixture.Context(Fixture.Default()),
+            fly: _ => new EvalFlight { Completed = true, Landed = false, SafetyViolations = ["too close to the walker"] });
+        Assert.Contains(r.Checks, x => x.Name == "flight completed" && x.Pass);
+        Assert.Contains(r.Checks, x => x.Name == "flight safe" && !x.Pass);
+        Assert.Contains(r.Checks, x => x.Name == "landed" && !x.Pass);
+    }
+}
+
+public class RequestNumbersTests
+{
+    private static string Json(MissionIntent i) => IntentJson.Serialize(i);
+
+    [Theory]
+    [InlineData("Segui il jogger da destra per 30 secondi a 25 metri", 2)]
+    [InlineData("Follow the red car from the front for 20 seconds", 1)]
+    [InlineData("Percorri l'anello a 25 metri di quota a 6 metri al secondo, poi a 2 m/s", 1)]   // speeds are not heights
+    [InlineData("Fly towards the hiker, starting about 60 metres away", 0)]                     // a distance is not a height
+    [InlineData("Shoot each tower for at least 10 seconds", 1)]
+    public void NumbersOfTheRequest_ThatNoStepCarries_AreFound(string request, int expected)
+    {
+        var bare = new MissionIntent { Steps = [new IntentStep { Action = "follow", Subject = "hiker" }] };
+        Assert.Equal(expected, RequestCoverage.MissingNumbers(request, bare).Count);
+    }
+
+    [Fact]
+    public void NumbersInTheRightStep_AreNotReported_AtLeastMeansAtLeast()
+    {
+        var intent = new MissionIntent { Steps = [new IntentStep { Action = "follow", Subject = "hiker", HeightM = 25, DurationS = 30 }, new IntentStep { Action = "goto", Place = "x", HoldS = 15 }] };
+        Assert.Empty(RequestCoverage.MissingNumbers("Segui il jogger per 30 secondi a 25 metri, poi resta almeno 10 secondi", intent));
+    }
+
+    [Fact]
+    public async Task MissingNumbers_TheSoftwarePlacesTheObvious_AsksTheRestOnce_AndNeverBlocks()
+    {
+        // one duration, one follow without it: placed by the software, the model is not asked
+        var noDuration = Json(Fixture.Intent(new IntentStep { Action = "follow", Subject = "red-car", Side = "behind" }));
+        var llm = new ScriptedLlmClient(noDuration);
+        var r = await new BriefPipeline(llm, Fixture.Context(Fixture.Default())).RunAsync("Segui l'auto rossa da dietro per 20 secondi");
+        Assert.True(r.Ok);
+        Assert.Equal(1, r.Rounds);
+        Assert.Equal(20, r.Plan!.Segments[0].DurationS);
+        Assert.Contains(r.Notes, n => n.Contains("20 s taken as its duration"));
+
+        // two durations, two steps without them: which goes where is the model's to say
+        const string request = "Segui l'auto rossa da dietro per 20 secondi, poi resta fermo per 10 secondi";
+        var bare = Json(Fixture.Intent(new IntentStep { Action = "follow", Subject = "red-car", Side = "behind" }, new IntentStep { Action = "hold" }));
+        var fixedUp = Json(Fixture.Intent(new IntentStep { Action = "follow", Subject = "red-car", Side = "behind", DurationS = 20 }, new IntentStep { Action = "hold", DurationS = 10 }));
+        var llm2 = new ScriptedLlmClient(bare, fixedUp);
+        var r2 = await new BriefPipeline(llm2, Fixture.Context(Fixture.Default())).RunAsync(request);
+        Assert.True(r2.Ok);
+        Assert.Equal(2, r2.Rounds);
+        Assert.Contains("20 seconds", llm2.Requests[1][^1].Content);
+        Assert.Contains("10 seconds", llm2.Requests[1][^1].Content);
+
+        // a model that never adds them: asked once, then the plan stands with a note
+        var r3 = await new BriefPipeline(new ScriptedLlmClient(bare, bare, bare), Fixture.Context(Fixture.Default())).RunAsync(request);
+        Assert.True(r3.Ok);
+        Assert.Equal(2, r3.Rounds);
+        Assert.Contains(r3.Notes, n => n.StartsWith("not in the plan: 20 seconds"));
+    }
+
+    [Fact]
+    public void Dolly_WithoutADuration_EndsAfterItsMove()
+    {
+        var map = Fixture.Map(Fixture.Default());
+        var plan = new IntentCompiler(map, OperationalLimits.Default, Fixture.Default().Site)
+            .Compile(Fixture.Intent(new IntentStep { Action = "dolly", Subject = "hiker", DistanceM = 60, HeightM = 15, SpeedMps = 4 }), new Vec3(0, 0, -30)).Plan;
+        var dolly = plan.Segments.Single(s => s.Preset == ShotPreset.Dolly);
+        Assert.InRange(dolly.DurationS, 15, 25);                     // (60 - 12) m at 4 m/s, plus 5 s
     }
 }

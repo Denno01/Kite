@@ -118,8 +118,11 @@ temperature, seed, and optionally `server`, a bundled llama.cpp server (`LlamaSe
 What a 4B model gets wrong, and how the software deals with it:
 * **Camera details dropped:** filled from the request.
 * **Unrequested 50 mm focal lengths:** removed.
-* **A request's numbers sometimes ignored** ("a 80 metri" became the height in one run and was missed in another):
-  for the evaluation suite to measure.
+* **A request's numbers dropped** (a follow without its "per 30 secondi", a height missed), measured by the
+  evaluation suite: a single duration for a single timed step without one is placed by the software; any other height
+  or duration no step carries is sent back to the model once, and never blocks the plan (it stays as a note).
+* **"1080p" or "4K" in the look:** read as 1920x1080 and 3840x2160 (they used to cost a repair round).
+* **A dolly without a duration:** it lasts its move plus 5 s (it used to never end on a moving subject).
 * **The summary language:** fixed with an explicit hint.
 * **"Torna a casa" as six extra steps** (goto home at 5 m, pans): trailing home steps become the end action, and the
   prompt says so. The low hop across the field after the follow is what the transit height now prevents.
@@ -127,7 +130,55 @@ What a 4B model gets wrong, and how the software deals with it:
   a precise repair message.
 * **Plans longer than a battery** (slow orbits of every lawn): sent back with the time budget.
 
+## Evaluation suite
+
+[samples/eval/brief-suite.json](../samples/eval/brief-suite.json) holds written requests and what a good plan must
+contain: the steps (action, place or subject, and the numbers the request gave), the end action, the camera settings, the
+operator confirmations it must raise, what it must never do (film the passer-by, orbit a place in a no-fly zone), and
+whether the model should ask instead of planning. `kite-brief eval` runs every case through the real pipeline, model and
+software together, and scores it check by check:
+
+```powershell
+dotnet run --project src/Kite.BriefCli -- eval                              # the model in kite-llm.json, every case
+dotnet run --project src/Kite.BriefCli -- eval --fly                        # ...and fly every ready plan in the simulator
+dotnet run --project src/Kite.BriefCli -- eval --models google/gemma-4-e4b,qwen/qwen3-8b --runs 3   # compare, 3 seeds each
+dotnet run --project src/Kite.BriefCli -- eval --cases it-road-run,ask-when-unclear                 # some cases only
+```
+
+How a case is scored:
+* **Steps** are matched by action and target (map ids; the model's names and aliases are resolved first; a place is also
+  satisfied by a `lookAt`), in order unless `inOrder` is false, then by the numbers: heights within 10 % (at least 3 m),
+  durations within 20 % (5 s), speeds within 20 %, degrees within 15 %. A failed step says why: *missing*, *out of
+  order*, or *height 70 m, expected 40*.
+* **The summary** must be in the request's language.
+* **The camera look** is compared after the software filled in what the request stated: the question is what the
+  operator gets, not whether the model wrote it.
+* **With `--fly`**, every ready plan is flown (the operator having confirmed what it asked) and scored on completion,
+  safety violations and landing.
+
+Alongside the checks the report counts what costs time even when the end result is right: repair rounds, plans ready at
+the first answer, ids the model invented and later fixed, camera settings the software had to fill in, tokens and seconds.
+Each run writes `report.md`, `report.json` and one transcript per case to `logs/eval/<time>-<model>/` (not in git: the
+reports are local measurements; copy one into `docs/` when it matters).
+
+First scores (gemma-4-E4B on LM Studio, seed 7, ready plans flown):
+
+| Run | Cases | Checks | Ready | First round | What changed |
+|---|---|---|---|---|---|
+| baseline | 10/15 | 98/106 (92 %) | 80 % | 73 % | |
+| after the fixes | 12/15 | 102/106 (96 %) | 80 % | 60 % | durations placed or asked for, "1080p"/"4K" read, dolly duration, prompt rules for numbers and "panoramica" |
+
+What the first run found:
+* **A dolly that never ended** (no duration on a moving subject). Its flight then ran past 15 minutes and showed a heading
+  drift of the FBW's estimator on long flights (see [VALIDATION.md](VALIDATION.md), "Open issue").
+* **Durations dropped by the model** in three follow steps, even when the summary repeated them.
+* **"Panoramica completa" planned as an orbit.** Still the case after the prompt rule.
+* **Heights dropped** on a follow and a dolly. The model is asked once, but does not always add them.
+
+The first-round rate fell because the model is now asked about the numbers it dropped. The checks the plan passes went
+up. Two answers of the second run came back empty from the server; the runner counts them as failed cases ("model
+errors" in the totals) without stopping.
+
 ## Next
 
-* the evaluation suite: a set of requests scored automatically, to compare models and prompts;
 * packaging (bundled llama.cpp server and model).

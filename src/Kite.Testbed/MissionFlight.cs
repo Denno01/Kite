@@ -74,6 +74,15 @@ public static class MissionFlight
             return h.Laptop.Shot is null || h.World.Crashed;
         }, timeoutS);
         double shotTime = host.Time - t0;
+        if (!completed && laptop.Shot is not null && !host.World.Crashed)
+        {
+            // past the time limit the crew stops the plan and brings the drone home
+            progress?.Invoke($"time limit ({timeoutS:0} s): stopping the plan, returning home");
+            events.Add($"{host.Time:0.0} crew: time limit reached, plan stopped, return home commanded");
+            laptop.StopShot();
+            host.Advance(0.5);
+            laptop.SendCommand(CommandType.ReturnHome);
+        }
         progress?.Invoke("returning / landing");
         host.RunUntil(h => (!h.Fbw.Armed && h.World.OnGround) || h.World.Crashed, 240);
 

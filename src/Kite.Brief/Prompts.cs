@@ -31,6 +31,8 @@ public static class Prompts
             - One battery allows about 15 minutes of flying: keep the plan within that (cruise 5-8 m/s, orbits at 3-5 m/s).
             - Keep it short: at most 12 steps, each one a different move. Never repeat a step; one "orbit" already circles
               the whole place, one "alongRoad" already covers the whole run.
+            - Every number in the request goes into the step it belongs to: "a 25 metri" / "at 25 m" is that step's heightM,
+              "per 30 secondi" / "for 30 seconds" its durationS, "a 6 m/s" its speedMps. A follow without durationS is wrong.
             - If the request is unclear (which subject? which place?), put questions in "questions" and leave "steps" empty.
             - Do not decide consent or legal category: the operator confirms those.
             - "summary": one or two sentences saying what the drone will do, written in THE SAME LANGUAGE AS THE REQUEST
@@ -50,6 +52,7 @@ public static class Prompts
             - dolly: fly towards an involved subject: distanceM (start), radiusM (end distance), speedMps, heightM.
             - hold: hover durationS seconds where the drone is.
             - pan: hover and turn the camera: cameraBearingDeg (start), sweepDeg (360 = full turn), durationS.
+              "Panoramica" / "panning" / "pan" is this, never an orbit.
             - "end": returnHome (default), land, or hold. "Torna a casa" / "return home" IS this field: never add goto steps
               to home-pad at the end.
 

@@ -131,6 +131,22 @@ Most of the shake measured during tracking shots comes from noise in the AI's es
 gimbal. This is why the shot executor smooths the subject track (an alpha-beta filter) and the fly-by-wire shapes gimbal
 commands with a critically damped filter. The AI side should smooth its detections the same way.
 
+## Open issue: heading drift on long flights
+
+Found on 2026-12-13 by the brief evaluation suite (`kite-brief eval --fly`, [BRIEF.md](BRIEF.md)): a dolly on the
+hiker never ended and the flight ran for over 15 minutes, longer than any scenario of this suite.
+
+* With the default sensors (seed 7) the estimated heading drifts away from the true one after about 8 minutes, even
+  in a plain hover over the home pad: 8 degrees at 530 s, 45 at 1030 s, 65 at 1130 s.
+* With a large heading error the position loop pushes the wrong way. In Hold the drone accelerated away from its
+  hold point to 6 m/s. GeofenceBreach and PilotDistanceExceeded were raised but could not bring it back (the breach
+  handler's hold target is flown with the same wrong heading). It ended over 900 m from the pilot.
+* With `SensorSpec.Ideal` there is no drift. With only one sensor's errors switched on: gyro 13-28 degrees,
+  accelerometer 2-5 degrees, magnetometer and GNSS none. So the magnetometer heading correction does not hold the
+  yaw against gyro noise over long flights.
+* Not yet fixed. Next steps: a hover scenario of 20 minutes; a heading consistency check (heading vs GNSS course
+  when moving, mag vs gyro); and a reaction for a Hold that cannot hold its position.
+
 ## What this evidence does not cover
 
 Software-in-the-loop shows that the logic and the control laws behave as intended against a model. It does not show:

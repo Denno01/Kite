@@ -91,6 +91,8 @@ public sealed class BriefPipeline(ILlmClient llm, PlanningContext ctx)
         MissionIntent? intent = null;
         Checked? last = null;
         string? unreadable = null;
+        bool askedNumbers = false;
+        List<string> missingNumbers = [];
 
         for (int round = 0; round <= MaxRepairRounds; round++)
         {
@@ -114,8 +116,15 @@ public sealed class BriefPipeline(ILlmClient llm, PlanningContext ctx)
                 return new BriefResult { Intent = intent, Summary = intent.Summary, Questions = questions, Rounds = round + 1, Exchanges = exchanges, Elapsed = sw.Elapsed };
 
             last = Check(intent, request);
-            if (last.ForModel.Count == 0) break;
-            if (round < MaxRepairRounds) messages.Add(ChatMessage.User(Prompts.Repair(last.ForModel)));
+            // numbers of the request no step carries: asked once, and never a reason to refuse the plan
+            missingNumbers = RequestCoverage.MissingNumbers(request, RequestCoverage.Apply(request, intent, []));
+            var numbers = askedNumbers ? [] : missingNumbers;
+            if (last.ForModel.Count == 0 && numbers.Count == 0) break;
+            if (round < MaxRepairRounds)
+            {
+                messages.Add(ChatMessage.User(Prompts.Repair(last.ForModel.Concat(numbers))));
+                askedNumbers |= numbers.Count > 0;
+            }
         }
 
         if (intent is null || last is null)
@@ -129,7 +138,7 @@ public sealed class BriefPipeline(ILlmClient llm, PlanningContext ctx)
             Questions = intent.Questions ?? [],
             OperatorChecks = last.ForOperator,
             Problems = last.ForModel,
-            Notes = last.Notes,
+            Notes = last.Notes.Concat(missingNumbers.Select(m => "not in the plan: " + m.Split(", but")[0].Replace("the request says ", ""))).ToList(),
             Rounds = exchanges.Count,
             Exchanges = exchanges,
             Elapsed = sw.Elapsed,

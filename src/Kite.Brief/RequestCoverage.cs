@@ -79,8 +79,65 @@ public static class RequestCoverage
             steps = steps?.Select(s => s.Look?.FocalLengthMm is null ? s : s with { Look = s.Look with { FocalLengthMm = null } }).ToArray();
             if (stripped) notes.Add("a fixed focal length the request did not ask for was removed (the zoom stays free for the framing)");
         }
+        // one duration in the request and one timed step without any: that is where it goes (small models drop it)
+        var durations = DurationWords.Matches(request).Where(m => !m.Groups["least"].Success).Select(Number).Where(n => n > 0).Distinct().ToList();
+        if (durations.Count == 1 && steps is not null)
+        {
+            double n = durations[0];
+            var without = Enumerable.Range(0, steps.Length)
+                .Where(i => Timed.Contains(steps[i].Action.Trim().ToLowerInvariant()) && steps[i].DurationS is null && steps[i].HoldS is null).ToList();
+            bool used = steps.Any(s => (s.DurationS ?? s.HoldS) is double d && System.Math.Abs(d - n) <= System.Math.Max(1, 0.1 * n));
+            if (!used && without.Count == 1)
+            {
+                steps = steps.Select((s, i) => i == without[0] ? s with { DurationS = n } : s).ToArray();
+                notes.Add($"step {without[0] + 1} ({steps[without[0]].Action}): the request's {n.ToString("0.#", CultureInfo.InvariantCulture)} s taken as its duration");
+            }
+        }
+
         bool empty = look == new IntentLook();
         return intent with { Look = empty ? null : look, Steps = steps };
+    }
+
+    /// <summary>Actions whose length is a duration.</summary>
+    private static readonly HashSet<string> Timed = ["follow", "hold", "pan", "dolly"];
+    private static double Number(Match m) => double.Parse(m.Groups["n"].Value.Replace(',', '.'), CultureInfo.InvariantCulture);
+
+    private static readonly Regex DurationWords = new(
+        @"(?<least>almeno|at least|minimo)?\s*(?<![\d/.,])(?<n>\d+(?:[.,]\d+)?)\s*(?:secondi|secondo|seconds?|secs?|s)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex HeightWords = new(
+        @"\b(?:a|at|to|quota(?:\s+di)?|altezza(?:\s+di)?|height(?:\s+of)?|altitude(?:\s+of)?)\s+(?<n>\d+(?:[.,]\d+)?)\s*(?:m|metri|metres|meters)\b" +
+        @"(?!\s*(?:/|al\s+sec|per\s+sec|a\s+sec|da\b|dal|dalla|dallo|di\s+distanza|lontan|away|from|di\s+raggio|radius|wide|di\s+diametro|per\s+lato|sideways))" +
+        @"|(?<n>\d+(?:[.,]\d+)?)\s*(?:m|metri|metres|meters)\s+(?:di\s+quota|di\s+altezza|d'altezza|in\s+altezza|high|up|of\s+altitude)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Durations and heights the request states ("per 30 secondi", "a 25 metri") that no step of the plan carries: small
+    /// models drop them (a follow without its duration flies the default 30 s). Worded for a repair message, so the model
+    /// puts each number in the step it belongs to; the software cannot know which step that is.
+    /// </summary>
+    public static List<string> MissingNumbers(string request, MissionIntent intent)
+    {
+        var steps = intent.Steps ?? [];
+        var missing = new List<string>();
+        foreach (Match m in DurationWords.Matches(request))
+        {
+            double n = Number(m);
+            if (n <= 0) continue;
+            bool least = m.Groups["least"].Success;
+            bool there = steps.Any(s => (s.DurationS ?? s.HoldS) is double d && (least ? d >= n - 0.5 : System.Math.Abs(d - n) <= System.Math.Max(1, 0.1 * n)));
+            string text = $"the request says {(least ? "at least " : "")}{n.ToString("0.#", CultureInfo.InvariantCulture)} seconds (\"{m.Value.Trim()}\"), but no step has that durationS: put it in the step it belongs to";
+            if (!there && !missing.Contains(text)) missing.Add(text);
+        }
+        foreach (Match m in HeightWords.Matches(request))
+        {
+            double n = Number(m);
+            if (n < 2 || n > 500) continue;
+            bool there = steps.Any(s => s.HeightM is double h && System.Math.Abs(h - n) <= System.Math.Max(1.5, 0.05 * n));
+            string text = $"the request says {n.ToString("0.#", CultureInfo.InvariantCulture)} m (\"{m.Value.Trim()}\"), but no step has heightM {n.ToString("0.#", CultureInfo.InvariantCulture)}: put it in the step it belongs to";
+            if (!there && !missing.Contains(text)) missing.Add(text);
+        }
+        return missing;
     }
 
     /// <summary>The language to write the summary in, from common words: "Italian" or "English".</summary>

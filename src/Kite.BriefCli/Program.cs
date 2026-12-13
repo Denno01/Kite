@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Kite.Brief;
+using Kite.Brief.Eval;
 using Kite.Brief.Intent;
 using Kite.Brief.Llm;
 using Kite.Core.Vehicle;
@@ -14,6 +15,7 @@ using Kite.Testbed;
 //   kite-brief prompt --env default                        the full system prompt
 //   kite-brief plan   --env default --text "..." [--fly]   ask the model, check the plan, optionally fly it
 //   kite-brief fly    --env default --plan plan.json       fly a saved plan in the simulator
+//   kite-brief eval   [--suite FILE] [--models a,b] [--runs N] [--fly]   the evaluation suite (docs/BRIEF.md)
 //
 // Options: --config kite-llm.json (endpoint, model, temperature, seed, or a bundled llama.cpp server), --endpoint URL,
 // --model NAME, --category openA3|specific, --briefed red-car,hiker | --assume-briefed, --out plan.json,
@@ -161,10 +163,142 @@ switch (opts.Command)
             server?.Dispose();
         }
     }
+    case "eval":
+        return await RunEval(opts);
     default:
         Console.Error.WriteLine($"unknown command '{opts.Command}'");
         Console.WriteLine(Options.Usage);
         return 2;
+}
+
+// the evaluation suite: every case against one or more models, scored, with a report per model
+static async Task<int> RunEval(Options opts)
+{
+    var inv = CultureInfo.InvariantCulture;
+    string suitePath = opts.Get("suite") ?? Path.Combine("samples", "eval", "brief-suite.json");
+    if (!File.Exists(suitePath)) { Console.Error.WriteLine($"no suite at {suitePath} (use --suite FILE)"); return 2; }
+    var suite = EvalSuite.Load(suitePath);
+    var only = (opts.Get("cases") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    var cases = suite.Cases.Where(c => only.Count == 0 || only.Contains(c.Id)).ToArray();
+    if (cases.Length == 0) { Console.Error.WriteLine("no cases to run"); return 2; }
+    foreach (var c in cases.Where(c => Environments.Find(c.Env) is null)) { Console.Error.WriteLine($"case {c.Id}: unknown environment '{c.Env}'"); return 2; }
+
+    var cfg = LlmConfig.Load(opts.Get("config") ?? (File.Exists("kite-llm.json") ? "kite-llm.json" : null));
+    if (opts.Get("endpoint") is string ep) cfg = cfg with { Endpoint = ep };
+    var models = (opts.Get("models") ?? opts.Get("model") ?? cfg.Model).Split(',', StringSplitOptions.TrimEntries);
+    int runs = System.Math.Max(1, opts.Int("runs", 1));
+    bool fly = opts.Has("fly");
+
+    // one scene per environment for planning (read only); every flight gets a fresh one
+    var scenes = new Dictionary<string, (WorldScene Scene, Kite.FlightControl.FlightControlConfig Fcc)>(StringComparer.OrdinalIgnoreCase);
+    PlanningContext ContextFor(EvalCase c)
+    {
+        if (!scenes.TryGetValue(c.Env, out var s))
+        {
+            var sc = Environments.Find(c.Env)!.Create();
+            scenes[c.Env] = s = (sc, SimulationHost.DefaultFlightControl(sc));
+        }
+        return new PlanningContext
+        {
+            Scene = s.Scene, Site = s.Fcc.Site, Limits = s.Fcc.Limits, Camera = s.Fcc.Camera,
+            Category = (c.Category ?? "openA3").StartsWith("spec", StringComparison.OrdinalIgnoreCase) ? OperatingCategory.Specific : OperatingCategory.OpenA3,
+            BriefedSubjects = new HashSet<string>(c.Briefed ?? [], StringComparer.OrdinalIgnoreCase),
+        };
+    }
+
+    LlamaServerHost? server = null;
+    var reports = new List<EvalReport>();
+    try
+    {
+        if (cfg.Server is { } sc)
+        {
+            Console.WriteLine($"starting the bundled model server ({sc.ModelPath})...");
+            server = await LlamaServerHost.StartAsync(sc, AppContext.BaseDirectory);
+            cfg = cfg with { Endpoint = server.Endpoint };
+        }
+        foreach (string model in models)
+        {
+            var mcfg = cfg with { Model = model };
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", inv);
+            string safe = string.Concat((model.Length == 0 ? "loaded-model" : model).Select(ch => char.IsLetterOrDigit(ch) || ch is '-' or '.' ? ch : '-'));
+            string dir = opts.Get("out") is string o ? (models.Length > 1 ? Path.Combine(o, safe) : o) : Path.Combine("logs", "eval", $"{stamp}-{safe}");
+            Directory.CreateDirectory(Path.Combine(dir, "transcripts"));
+            var report = new EvalReport { Model = model.Length == 0 ? "(loaded model)" : model, Endpoint = mcfg.Endpoint, Suite = suitePath, StartedAt = DateTime.Now, Runs = runs, Flown = fly };
+            Console.WriteLine($"== {report.Model}: {cases.Length} case(s) x {runs} run(s){(fly ? ", flying ready plans" : "")} -> {dir}");
+
+            using (var probe = new OpenAiCompatibleClient(mcfg))
+                if (!await probe.IsReadyAsync())
+                {
+                    Console.Error.WriteLine($"no model server at {mcfg.Endpoint}. Start LM Studio's server (or Ollama) and load a model.");
+                    return 3;
+                }
+
+            foreach (var c in cases)
+                for (int run = 0; run < runs; run++)
+                {
+                    int seed = mcfg.Seed + run;
+                    using var client = new OpenAiCompatibleClient(mcfg with { Seed = seed });
+                    var ctx = ContextFor(c);
+                    Func<BriefResult, EvalFlight?>? flyIt = !fly ? null : r =>
+                    {
+                        // the operator has confirmed everything the plan asks: subjects briefed, the category it needs
+                        var plan = r.Plan! with { Targets = r.Plan!.Targets?.Select(t => t with { Briefed = true }).ToArray() };
+                        if (r.OperatorChecks.Any(x => x.Contains("Specific"))) plan = plan with { Category = OperatingCategory.Specific };
+                        var f = MissionFlight.Fly(Environments.Find(c.Env)!.Create(), plan, seed, timeoutS: System.Math.Max(900, 2 * r.EstimatedDurationS));
+                        return new EvalFlight
+                        {
+                            Completed = f.Completed, Landed = f.Landed, Crashed = f.Crashed, CrashReason = f.CrashReason,
+                            ShotDurationS = f.ShotDurationS, SafetyViolations = f.SafetyViolations,
+                        };
+                    };
+                    Console.Write($"  {c.Id}{(runs > 1 ? $" (seed {seed})" : "")} ... ");
+                    var res = await EvalRunner.RunCaseAsync(c, client, ctx, seed, opts.Int("rounds", 2), flyIt);
+                    report.Cases.Add(res);
+                    var failed = res.Checks.Where(x => !x.Pass).ToList();
+                    Console.WriteLine($"{(res.Passed ? "PASS" : "FAIL")} {res.ChecksPassed}/{res.Checks.Count}, {res.Rounds} round(s), {res.ElapsedS.ToString("0", inv)} s" +
+                                      (failed.Count == 0 ? "" : " | " + string.Join("; ", failed.Select(x => x.Detail is null ? x.Name : $"{x.Name}: {Clip(x.Detail, 80)}"))));
+                    WriteTranscript(Path.Combine(dir, "transcripts", $"{c.Id}-s{seed}.txt"), c, res);
+                }
+
+            File.WriteAllText(Path.Combine(dir, "report.json"), report.ToJson());
+            File.WriteAllText(Path.Combine(dir, "report.md"), report.ToMarkdown());
+            Console.WriteLine($"   {report.Totals()}");
+            Console.WriteLine($"   report: {Path.Combine(dir, "report.md")}");
+            reports.Add(report);
+        }
+    }
+    catch (Exception e) when (e is LlmException or HttpRequestException)
+    {
+        Console.Error.WriteLine("model error: " + e.Message);
+        return 3;
+    }
+    finally
+    {
+        server?.Dispose();
+    }
+
+    if (reports.Count > 1)
+    {
+        Console.WriteLine();
+        Console.WriteLine("model comparison:");
+        foreach (var r in reports.OrderByDescending(r => r.ChecksPassed))
+            Console.WriteLine($"  {r.Model,-32} {r.Totals()}");
+    }
+    return reports.All(r => r.CasesPassed == r.Cases.Count) ? 0 : 1;
+}
+
+static string Clip(string s, int n) => s.Length <= n ? s : s[..(n - 3)] + "...";
+
+static void WriteTranscript(string path, EvalCase c, EvalCaseResult res)
+{
+    var sb = new StringBuilder();
+    sb.AppendLine($"case {c.Id} [{c.Env}] seed {res.Seed}: {(res.Passed ? "PASS" : "FAIL")}").AppendLine(c.Request).AppendLine();
+    foreach (var x in res.Checks) sb.AppendLine($"{(x.Pass ? "ok  " : "FAIL")} {x.Name}{(x.Detail is null ? "" : ": " + x.Detail)}");
+    if (res.Error is not null) sb.AppendLine("error: " + res.Error);
+    foreach (var x in res.Result?.Exchanges ?? [])
+        sb.AppendLine().AppendLine($"===== round {x.Round} ({x.Elapsed.TotalSeconds:0.0} s, {x.PromptTokens} prompt / {x.CompletionTokens} completion tokens)")
+          .AppendLine("--- asked:").AppendLine(x.Round == 1 ? c.Request : x.Asked).AppendLine("--- reply:").AppendLine(x.Reply);
+    File.WriteAllText(path, sb.ToString());
 }
 
 static void PrintResult(BriefResult r)
@@ -243,6 +377,8 @@ sealed class Options
           kite-brief plan   --env default --text "..." [--fly]    ask the model, check the plan, optionally fly it
           kite-brief fly    --env default --plan plan.json        fly a saved plan in the simulator
           kite-brief check  --env default --plan plan.json        the map planner's pre-flight check of a saved plan
+          kite-brief eval   [--suite samples/eval/brief-suite.json] [--models a,b] [--runs N] [--fly] [--cases id,id]
+                                                                  score a model on the evaluation suite; report in logs/eval/
 
         options:
           --config FILE        model settings (default kite-llm.json if present): endpoint, model, temperature, seed,
