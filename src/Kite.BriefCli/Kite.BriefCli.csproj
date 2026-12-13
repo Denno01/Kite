@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Kite.BriefCli</RootNamespace>
+    <AssemblyName>kite-brief</AssemblyName>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Kite.Brief\Kite.Brief.csproj" />
+    <ProjectReference Include="..\Kite.Testbed\Kite.Testbed.csproj" />
+  </ItemGroup>
+</Project>

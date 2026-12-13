@@ -100,6 +100,20 @@ dotnet run --project src/Kite.Sandbox -- --external-ai            # let an exter
 python tools/python/kite_client.py --takeoff                     # ...for example this Python client
 ```
 
+## From a written brief (local model)
+
+`kite-brief` turns a request in Italian or English into a checked flight plan with a model running on this PC (LM
+Studio or Ollama, or a bundled llama.cpp server), and can fly it in the simulator:
+
+```powershell
+dotnet run --project src/Kite.BriefCli -- plan --env default --model google/gemma-4-e4b --assume-briefed --fly `
+    --text "Gira attorno al boschetto a 40 metri, poi segui l'auto rossa da destra per 30 secondi"
+```
+
+The model only names places and actions on the map. The software draws the route, keeps it clear of buildings and
+zones, fills in the camera details the request states, and leaves consent and the operating category to the operator.
+See [docs/BRIEF.md](docs/BRIEF.md).
+
 ## Layout
 
 | Path | Content |
@@ -108,6 +122,8 @@ python tools/python/kite_client.py --takeoff                     # ...for exampl
 | `src/Kite.FlightControl` | the fly-by-wire: estimator, position/attitude/rate control, allocation, gimbal, envelope protection, trajectory shaper, modes, failsafes |
 | `src/Kite.Link` | wire protocol (JSON + HMAC-SHA256) and UDP transport |
 | `src/Kite.Shots` | reference shot executor (Follow, Orbit, Dolly, Reveal, Hold) and ShotPlan JSON |
+| `src/Kite.Brief` | written request to flight plan with a local model: map brief, intent schema, compiler, checks and repair ([docs/BRIEF.md](docs/BRIEF.md)) |
+| `src/Kite.BriefCli` | `kite-brief`: map, prompt, plan (and fly in the simulator) from the command line |
 | `src/Kite.Simulation` | 6-DOF physics, motors, battery, wind, sensors, faults, world, subjects, tracker emulation, radio links |
 | `src/Kite.Testbed` | software-in-the-loop host, safety monitor, flight recorder, scenarios, report, UDP bridge |
 | `src/Kite.Validation` | command-line validation campaign |

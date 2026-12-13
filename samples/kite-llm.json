@@ -1,0 +1,18 @@
+{
+  // Settings for kite-brief (copy next to the program as kite-llm.json, or pass --config).
+
+  // LM Studio's server (Developer tab > Start server, or `lms server start`):
+  "endpoint": "http://127.0.0.1:1234",
+  "model": "google/gemma-4-e4b",
+  // Ollama instead: "endpoint": "http://127.0.0.1:11434", "model": "<name from `ollama list`>"
+
+  "temperature": 0.2,   // low: plans should be reproducible
+  "seed": 7,
+  "maxTokens": 2500,
+  "timeoutS": 180,
+  "stream": true,
+  "schemaMode": "jsonSchema"   // jsonSchema (answer constrained to the intent schema), jsonObject, or none
+
+  // Self-contained install: the program starts a bundled llama.cpp server itself (paths relative to the program).
+  // "server": { "executable": "llama/llama-server.exe", "modelPath": "models/model.gguf", "gpuLayers": 99, "contextSize": 8192 }
+}

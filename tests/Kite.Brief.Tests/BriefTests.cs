@@ -1,0 +1,575 @@
+using System.Net;
+using System.Text;
+using System.Text.Json.Nodes;
+using Kite.Brief;
+using Kite.Brief.Intent;
+using Kite.Brief.Llm;
+using Kite.Brief.Map;
+using Kite.Core.Math;
+using Kite.Core.Messages;
+using Kite.Core.Vehicle;
+using Kite.Shots;
+using Kite.Simulation;
+using Kite.Testbed;
+
+namespace Kite.Brief.Tests;
+
+internal static class Fixture
+{
+    public static (WorldScene Scene, SiteConfig Site) Default()
+    {
+        var scene = WorldScene.CreateDefault();
+        return (scene, SimulationHost.DefaultFlightControl(scene).Site);
+    }
+
+    public static (WorldScene Scene, SiteConfig Site) CityLife()
+    {
+        var scene = CityLifeScene.Create();
+        return (scene, SimulationHost.DefaultFlightControl(scene).Site);
+    }
+
+    public static MapKnowledge Map((WorldScene Scene, SiteConfig Site) s) => MapKnowledge.FromScene(s.Scene, s.Site, OperationalLimits.Default);
+
+    public static PlanningContext Context((WorldScene Scene, SiteConfig Site) s, params string[] briefed) =>
+        new() { Scene = s.Scene, Site = s.Site, BriefedSubjects = new HashSet<string>(briefed) };
+
+    public static MissionIntent Intent(params IntentStep[] steps) => new() { Summary = "test", Steps = steps };
+}
+
+public class MapKnowledgeTests
+{
+    [Fact]
+    public void BothScenes_HaveUniqueIds_AndFindPlacesByIdNameOrAlias()
+    {
+        foreach (var s in new[] { Fixture.Default(), Fixture.CityLife() })
+        {
+            var m = Fixture.Map(s);
+            var ids = m.Places.Select(p => p.Id).Concat(m.Roads.Select(r => r.Id)).ToList();
+            Assert.Equal(ids.Count, ids.Distinct().Count());
+            Assert.Equal("home-pad", m.FindPlace("home")!.Id);
+            Assert.Equal("home-pad", m.FindPlace("Home Pad")!.Id);
+        }
+        var city = Fixture.Map(Fixture.CityLife());
+        Assert.Equal("torre-generali", city.FindPlace("Torre Generali")!.Id);
+        Assert.True(city.FindPlace("torre-generali")!.IsBuilding);
+        Assert.Equal("jogging-loop", city.FindPlace("running path")!.Id);
+        Assert.Contains("torre-generali", city.Suggest("torre genrali"));
+    }
+
+    [Fact]
+    public void Describe_MarksWhoMayBeFilmed_AndTheZones()
+    {
+        var text = Fixture.Map(Fixture.Default()).Describe();
+        Assert.Contains("red-car: red car, car, part of the shoot", text);
+        Assert.Contains("walker: walker, person, NOT part of the shoot", text);
+        Assert.Contains("village church", text);
+        Assert.Contains("NO-FLY ZONES", text);
+        Assert.Contains("road-loop: road loop", text);
+    }
+}
+
+public class IntentTests
+{
+    [Fact]
+    public void Parse_ToleratesFencesAndText()
+    {
+        var i = IntentJson.Parse("Here is the plan:\n```json\n{\"summary\":\"x\",\"steps\":[{\"action\":\"goto\",\"place\":\"copse\",\"heightM\":\"35\"}]}\n```", out var err);
+        Assert.Null(err);
+        Assert.Equal(35, i!.Steps![0].HeightM);
+        Assert.Null(IntentJson.Parse("no json here", out err));
+        Assert.NotNull(err);
+    }
+
+    [Fact]
+    public void Schema_IsValidJson_WithTheActions()
+    {
+        var schema = IntentJson.Schema;
+        var actions = schema["properties"]!["steps"]!["items"]!["properties"]!["action"]!["enum"]!.AsArray().Select(a => a!.GetValue<string>()).ToList();
+        Assert.Contains("orbit", actions);
+        Assert.Contains("alongRoad", actions);
+    }
+}
+
+public class CompilerTests
+{
+    private static readonly (WorldScene Scene, SiteConfig Site) Field = Fixture.Default();
+    private static CompiledPlan Compile(params IntentStep[] steps) =>
+        new IntentCompiler(Fixture.Map(Field), OperationalLimits.Default).Compile(Fixture.Intent(steps), new Vec3(0, 0, -30));
+
+    [Fact]
+    public void Orbit_OfAPlace_IsACircleOfWaypointsLookingAtIt()
+    {
+        var c = Compile(new IntentStep { Action = "orbit", Place = "copse", HeightM = 40 });
+        Assert.Empty(c.Problems);
+        var wps = c.Plan.Segments.Single().Waypoints!;
+        Assert.True(wps.Length >= 13);
+        var copse = new Vec2(85, 82);
+        Assert.All(wps, w => Assert.InRange((new Vec2(w.North, w.East) - copse).Length, 49.9, 50.1));    // radius 25 + 25
+        Assert.All(wps, w => Assert.Equal("copse", w.LookAt));
+        Assert.Equal(40, wps[0].HeightM);
+    }
+
+    [Fact]
+    public void Goto_ABuilding_StopsShortOfIt()
+    {
+        var c = Compile(new IntentStep { Action = "goto", Place = "farmhouse", HeightM = 30 });
+        var w = c.Plan.Segments.Single().Waypoints!.Single();
+        var place = Fixture.Map(Field).FindPlace("farmhouse")!;
+        Assert.True((new Vec2(w.North, w.East) - place.At).Length >= place.RadiusM + IntentCompiler.BuildingStandoffM - 0.5);
+        Assert.Contains(c.Notes, n => n.Contains("building"));
+    }
+
+    [Fact]
+    public void AlongRoad_BetweenTwoPlaces_FollowsTheRoad()
+    {
+        var c = Compile(new IntentStep { Action = "alongRoad", Road = "road-loop", From = "loop-south-west-corner", To = "loop-north-west-corner" });
+        Assert.Empty(c.Problems);
+        var wps = c.Plan.Segments.Single().Waypoints!;
+        Assert.True(wps.Length >= 5);
+        // the west side of the loop runs along east 20 m
+        Assert.All(wps.Skip(1).SkipLast(1), w => Assert.InRange(w.East, 15, 35));
+        Assert.True(wps[^1].North > wps[0].North + 120);
+    }
+
+    [Fact]
+    public void Follow_IsAPresetOnTheSubject()
+    {
+        var c = Compile(new IntentStep { Action = "follow", Subject = "red-car", Side = "right", DurationS = 20 });
+        var seg = c.Plan.Segments.Single();
+        Assert.Equal(ShotPreset.Follow, seg.Preset);
+        Assert.Equal(90, seg.Parameters.AngleDeg);
+        Assert.Equal(20, seg.DurationS);
+        Assert.Equal("red-car", c.Plan.SubjectId);
+    }
+
+    [Fact]
+    public void Mistakes_ComeBackAsProblems_AndLimitsAreApplied()
+    {
+        var c = Compile(
+            new IntentStep { Action = "goto", Place = "castello" },
+            new IntentStep { Action = "goto", Place = "copse", HeightM = 300, LookAt = "walker" },
+            new IntentStep { Action = "fly-sideways" });
+        Assert.Contains(c.Problems, p => p.Step == 0 && p.Message.Contains("unknown place 'castello'") && p.Message.Contains("did you mean"));
+        Assert.Equal("village-church", Fixture.Map(Field).FindPlace("chiesa")!.Id);         // Italian names resolve
+        Assert.Equal("road-loop", Fixture.Map(Field).FindRoad("anello")!.Id);
+        Assert.Contains(c.Problems, p => p.Step == 1 && p.Message.Contains("not part of the shoot"));
+        Assert.Contains(c.Problems, p => p.Step == 2 && p.Message.Contains("unknown action"));
+        Assert.Contains(c.Notes, n => n.Contains("clamped"));
+        Assert.True(c.Plan.Segments.Single().Waypoints!.Single().HeightM <= 115);
+    }
+
+    [Fact]
+    public void Look_BecomesTheCameraSetup()
+    {
+        var intent = Fixture.Intent(new IntentStep { Action = "follow", Subject = "red-car" }) with
+        {
+            Look = new IntentLook { Resolution = "3840x2160", Profile = "log", ShutterAngleDeg = 180, Focus = "subject", SubjectX = 0.33 },
+        };
+        var c = new IntentCompiler(Fixture.Map(Field), OperationalLimits.Default).Compile(intent, new Vec3(0, 0, -30));
+        Assert.Equal(Kite.Core.Camera.PictureProfile.Log, c.Plan.CameraSetup!.Settings!.Profile);
+        Assert.Equal(Kite.Core.Camera.FocusMode.Subject, c.Plan.CameraSetup.Settings.Focus);
+        Assert.Equal(0.33, c.Plan.CameraSetup.Framing!.SubjectX);
+    }
+}
+
+public class PipelineTests
+{
+    private static string Json(MissionIntent i) => IntentJson.Serialize(i);
+
+    [Fact]
+    public async Task ModelMistake_IsSentBack_AndTheFixedPlanIsAccepted()
+    {
+        var bad = Json(Fixture.Intent(new IntentStep { Action = "orbit", Place = "castello", HeightM = 40 }));
+        var good = Json(Fixture.Intent(new IntentStep { Action = "orbit", Place = "copse", HeightM = 40 }));
+        var llm = new ScriptedLlmClient(bad, good);
+        var r = await new BriefPipeline(llm, Fixture.Context(Fixture.Default())).RunAsync("gira attorno alla chiesa");
+        Assert.True(r.Ok, string.Join("; ", r.Problems));
+        Assert.Equal(2, r.Rounds);
+        Assert.Contains("unknown place 'castello'", llm.Requests[1][^1].Content);
+        Assert.NotNull(r.Plan);
+    }
+
+    [Fact]
+    public async Task UnreadableAnswer_IsAskedAgain()
+    {
+        var llm = new ScriptedLlmClient("I would fly around the copse.", Json(Fixture.Intent(new IntentStep { Action = "goto", Place = "copse" })));
+        var r = await new BriefPipeline(llm, Fixture.Context(Fixture.Default())).RunAsync("vai al boschetto");
+        Assert.True(r.Ok);
+        Assert.Contains("could not be read", llm.Requests[1][^1].Content);
+    }
+
+    [Fact]
+    public async Task Questions_AreReturnedToTheOperator()
+    {
+        var llm = new ScriptedLlmClient(Json(new MissionIntent { Summary = "?", Questions = ["Which car?"], Steps = [] }));
+        var r = await new BriefPipeline(llm, Fixture.Context(Fixture.Default())).RunAsync("film the car");
+        Assert.Equal(["Which car?"], r.Questions);
+        Assert.Null(r.Plan);
+    }
+
+    [Fact]
+    public async Task Consent_IsForTheOperator_NotTheModel()
+    {
+        var json = Json(Fixture.Intent(new IntentStep { Action = "follow", Subject = "red-car", DurationS = 20 }));
+        var llm = new ScriptedLlmClient(json);
+        var r = await new BriefPipeline(llm, Fixture.Context(Fixture.Default())).RunAsync("segui l'auto rossa");
+        Assert.True(r.Ok);
+        Assert.Single(llm.Requests);                                       // nothing sent back to the model
+        Assert.Contains(r.OperatorChecks, c => c.Contains("red car") && c.Contains("briefed"));
+        // once the operator confirms, the check is gone and the target is marked
+        var r2 = await new BriefPipeline(new ScriptedLlmClient(json), Fixture.Context(Fixture.Default(), "red-car")).RunAsync("segui l'auto rossa");
+        Assert.Empty(r2.OperatorChecks);
+    }
+
+    [Fact]
+    public async Task RestrictedSite_IsTheOperatorsDecision()
+    {
+        var llm = new ScriptedLlmClient(Json(Fixture.Intent(new IntentStep { Action = "goto", Place = "west-lawn", HeightM = 30 })));
+        var r = await new BriefPipeline(llm, Fixture.Context(Fixture.CityLife())).RunAsync("vola sul prato ovest");
+        Assert.True(r.Ok, string.Join("; ", r.Problems));
+        Assert.Contains(r.OperatorChecks, c => c.Contains("Specific category"));
+        Assert.Single(llm.Requests);
+    }
+
+    [Fact]
+    public async Task NoFlyZone_IsSentBackToTheModel()
+    {
+        var into = Json(Fixture.Intent(new IntentStep { Action = "goto", Place = "village", HeightM = 30 }));
+        var fixedPlan = Json(Fixture.Intent(new IntentStep { Action = "goto", Place = "south-meadow", HeightM = 30 }));
+        var llm = new ScriptedLlmClient(into, fixedPlan);
+        var r = await new BriefPipeline(llm, Fixture.Context(Fixture.Default())).RunAsync("vai al villaggio");
+        Assert.True(r.Ok);
+        Assert.Contains("no-fly zone", llm.Requests[1][^1].Content);
+    }
+
+    [Fact]
+    public void SystemPrompt_ContainsTheRulesTheActionsAndTheMap()
+    {
+        var p = new BriefPipeline(new ScriptedLlmClient(), Fixture.Context(Fixture.CityLife())).SystemPrompt;
+        Assert.Contains("ACTIONS", p);
+        Assert.Contains("alongRoad", p);
+        Assert.Contains("torre-generali", p);
+        Assert.Contains("zoom", p);
+    }
+}
+
+public class ClientTests
+{
+    private sealed class Stub(Func<HttpRequestMessage, string, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        public string? LastBody;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            LastBody = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
+            return respond(request, LastBody ?? "");
+        }
+    }
+
+    [Fact]
+    public async Task Request_AsksForSchemaConstrainedJson_AndReadsTheAnswer()
+    {
+        var stub = new Stub((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("{\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"{\\\"summary\\\":\\\"ok\\\"}\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"),
+        });
+        using var c = new OpenAiCompatibleClient(new LlmConfig { Model = "gemma", Seed = 3, Stream = false }, stub);
+        var reply = await c.CompleteAsync([ChatMessage.User("hi")], IntentJson.Schema);
+        Assert.Equal("{\"summary\":\"ok\"}", reply.Content);
+        Assert.Equal(20, reply.CompletionTokens);
+        var body = JsonNode.Parse(stub.LastBody!)!;
+        Assert.Equal("gemma", body["model"]!.GetValue<string>());
+        Assert.Equal(3, body["seed"]!.GetValue<int>());
+        Assert.Equal("json_schema", body["response_format"]!["type"]!.GetValue<string>());
+        Assert.NotNull(body["response_format"]!["json_schema"]!["schema"]!["properties"]!["steps"]);
+    }
+
+    [Fact]
+    public async Task Streaming_AssemblesTheChunks_AndReportsProgress()
+    {
+        string sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"sum\"}}]}\n\n" +
+                     "data: {\"choices\":[{\"delta\":{\"content\":\"mary\\\":1}\"}}]}\n\n" +
+                     "data: [DONE]\n\n";
+        var stub = new Stub((_, _) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sse, Encoding.UTF8, "text/event-stream") });
+        using var c = new OpenAiCompatibleClient(new LlmConfig { Stream = true }, stub);
+        int last = 0;
+        var reply = await c.CompleteAsync([ChatMessage.User("hi")], null, n => last = n);
+        Assert.Equal("{\"summary\":1}", reply.Content);
+        Assert.Equal(reply.Content.Length, last);
+    }
+
+    [Fact]
+    public async Task ServerError_IsReported()
+    {
+        var stub = new Stub((_, _) => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("no model loaded") });
+        using var c = new OpenAiCompatibleClient(new LlmConfig { Stream = false }, stub);
+        var e = await Assert.ThrowsAsync<LlmException>(() => c.CompleteAsync([ChatMessage.User("hi")], null));
+        Assert.Contains("no model loaded", e.Message);
+    }
+}
+
+public class EndToEndTests
+{
+    [Fact]
+    public async Task Brief_ToPlan_ToSimulatedFlight()
+    {
+        // what a model would answer to "gira attorno al boschetto a 35 m, poi segui l'auto rossa da dietro per 20 secondi"
+        var intent = new MissionIntent
+        {
+            Summary = "Orbit the copse at 35 m, then follow the red car from behind for 20 s.",
+            Steps =
+            [
+                new IntentStep { Action = "orbit", Place = "copse", HeightM = 35, Degrees = 180 },
+                new IntentStep { Action = "follow", Subject = "red-car", Side = "behind", DurationS = 20 },
+            ],
+            End = "returnHome",
+        };
+        var field = Fixture.Default();
+        var r = await new BriefPipeline(new ScriptedLlmClient(IntentJson.Serialize(intent)), Fixture.Context(field, "red-car"))
+            .RunAsync("gira attorno al boschetto a 35 m, poi segui l'auto rossa da dietro per 20 secondi");
+        Assert.True(r.Ok, string.Join("; ", r.Problems));
+        Assert.Empty(r.OperatorChecks);
+        var flight = MissionFlight.Fly(WorldScene.CreateDefault(), r.Plan!, seed: 3, timeoutS: 400);
+        Assert.True(flight.Completed, string.Join("; ", flight.Events));
+        Assert.True(flight.Landed);
+        Assert.False(flight.Crashed);
+        Assert.Empty(flight.SafetyViolations);
+    }
+}
+
+public class CoverageTests
+{
+    [Fact]
+    public void CameraDetails_AreFilledFromTheRequest_WhenTheModelDropsThem()
+    {
+        var req = "Cinematic shot along the road loop, 4K 25fps, log, 180 degree shutter, car on the left third.";
+        var bare = Fixture.Intent(new IntentStep { Action = "alongRoad", Road = "road-loop" });
+        var notes = new List<string>();
+        var look = RequestCoverage.Apply(req, bare, notes).Look!;
+        Assert.Equal("3840x2160", look.Resolution);
+        Assert.Equal(25, look.FrameRate);
+        Assert.Equal("log", look.Profile);
+        Assert.Equal(180, look.ShutterAngleDeg);
+        Assert.Equal(-0.33, look.SubjectX);
+        Assert.Contains(notes, n => n.Contains("taken from the request"));
+        // what the model did set is kept
+        var mine = bare with { Look = new IntentLook { FrameRate = 50 } };
+        Assert.Equal(50, RequestCoverage.Apply(req, mine, []).Look!.FrameRate);
+        // Italian too
+        var it = RequestCoverage.Extract("riprendi l'auto sul terzo destro in 4K a 50 fps, otturatore a 180 gradi, sempre a fuoco");
+        Assert.Equal(0.33, it.SubjectX);
+        Assert.Equal(50, it.FrameRate);
+        Assert.Equal(180, it.ShutterAngleDeg);
+        Assert.Equal("subject", it.Focus);
+    }
+
+    [Fact]
+    public void UnrequestedFocalLength_IsRemoved()
+    {
+        var withZoom = Fixture.Intent(new IntentStep { Action = "orbit", Place = "copse", Look = new IntentLook { FocalLengthMm = 50 } });
+        var notes = new List<string>();
+        Assert.Null(RequestCoverage.Apply("gira attorno al boschetto", withZoom, notes).Steps![0].Look!.FocalLengthMm);
+        Assert.Contains(notes, n => n.Contains("focal length"));
+        Assert.Equal(50, RequestCoverage.Apply("orbit the copse with a 50 mm lens", withZoom, []).Steps![0].Look!.FocalLengthMm);
+    }
+
+    [Fact]
+    public void Language_IsDetected()
+    {
+        Assert.Equal("Italian", RequestCoverage.Language("Gira attorno al boschetto a 40 metri, poi segui l'auto rossa"));
+        Assert.Equal("English", RequestCoverage.Language("Fly around the copse at 40 m and then follow the red car"));
+    }
+
+    [Fact]
+    public async Task CrowdedSquare_IsFlaggedToTheOperator()
+    {
+        var llm = new ScriptedLlmClient(IntentJson.Serialize(Fixture.Intent(new IntentStep { Action = "goto", Place = "piazza-tre-torri", HeightM = 100 })));
+        var r = await new BriefPipeline(llm, Fixture.Context(Fixture.CityLife())).RunAsync("vola sopra la piazza");
+        Assert.Contains(r.OperatorChecks, c => c.Contains("Piazza Tre Torri") && c.Contains("crowded"));
+    }
+}
+
+
+public class RunawayTests
+{
+    [Fact]
+    public void CutOffJson_IsRecognised()
+    {
+        Assert.True(IntentJson.LooksCutOff("{\"summary\":\"x\",\"steps\":[{\"action\":\"goto\"},{\"action\":\"go"));
+        Assert.False(IntentJson.LooksCutOff("{\"summary\":\"a { brace in text\",\"steps\":[]}"));
+        Assert.Equal(IntentJson.MaxSteps, IntentJson.Schema["properties"]!["steps"]!["maxItems"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task CutOffAnswer_GetsTheTooLongMessage_AndTheShortAnswerIsUsed()
+    {
+        string cut = "{\"summary\":\"x\",\"steps\":[" + string.Concat(Enumerable.Repeat("{\"action\":\"orbit\",\"place\":\"copse\"},", 30));
+        var good = IntentJson.Serialize(Fixture.Intent(new IntentStep { Action = "orbit", Place = "copse" }));
+        var llm = new ScriptedLlmClient(cut, good);
+        var r = await new BriefPipeline(llm, Fixture.Context(Fixture.Default())).RunAsync("gira attorno al boschetto");
+        Assert.True(r.Ok);
+        Assert.Contains("cut off because it was too long", llm.Requests[1][^1].Content);
+    }
+
+    [Fact]
+    public void TooManySteps_IsAProblem()
+    {
+        var steps = Enumerable.Range(0, 20).Select(_ => new IntentStep { Action = "hold", DurationS = 1 }).ToArray();
+        var c = new IntentCompiler(Fixture.Map(Fixture.Default()), OperationalLimits.Default).Compile(Fixture.Intent(steps), new Vec3(0, 0, -30));
+        Assert.Contains(c.Problems, p => p.Message.Contains("at most 12"));
+    }
+
+    [Fact]
+    public async Task FinishReasonLength_MarksTheReplyTruncated()
+    {
+        var handler = new Stub();
+        using var c = new OpenAiCompatibleClient(new LlmConfig { Stream = false }, handler);
+        var reply = await c.CompleteAsync([ChatMessage.User("hi")], null);
+        Assert.True(reply.Truncated);
+    }
+
+    private sealed class Stub : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"{\\\"summary\\\":\"},\"finish_reason\":\"length\"}]}"),
+            });
+    }
+}
+
+
+public class OrbitReachTests
+{
+    [Fact]
+    public void TowerOrbit_IsCutToTheReachableSide()
+    {
+        var city = Fixture.CityLife();
+        var map = Fixture.Map(city);
+        var c = new IntentCompiler(map, OperationalLimits.Default, city.Site)
+            .Compile(Fixture.Intent(new IntentStep { Action = "orbit", Place = "torre-allianz", HeightM = 80 }), new Vec3(0, 0, -30));
+        Assert.Empty(c.Problems);
+        Assert.Contains(c.Notes, n => n.Contains("limited to"));
+        var wps = c.Plan.Segments.Single().Waypoints!;
+        Assert.All(wps, w => Assert.True((new Vec2(w.North, w.East) - map.Pilot).Length <= map.MaxDistanceFromPilotM, $"({w.North}, {w.East})"));
+        Assert.All(wps, w => Assert.Null(city.Site.Geofence.Evaluate(new Vec3(w.North, w.East, -w.HeightM)).ViolatedNoFlyZone));
+    }
+
+    [Fact]
+    public void OpenOrbit_KeepsTheWholeSweep_EvenTwoTurns()
+    {
+        var field = Fixture.Default();
+        var c = new IntentCompiler(Fixture.Map(field), OperationalLimits.Default, field.Site)
+            .Compile(Fixture.Intent(new IntentStep { Action = "orbit", Place = "copse", Degrees = 720 }), new Vec3(0, 0, -30));
+        Assert.DoesNotContain(c.Notes, n => n.Contains("limited"));
+        Assert.True(c.Plan.Segments.Single().Waypoints!.Length >= 24);
+    }
+}
+
+
+public class TransitTests
+{
+    [Fact]
+    public void HopBetweenSteps_GoesRoundATowerZone()
+    {
+        var city = Fixture.CityLife();
+        var map = Fixture.Map(city);
+        // from the west lawn straight to the east garden would cut through Torre Generali's zone and the shopping district
+        var c = new IntentCompiler(map, OperationalLimits.Default, city.Site).Compile(Fixture.Intent(
+            new IntentStep { Action = "goto", Place = "west-lawn", HeightM = 30 },
+            new IntentStep { Action = "goto", Place = "east-garden", HeightM = 30 }), new Vec3(0, 0, -30));
+        Assert.Contains(c.Notes, n => n.Contains("goes round a no-fly zone"));
+        var wps = c.Plan.Segments.Single().Waypoints!;
+        var issues = RoutePlanning.Check(wps, null, city.Site, OperationalLimits.Default, new Vec3(0, 0, -30));
+        Assert.DoesNotContain(issues, i => i.Level == RouteIssueLevel.Error && i.Message.Contains("crosses no-fly zone"));
+    }
+}
+
+public class DurationTests
+{
+    [Fact]
+    public async Task APlanLongerThanTheBattery_IsSentBackToTheModel()
+    {
+        // ten slow full orbits of the copse: far more than a battery
+        var steps = Enumerable.Range(0, 10).Select(_ => new IntentStep { Action = "orbit", Place = "copse", RadiusM = 60, SpeedMps = 1 }).ToArray();
+        var llm = new ScriptedLlmClient(IntentJson.Serialize(Fixture.Intent(steps)), IntentJson.Serialize(Fixture.Intent(steps[0])));
+        var r = await new BriefPipeline(llm, Fixture.Context(Fixture.Default())).RunAsync("gira attorno al boschetto");
+        Assert.True(r.Ok);
+        Assert.Contains("one battery allows", llm.Requests[1][^1].Content);
+    }
+}
+
+public class TransitHeightTests
+{
+    [Fact]
+    public void RouteAfterASubjectShot_StartsWithATransitWaypoint()
+    {
+        var field = Fixture.Default();
+        var map = Fixture.Map(field);
+        var c = new IntentCompiler(map, OperationalLimits.Default, field.Site).Compile(Fixture.Intent(
+            new IntentStep { Action = "follow", Subject = "red-car", DurationS = 20 },
+            new IntentStep { Action = "goto", Place = "south-meadow", HeightM = 8 }), new Vec3(0, 0, -30));
+        Assert.Empty(c.Problems);
+        var seg = c.Plan.Segments[1];
+        Assert.Equal(ShotPreset.Route, seg.Preset);
+        Assert.Equal(map.TransitHeightM, seg.TransitHeightM);
+        Assert.Equal("transit", seg.Waypoints![0].Name);
+        Assert.Equal(map.TransitHeightM, seg.Waypoints[0].HeightM);
+        Assert.Equal(8, seg.Waypoints[1].HeightM);
+        Assert.Equal(seg.Waypoints[0].North, seg.Waypoints[1].North);       // the transit point is above the destination
+        Assert.False(c.Routes[0].StartKnown);
+        Assert.InRange(map.TransitHeightM, 20, 30);                           // test field: trees up to 14 m
+    }
+
+    [Fact]
+    public void TrailingGoHomeSteps_BecomeTheEndAction()
+    {
+        var field = Fixture.Default();
+        var c = new IntentCompiler(Fixture.Map(field), OperationalLimits.Default, field.Site).Compile(Fixture.Intent(
+            new IntentStep { Action = "orbit", Place = "copse", HeightM = 40 },
+            new IntentStep { Action = "goto", Place = "home-pad", HeightM = 5 },
+            new IntentStep { Action = "pan", SweepDeg = 360 },
+            new IntentStep { Action = "goto", Place = "home", HeightM = 5 },
+            new IntentStep { Action = "hold", DurationS = 2 }) with { End = "hold" }, new Vec3(0, 0, -30));
+        Assert.Single(c.Plan.Segments);
+        Assert.Equal(PlanEndAction.ReturnHome, c.Plan.EndAction);
+        Assert.Contains(c.Notes, n => n.Contains("replaced by the end action"));
+    }
+
+    [Fact]
+    public void Executor_ClimbsToTransitHeightBeforeMoving()
+    {
+        var plan = new ShotPlan
+        {
+            Segments = [new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, TransitHeightM = 25,
+                Waypoints = [new Waypoint { North = 100, East = 0, HeightM = 25, TurnRadiusM = 0, Name = "transit" }, new Waypoint { North = 100, East = 0, HeightM = 8 }] }],
+        };
+        var ex = new ShotExecutor(plan, OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        var low = new Telemetry { Position = new Vec3(0, 0, -8), Mode = FlightMode.Shot };
+        var o = ex.Update(0, low, null)!;
+        Assert.Equal(new Vec3(0, 0, -25), o.Position);                        // straight up first
+        Assert.Contains("climbing", ex.Status);
+        var up = new Telemetry { Position = new Vec3(0, 0, -24.5), Mode = FlightMode.Shot };
+        o = ex.Update(1, up, null)!;
+        Assert.True(o.Position!.Value.X > 0 || System.Math.Abs(o.Position.Value.Z + 25) < 0.1);
+        Assert.DoesNotContain("climbing", ex.Status);
+    }
+
+    [Fact]
+    public async Task FollowThenLowGotoAcrossTheField_DoesNotHitTheTrees()
+    {
+        // what crashed: after following the car, a hop at 8 m across the copse. Now it climbs, crosses, descends.
+        var intent = Fixture.Intent(
+            new IntentStep { Action = "follow", Subject = "red-car", Side = "right", DurationS = 25 },
+            new IntentStep { Action = "goto", Place = "south-meadow", HeightM = 8, HoldS = 3 });
+        var field = Fixture.Default();
+        var r = await new BriefPipeline(new ScriptedLlmClient(IntentJson.Serialize(intent)), Fixture.Context(field, "red-car")).RunAsync("segui l'auto poi vai al prato sud a 8 metri");
+        Assert.True(r.Ok, string.Join("; ", r.Problems));
+        foreach (int seed in new[] { 1, 2 })
+        {
+            var flight = MissionFlight.Fly(WorldScene.CreateDefault(), r.Plan!, seed: seed, timeoutS: 500);
+            Assert.False(flight.Crashed, $"seed {seed}: {flight.CrashReason}");
+            Assert.True(flight.Completed, $"seed {seed}: {flight.LastShotStatus}");
+        }
+    }
+}

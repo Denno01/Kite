@@ -296,7 +296,11 @@ internal sealed class SandboxApp : IDisposable
             : File.Exists(mission) ? ShotPlanJson.Deserialize(File.ReadAllText(mission)) : null;
         if (plan is null) { Banner($"mission '{mission}' not found"); return; }
         Planner.Load(plan);
-        if (Planner.CheckNow()) LaunchMission(Planner.ToPlan(flown: true));
+        // a plan with more than one route (e.g. from kite-brief: a route, then a follow) is flown as written: the planner
+        // only edits single routes, and the brief pipeline has already checked it. A single route goes through the planner.
+        bool singleRoute = plan.Segments.Length == 1 && plan.Segments[0].Preset == ShotPreset.Route;
+        if (!singleRoute) { Banner($"Mission '{plan.Name}': {plan.Segments.Length} segments, flown as written"); LaunchMission(plan); }
+        else if (Planner.CheckNow()) LaunchMission(Planner.ToPlan(flown: true));
         else Banner($"mission '{mission}' not flown: {Planner.Issues.First(i => i.Level == RouteIssueLevel.Error).Message}", 12);
     }
 

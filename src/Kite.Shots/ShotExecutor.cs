@@ -35,6 +35,10 @@ public sealed class ShotExecutor
     private bool _routeDone;
     private double _routeCourse = double.NaN;
     private RoutePath? _path;
+    private double _climbTo = double.NaN;
+    private double _stuckSince = double.NaN;
+    /// <summary>Route waypoints given up because the drone could not reach them (stopped short, held by its envelope).</summary>
+    public int UnreachableWaypoints { get; private set; }
     private double _pathS, _pathV, _pathT = double.NaN;
 
     public ShotExecutor(ShotPlan plan, OperationalLimits limits, CameraSpec camera)
@@ -332,8 +336,26 @@ public sealed class ShotExecutor
                 // more than a few metres ahead of the drone, so a drone held back by wind is not dragged across a corner.
                 if (_path is null)
                 {
-                    _path = RoutePath.Build(_segStartDrone, wps, _limits);
+                    // from an unknown start (after a subject shot): climb straight up to the transit height first, so the
+                    // hop to the first waypoint is flown above every obstacle; the path then starts from up there
+                    _climbTo = seg.TransitHeightM is double th && -_segStartDrone.Z < th - 2 ? System.Math.Min(th, _limits.EffectiveCeilingAgl) : double.NaN;
+                    var pathStart = double.IsNaN(_climbTo) ? _segStartDrone : _segStartDrone.WithZ(-_climbTo);
+                    _path = RoutePath.Build(pathStart, wps, _limits);
                     _pathS = 0; _pathV = 0; _pathT = double.NaN;
+                }
+                if (!double.IsNaN(_climbTo))
+                {
+                    if (-drone.Z >= _climbTo - 2) _climbTo = double.NaN;
+                    else
+                    {
+                        pos = _segStartDrone.WithZ(-_climbTo);
+                        vel3 = Vec3.Zero;
+                        speedLimit = wps[0].SpeedMps;
+                        subjectForEnvelope = null;
+                        heading = HeadingTarget.Hold;
+                        Status = $"climbing to {_climbTo:F0} m before the next leg";
+                        break;
+                    }
                 }
                 var path = _path;
                 if (_wp >= wps.Length) _wp = wps.Length - 1;
@@ -358,6 +380,18 @@ public sealed class ShotExecutor
                 double dH = (target - drone).HorizontalLength;
                 if (double.IsNaN(_wpArrivedAt) && path.Stop[_wp] && _pathS >= path.LegEnd[_wp] - 1e-6
                     && dH < 2.5 && System.Math.Abs(target.Z - drone.Z) < 2.0) _wpArrivedAt = time;
+                // a waypoint the drone cannot reach (held back by a zone margin or the area edge): it stops short and
+                // stays put. After 5 s of that, count it as reached and carry on rather than hover there for ever.
+                bool stalled = double.IsNaN(_wpArrivedAt) && path.Stop[_wp] && _pathS >= path.LegEnd[_wp] - 1e-6
+                               && dH < 15 && telemetry.Velocity.Length < 0.4;
+                if (!stalled) _stuckSince = double.NaN;
+                else if (double.IsNaN(_stuckSince)) _stuckSince = time;
+                else if (time - _stuckSince > 5)
+                {
+                    _wpArrivedAt = time;
+                    _stuckSince = double.NaN;
+                    UnreachableWaypoints++;
+                }
                 if (!double.IsNaN(_wpArrivedAt) && time - _wpArrivedAt >= w.HoldS)
                 {
                     if (_wp + 1 < wps.Length)

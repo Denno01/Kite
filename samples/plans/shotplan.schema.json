@@ -240,6 +240,12 @@
           },
           "cameraSetup": {
             "$ref": "#/$defs/cameraSetup"
+          },
+          "transitHeightM": {
+            "type": "number",
+            "minimum": 5,
+            "maximum": 120,
+            "description": "route segments starting from an unknown position (after a shot on a moving subject): climb straight up to this height first, then fly to the first waypoint"
           }
         }
       }

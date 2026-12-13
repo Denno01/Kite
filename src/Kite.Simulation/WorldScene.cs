@@ -44,6 +44,13 @@ public sealed record Road(Vec2[] Points, double WidthM, bool Closed, string? Nam
 
 public enum AreaKind { Park, Plaza, Sand, Field, Water }
 
+/// <summary>
+/// A named place on the map that people (and the planning LLM) can refer to: a lawn, a corner, a meadow, a path, a
+/// square. <see cref="RadiusM"/> gives its rough extent, <see cref="HeightM"/> the height of anything standing there
+/// (0 = open ground). Labelled buildings, named roads and subjects are places too; these are the open-air ones.
+/// </summary>
+public sealed record NamedPlace(string Name, string Kind, Vec2 At, double RadiusM = 0, double HeightM = 0, string? Note = null, string[]? Aliases = null);
+
 /// <summary>Coloured ground area (convex polygon, N/E vertices) drawn under roads and buildings.</summary>
 public sealed record GroundArea(AreaKind Kind, Vec2[] Polygon);
 
@@ -80,6 +87,10 @@ public sealed class WorldScene
     /// <summary>Which category the scene can realistically be flown in, shown in the menu and the planner (null = Open A3 is possible).</summary>
     public string? CategoryNote { get; set; }
     public List<Road> Roads { get; } = new();
+    /// <summary>Named open-air places (lawns, corners, meadows, paths, squares) for planning by name.</summary>
+    public List<NamedPlace> Places { get; } = new();
+    /// <summary>Other names (e.g. Italian) for labelled buildings and named roads, keyed by their label or name.</summary>
+    public Dictionary<string, string[]> Aliases { get; } = new(StringComparer.OrdinalIgnoreCase);
     public List<SimSubject> Subjects { get; } = new();
     public SiteConfig SuggestedSite { get; set; } = new();
     public Vec2 HomePad { get; set; } = Vec2.Zero;
@@ -123,21 +134,21 @@ public sealed class WorldScene
 
         // --- road loop (rounded rectangle) N 0..200, E 20..140 -----------------------------------------------
         var loop = RoundedRectangle(new Vec2(100, 80), 100, 60, 30, 8);
-        scene.Roads.Add(new Road(loop, 6, true));
+        scene.Roads.Add(new Road(loop, 6, true, "road loop"));
         // access road from home
-        scene.Roads.Add(new Road([new Vec2(-30, 0), new Vec2(0, 0), new Vec2(0, 50)], 4, false));
+        scene.Roads.Add(new Road([new Vec2(-30, 0), new Vec2(0, 0), new Vec2(0, 50)], 4, false, "access road"));
 
         // --- footpath (hiker) south-west of home -------------------------------------------------------------
         var footpath = RoundedRectangle(new Vec2(-80, -80), 40, 40, 10, 4);
-        scene.Roads.Add(new Road(footpath, 2, true));
+        scene.Roads.Add(new Road(footpath, 2, true, "footpath"));
 
         // --- lane east of the loop (uninvolved walker) -----------------------------------------------------------
         var lane = new[] { new Vec2(20, 200), new Vec2(200, 200) };
-        scene.Roads.Add(new Road(lane, 3, false));
+        scene.Roads.Add(new Road(lane, 3, false, "east lane"));
 
         // --- farmhouse with keep-out zone south of the loop ---------------------------------------------------
-        scene.Obstacles.Add(new Obstacle("farmhouse", ObstacleKind.Building, new Vec2(150, -90), new Vec2(16, 10), 0, 8, 0.3));
-        scene.Obstacles.Add(new Obstacle("barn", ObstacleKind.Building, new Vec2(170, -105), new Vec2(20, 12), 0, 10, 0.3));
+        scene.Obstacles.Add(new Obstacle("farmhouse", ObstacleKind.Building, new Vec2(150, -90), new Vec2(16, 10), 0, 8, 0.3, "farmhouse"));
+        scene.Obstacles.Add(new Obstacle("barn", ObstacleKind.Building, new Vec2(170, -105), new Vec2(20, 12), 0, 10, 0.3, "barn"));
 
         // --- village to the south-east ---------------------------------------------------------------------------
         var villageCentre = new Vec2(-220, 260);
@@ -149,7 +160,7 @@ public sealed class WorldScene
             scene.Obstacles.Add(new Obstacle($"house-{i + 1}", ObstacleKind.Building, c,
                 new Vec2(8 + rng.Next(6), 8 + rng.Next(8)), 0, 6 + rng.Next(8), rng.NextDouble()));
         }
-        scene.Obstacles.Add(new Obstacle("church", ObstacleKind.Building, villageCentre + new Vec2(5, -5), new Vec2(12, 24), 0, 22, 0));
+        scene.Obstacles.Add(new Obstacle("church", ObstacleKind.Building, villageCentre + new Vec2(5, -5), new Vec2(12, 24), 0, 22, 0, "village church"));
         // the village is a residential area: A3 keeps 150 m from it (the no-fly zone below includes that buffer). The isolated
         // farmhouse is not tagged as an area; it has its own keep-out zone, and the 1:1 rule protects the people there.
         scene.LandUse.Add(new LandUseArea(LandUseKind.Residential, "village", Polygon2.Circle(villageCentre, 60, 16)));
@@ -164,11 +175,38 @@ public sealed class WorldScene
 
         // --- subjects --------------------------------------------------------------------------------------------
         scene.Subjects.Add(new PathFollowerSubject("red-car", SubjectKind.Car, new Vec3(4.5, 1.8, 1.5), loop, closed: true,
-            cruiseSpeed: 11, cornerSpeed: 6.5, accel: 2.0, startDistance: 0, involved: true));
+            cruiseSpeed: 11, cornerSpeed: 6.5, accel: 2.0, startDistance: 0, involved: true) { Label = "red car" });
         scene.Subjects.Add(new PathFollowerSubject("hiker", SubjectKind.Person, new Vec3(0.5, 0.5, 1.8), footpath, closed: true,
-            cruiseSpeed: 1.4, cornerSpeed: 1.0, accel: 0.5, startDistance: 0, involved: true));
+            cruiseSpeed: 1.4, cornerSpeed: 1.0, accel: 0.5, startDistance: 0, involved: true) { Label = "hiker" });
         scene.Subjects.Add(new PathFollowerSubject("walker", SubjectKind.Person, new Vec3(0.5, 0.5, 1.75), lane, closed: false,
-            cruiseSpeed: 1.2, cornerSpeed: 1.2, accel: 0.5, startDistance: 0, involved: false));
+            cruiseSpeed: 1.2, cornerSpeed: 1.2, accel: 0.5, startDistance: 0, involved: false) { Label = "walker" });
+
+        // --- named places (open air) -----------------------------------------------------------------------------
+        scene.Places.Add(new NamedPlace("home pad", "take-off pad", Vec2.Zero, 3, Aliases: ["home", "pad", "base", "casa", "piazzola"]));
+        scene.Places.Add(new NamedPlace("loop north-west corner", "road corner", new Vec2(192, 28), 15));
+        scene.Places.Add(new NamedPlace("loop north-east corner", "road corner", new Vec2(192, 132), 15));
+        scene.Places.Add(new NamedPlace("loop south-west corner", "road corner", new Vec2(8, 28), 15));
+        scene.Places.Add(new NamedPlace("loop south-east corner", "road corner", new Vec2(8, 132), 15));
+        scene.Places.Add(new NamedPlace("loop north straight", "road", new Vec2(200, 80), 30));
+        scene.Places.Add(new NamedPlace("loop south straight", "road", new Vec2(0, 80), 30));
+        scene.Places.Add(new NamedPlace("loop west straight", "road", new Vec2(100, 20), 40));
+        scene.Places.Add(new NamedPlace("loop east straight", "road", new Vec2(100, 140), 40));
+        scene.Places.Add(new NamedPlace("copse", "trees", new Vec2(85, 82), 25, 10, "six trees inside the road loop", ["grove", "trees in the loop", "boschetto", "alberi"]));
+        scene.Places.Add(new NamedPlace("west tree row", "trees", new Vec2(79, -175), 100, 11, "a row of trees along east -175 m, from north -20 to 178 m"));
+        scene.Places.Add(new NamedPlace("north tree row", "trees", new Vec2(250, 39), 100, 14, "a row of trees along north 250 m, from east -60 to 138 m"));
+        scene.Places.Add(new NamedPlace("farmyard", "yard", new Vec2(160, -97), 25, 10, "around the farmhouse and the barn (keep-out zone)", ["aia", "cortile"]));
+        scene.Places.Add(new NamedPlace("village", "village", new Vec2(-220, 260), 60, 22, "houses and a church; no-fly zone with its 150 m buffer", ["villaggio", "paese"]));
+        scene.Places.Add(new NamedPlace("north meadow", "field", new Vec2(290, 100), 30, Aliases: ["prato nord", "campo nord"]));
+        scene.Places.Add(new NamedPlace("east meadow", "field", new Vec2(100, 245), 35, Aliases: ["prato est", "campo est"]));
+        scene.Places.Add(new NamedPlace("south meadow", "field", new Vec2(-110, 60), 35, Aliases: ["prato sud", "campo sud"]));
+        scene.Places.Add(new NamedPlace("west meadow", "field", new Vec2(60, -120), 35, Aliases: ["prato ovest", "campo ovest"]));
+        scene.Aliases["village church"] = ["chiesa", "church", "campanile"];
+        scene.Aliases["farmhouse"] = ["cascina", "fattoria", "casa colonica"];
+        scene.Aliases["barn"] = ["fienile", "stalla"];
+        scene.Aliases["road loop"] = ["anello", "circuito", "strada ad anello"];
+        scene.Aliases["access road"] = ["strada di accesso", "vialetto"];
+        scene.Aliases["footpath"] = ["sentiero", "percorso"];
+        scene.Aliases["east lane"] = ["stradina est", "viottolo"];
 
         // --- site: geofence, no-fly zones, pilot -----------------------------------------------------------------
         scene.SuggestedSite = new SiteConfig

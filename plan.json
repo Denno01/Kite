@@ -1,0 +1,200 @@
+{
+  "name": "Giro panoramico parco tre torri",
+  "prompt": "Gira attorno alle tre torri e registrale",
+  "subjectId": "",
+  "segments": [
+    {
+      "preset": "route",
+      "parameters": {
+        "distanceM": 15,
+        "heightM": 12,
+        "angleDeg": 180,
+        "frameOffsetX": 0,
+        "frameOffsetY": 0,
+        "orbitRadiusM": 20,
+        "orbitSpeedDegPerSec": 12,
+        "clockwise": true,
+        "dollyStartDistanceM": 40,
+        "dollyEndDistanceM": 12,
+        "dollySpeedMps": 2,
+        "revealStartHeightM": 6,
+        "revealEndHeightM": 40,
+        "revealStartPitchDeg": -45,
+        "revealEndPitchDeg": -5,
+        "revealPullbackM": 40,
+        "maxSpeedMps": 12,
+        "leadTimeS": 0.3,
+        "lostSearchS": 10
+      },
+      "durationS": 0,
+      "transitionS": 0,
+      "description": "route drawn from the brief",
+      "waypoints": [
+        {
+          "north": 49,
+          "east": 47.3,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true,
+          "name": "orbit copse"
+        },
+        {
+          "north": 71.2,
+          "east": 33.9,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        },
+        {
+          "north": 97.1,
+          "east": 33.5,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        },
+        {
+          "north": 119.7,
+          "east": 46,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        },
+        {
+          "north": 133.1,
+          "east": 68.2,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        },
+        {
+          "north": 133.5,
+          "east": 94.1,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        },
+        {
+          "north": 121,
+          "east": 116.7,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        },
+        {
+          "north": 98.8,
+          "east": 130.1,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        },
+        {
+          "north": 72.9,
+          "east": 130.5,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        },
+        {
+          "north": 50.3,
+          "east": 118,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        },
+        {
+          "north": 36.9,
+          "east": 95.8,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        },
+        {
+          "north": 36.5,
+          "east": 69.9,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        },
+        {
+          "north": 49,
+          "east": 47.3,
+          "heightM": 40,
+          "speedMps": 5,
+          "holdS": 0,
+          "lookAt": "copse",
+          "record": true
+        }
+      ]
+    },
+    {
+      "preset": "follow",
+      "parameters": {
+        "distanceM": 15,
+        "heightM": 12,
+        "angleDeg": 90,
+        "frameOffsetX": 0,
+        "frameOffsetY": 0,
+        "orbitRadiusM": 20,
+        "orbitSpeedDegPerSec": 12,
+        "clockwise": true,
+        "dollyStartDistanceM": 40,
+        "dollyEndDistanceM": 12,
+        "dollySpeedMps": 2,
+        "revealStartHeightM": 6,
+        "revealEndHeightM": 40,
+        "revealStartPitchDeg": -45,
+        "revealEndPitchDeg": -5,
+        "revealPullbackM": 40,
+        "maxSpeedMps": 12,
+        "leadTimeS": 0.3,
+        "lostSearchS": 10
+      },
+      "durationS": 30,
+      "transitionS": 3,
+      "cameraSetup": {
+        "framing": {
+          "subjectX": 1,
+          "subjectY": 1,
+          "subjectHeight": 1
+        }
+      }
+    }
+  ],
+  "targets": [
+    {
+      "id": "copse",
+      "name": "copse",
+      "briefed": false,
+      "north": 85,
+      "east": 82,
+      "heightM": 6
+    }
+  ],
+  "endAction": "returnHome",
+  "category": "openA3",
+  "independentCamera": true
+}

@@ -440,7 +440,8 @@ public class RoutePlanningTests
     [Fact]
     public void CleanRoute_HasNoErrors()
     {
-        var issues = RoutePlanning.Check([W(50, 50), W(-50, 50), W(-100, 0, 60)], null, Site, OperationalLimits.Default, new Vec3(0, 0, -30));
+        // the last waypoint is above a roof zone that ends at 40 m: climb before reaching it (WP2 at 60 m)
+        var issues = RoutePlanning.Check([W(50, 50), W(-50, 50, 60), W(-100, 0, 60)], null, Site, OperationalLimits.Default, new Vec3(0, 0, -30));
         Assert.DoesNotContain(issues, i => i.Level == RouteIssueLevel.Error);
     }
 
@@ -791,4 +792,34 @@ public class CameraTests
         Assert.Equal(WireType.Camera, m!.Type);
         Assert.Equal(s, m.Camera!.Settings);
     }
+}
+
+
+public class HeightBandTests
+{
+    private static readonly SiteConfig Site = new()
+    {
+        PilotPosition = Vec3.Zero,
+        Geofence = new Geofence
+        {
+            KeepIn = Polygon2.Rectangle(-300, -300, 300, 300),
+            NoFlyZones = [new NoFlyZone { Name = "low roof", Centre = new Vec2(100, 0), Radius = 30, CeilingAgl = 35 }],
+        },
+    };
+
+    private static Waypoint[] Over(double h) => [new Waypoint { North = 200, East = 0, HeightM = h }];
+
+    [Fact]
+    public void PassingJustAboveAHeightLimitedZone_IsAnError_AndRaisingFixesIt()
+    {
+        var start = new Vec3(0, 0, -h0);
+        Assert.Contains(RoutePlanning.Check(Over(40), null, Site, OperationalLimits.Default, start),
+            i => i.Level == RouteIssueLevel.Error && i.Message.Contains("passes over 'low roof'") && i.Message.Contains("43 m"));
+        var raised = RoutePlanning.ClearHeightBands(Over(40), Site, OperationalLimits.Default, new Vec3(0, 0, -43), out var notes);
+        Assert.Equal(43, raised[0].HeightM);
+        Assert.NotEmpty(notes);
+        Assert.DoesNotContain(RoutePlanning.Check(raised, null, Site, OperationalLimits.Default, new Vec3(0, 0, -43)), i => i.Message.Contains("passes over"));
+    }
+
+    private const double h0 = 40;
 }

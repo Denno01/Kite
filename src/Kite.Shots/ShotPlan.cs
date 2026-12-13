@@ -211,6 +211,13 @@ public sealed record ShotSegment
     public string? Description { get; init; }
     /// <summary>Waypoints of a <see cref="ShotPreset.Route"/> segment.</summary>
     public Waypoint[]? Waypoints { get; init; }
+    /// <summary>
+    /// Route segments that start from a position unknown when the plan was made (after a shot that followed a moving
+    /// subject): the drone first climbs straight up to this height, above every obstacle on the map, and only then
+    /// flies to the first waypoint. The planner puts the first waypoint at the same height, so the hop is a safe
+    /// climb, cruise and descent.
+    /// </summary>
+    public double? TransitHeightM { get; init; }
     /// <summary>Camera settings and framing for this segment (over the plan's).</summary>
     public CameraSetup? CameraSetup { get; init; }
 }

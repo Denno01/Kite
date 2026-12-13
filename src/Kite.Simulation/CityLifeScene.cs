@@ -123,6 +123,31 @@ public static class CityLifeScene
                              "(Open A3 keeps 150 m from them) and Milan has UAS geographical zones. Flying here for real " +
                              "needs an ENAC operational authorisation or a declared standard scenario.";
 
+        // ---- named places (open air), described plainly: lawns, squares, paths -------------------------------------
+        void Place(string name, string kind, double x, double y, double r, string? note = null, string[]? aliases = null, double h = 0)
+            => scene.Places.Add(new NamedPlace(name, kind, P(x, y), r * Image.MetresPerPixel, h, note, aliases));
+        Place("home pad", "take-off pad", 330, 500, 3, "on the south lawn of the park", ["home", "pad", "base", "casa", "piazzola"]);
+        Place("Parco Tre Torri", "park", 260, 340, 130, "the whole park west of the towers", ["the park", "CityLife park", "parco", "parco CityLife"]);
+        Place("north-west lawn", "lawn", 210, 255, 60, aliases: ["prato nord-ovest"]);
+        Place("west lawn", "lawn", 215, 415, 75, aliases: ["prato ovest"]);
+        Place("north lawn", "lawn", 385, 230, 60, aliases: ["prato nord"]);
+        Place("south lawn", "lawn", 350, 505, 45, "the home pad is here", ["prato sud"]);
+        Place("south-east lawn", "lawn", 545, 530, 50, aliases: ["prato sud-est"]);
+        Place("east garden", "garden", 625, 315, 35, aliases: ["giardino est"]);
+        Place("Piazza Tre Torri", "square", 490, 455, 55, "the square at the foot of the three towers: often crowded", ["tower square", "piazza delle torri"]);
+        Place("Piazza Elsa Morante", "square", 422, 610, 25, "pedestrian axis south of the towers");
+        Place("south garden axis", "garden", 422, 800, 25, "garden along the axis, with the Fontana delle Quattro Stagioni", ["giardino sud"]);
+        Place("jogging loop", "path", 225, 340, 75, "the running path round the west of the park", ["running path", "jogging path", "percorso jogging", "pista"]);
+        Place("construction site", "site", 560, 215, 60, "fenced building site", ["cantiere"]);
+        scene.Aliases["Torre Allianz (Isozaki) 209 m"] = ["Allianz", "il dritto", "torre Isozaki"];
+        scene.Aliases["Torre Generali (Hadid) 177 m"] = ["Generali", "lo storto", "torre Hadid"];
+        scene.Aliases["Torre PwC (Libeskind) 175 m"] = ["PwC", "il curvo", "torre Libeskind"];
+        scene.Aliases["CityLife Shopping District"] = ["centro commerciale", "shopping district"];
+        scene.Aliases["Fontana delle Quattro Stagioni"] = ["fontana"];
+        Place("Residenze Hadid", "residences", 195, 590, 70, "homes: privacy no-fly zone", h: 44);
+        Place("Residenze Libeskind", "residences", 335, 635, 60, "homes: privacy no-fly zone", h: 50);
+        Place("residences on Via Senofonte", "residences", 615, 635, 80, "homes: privacy no-fly zone", h: 32);
+
         scene.MapLabels.Add(("Parco Tre Torri", P(230, 300)));
         scene.MapLabels.Add(("Piazza Tre Torri", P(490, 470)));
         scene.MapLabels.Add(("construction site", P(560, 215)));

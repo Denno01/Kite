@@ -87,6 +87,12 @@ public sealed class ShotCompliance
             _prevX = double.NaN;
             return;
         }
+        // only while the subject is what the camera is filming (a route leg may be filming a place instead)
+        if (laptop.Shot is { } shot && shot.CurrentSegment?.Preset == Kite.Shots.ShotPreset.Route && shot.ActiveTarget?.SubjectId != id)
+        {
+            _prevX = double.NaN;
+            return;
+        }
         var subject = h.World.Subjects.FirstOrDefault(s => s.Id == id);
         if (subject is null) return;
         var spec = h.World.Camera.Current;

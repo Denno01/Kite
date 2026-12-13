@@ -43,10 +43,10 @@ public static class RoutePlanning
             var e = fence.Evaluate(p);
             string at = $"WP{i + 1}";
             if (e.KeepInMargin < 0) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is outside the operating area"));
-            else if (e.KeepInMargin < margin) issues.Add(new(RouteIssueLevel.Warning, i, false, $"{at} is {e.KeepInMargin:F0} m from the edge of the area (the drone keeps {margin:F0} m)"));
+            else if (e.KeepInMargin < margin) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is {e.KeepInMargin:F0} m from the edge of the area: the drone keeps {margin:F0} m, so it cannot reach it (move it inwards)"));
             if (e.CeilingMargin < 0) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is above the {fence.MaxAltitudeAgl:F0} m ceiling"));
             if (e.ViolatedNoFlyZone is string z) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is inside no-fly zone '{z}'"));
-            else if (e.NoFlyMargin < margin) issues.Add(new(RouteIssueLevel.Warning, i, false, $"{at} is {e.NoFlyMargin:F0} m from a no-fly zone (the drone keeps {margin:F0} m)"));
+            else if (e.NoFlyMargin < margin) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is {e.NoFlyMargin:F0} m from a no-fly zone: the drone keeps {margin:F0} m, so it cannot reach it (move it away)"));
             double dp = (p.Horizontal - site.PilotPosition.Horizontal).Length;
             if (dp > limits.MaxDistanceFromPilot) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is {dp:F0} m from the pilot (VLOS limit {limits.MaxDistanceFromPilot:F0} m)"));
             if (w.SpeedMps > limits.MaxHorizontalSpeed) issues.Add(new(RouteIssueLevel.Warning, i, true, $"leg to {at}: {w.SpeedMps:F0} m/s will be capped to {limits.MaxHorizontalSpeed:F0} m/s"));
@@ -91,6 +91,16 @@ public static class RoutePlanning
             }
         }
         if (category == OperatingCategory.OpenA3 && landUse is { Count: > 0 }) CheckA3Distance(path, landUse, issues);
+
+        // over a zone that only applies below a height, the drone keeps its margin above that height too: lower than that
+        // it is pushed sideways out of the zone's footprint, and the route stalls
+        var low = new HashSet<int>();
+        foreach (var (p, i, _) in path.Samples(SampleM))
+        {
+            if (low.Contains(i) || HeightNeededOver(p.Horizontal, fence, margin) is not (double need, string zone) || -p.Z >= need - 0.5) continue;
+            low.Add(i);
+            issues.Add(new(RouteIssueLevel.Error, i, true, $"{(i == 0 ? "the leg to WP1" : $"leg WP{i}-WP{i + 1}")} passes over '{zone}' at {-p.Z:0} m: fly at {need:0} m or more there (the zone ends at {need - margin - ClearanceAboveZoneM:0} m and the drone keeps {margin:0} m above it), or go round"));
+        }
         return issues;
     }
 
@@ -125,6 +135,56 @@ public static class RoutePlanning
                 $"Open A3: the route comes {(d < 0.5 ? "over" : $"{d:F0} m from")} {a.Kind.ToString().ToLowerInvariant()} area '{a.Name}' (A3 keeps 150 m). Plan it elsewhere, or fly it as Specific category with an authorisation"));
         if (byName.Count > 3)
             issues.Add(new(RouteIssueLevel.Error, -1, false, $"Open A3: {byName.Count - 3} more residential, commercial or recreational areas within 150 m"));
+    }
+
+    /// <summary>Extra height above a zone's ceiling plus the margin, for the altitude the drone wanders by (m).</summary>
+    public const double ClearanceAboveZoneM = 3;
+
+    /// <summary>
+    /// The height needed to pass over the height-limited zones at a point (their ceiling + margin + a little), and the
+    /// zone that needs most; null when no height-limited zone is there.
+    /// </summary>
+    public static (double Need, string Zone)? HeightNeededOver(Kite.Core.Math.Vec2 p, Kite.Core.Geo.Geofence fence, double margin)
+    {
+        (double, string)? best = null;
+        foreach (var z in fence.NoFlyZones)
+        {
+            if (double.IsPositiveInfinity(z.CeilingAgl) || z.HorizontalClearance(p) >= margin + 2) continue;
+            double need = z.CeilingAgl + margin + ClearanceAboveZoneM;
+            if (best is null || need > best.Value.Item1) best = (need, z.Name);
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// Raises waypoints so that every stretch of the flown path over a height-limited zone (a low roof, a building
+    /// protected below some height) is at least <see cref="HeightNeededOver"/>. Both ends of such a leg are raised; never
+    /// above the ceiling. Returns the waypoints and, in <paramref name="notes"/>, each raise.
+    /// </summary>
+    public static Waypoint[] ClearHeightBands(IReadOnlyList<Waypoint> waypoints, SiteConfig site, OperationalLimits limits, Vec3 start, out List<string> notes)
+    {
+        var w = waypoints.ToArray();
+        notes = new();
+        double top = System.Math.Min(site.Geofence.MaxAltitudeAgl, limits.MaxAltitudeAgl) - limits.CeilingMargin;
+        for (int pass = 0; pass < 6; pass++)
+        {
+            bool changed = false;
+            var path = RoutePath.Build(start, w, limits);
+            foreach (var (p, i, _) in path.Samples(SampleM))
+            {
+                if (HeightNeededOver(p.Horizontal, site.Geofence, limits.GeofenceMargin) is not (double need, string zone) || -p.Z >= need - 0.5) continue;
+                need = System.Math.Min(need, top);
+                foreach (int k in new[] { i - 1, i })
+                {
+                    if (k < 0 || k >= w.Length || w[k].HeightM >= need) continue;
+                    notes.Add($"WP{k + 1} raised from {w[k].HeightM:0} to {need:0} m to pass over '{zone}'");
+                    w[k] = w[k] with { HeightM = need };
+                    changed = true;
+                }
+            }
+            if (!changed) break;
+        }
+        return w;
     }
 
     /// <summary>
