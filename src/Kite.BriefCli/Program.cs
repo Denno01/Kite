@@ -52,6 +52,27 @@ switch (opts.Command)
     case "prompt":
         Console.WriteLine(new BriefPipeline(new ScriptedLlmClient(), Context()).SystemPrompt);
         return 0;
+    case "check":
+    {
+        // the map planner's pre-flight check of every route in a saved plan (what the sandbox shows as errors)
+        string? file = opts.Get("plan");
+        if (file is null || !File.Exists(file)) { Console.Error.WriteLine("--plan FILE (a ShotPlan JSON) is required"); return 2; }
+        var plan = ShotPlanJson.Deserialize(File.ReadAllText(file));
+        var ctx = Context();
+        string? ObstacleAt(Kite.Core.Math.Vec3 p) => scene.ObstacleNear(p);
+        int errors = 0;
+        foreach (var (seg, k) in plan.Segments.Select((sg, k) => (sg, k)).Where(x => x.sg.Waypoints is { Length: > 0 }))
+        {
+            var start = new Kite.Core.Math.Vec3(0, 0, -System.Math.Min(seg.Waypoints![0].HeightM, 30));
+            foreach (var i in RoutePlanning.Check(seg.Waypoints, plan.Targets, ctx.Site, ctx.Limits, start, ObstacleAt, scene.LandUse, ctx.Category))
+            {
+                if (i.Level == RouteIssueLevel.Error) errors++;
+                Console.WriteLine($"  segment {k + 1} {i.Level.ToString().ToUpperInvariant()} {(i.IsLeg ? "leg to " : "")}WP{i.Waypoint + 1}: {i.Message}");
+            }
+        }
+        Console.WriteLine(errors == 0 ? "no errors" : $"{errors} error(s)");
+        return errors == 0 ? 0 : 1;
+    }
     case "fly":
     {
         string? file = opts.Get("plan");
@@ -221,6 +242,7 @@ sealed class Options
           kite-brief prompt --env default                         the full system prompt
           kite-brief plan   --env default --text "..." [--fly]    ask the model, check the plan, optionally fly it
           kite-brief fly    --env default --plan plan.json        fly a saved plan in the simulator
+          kite-brief check  --env default --plan plan.json        the map planner's pre-flight check of a saved plan
 
         options:
           --config FILE        model settings (default kite-llm.json if present): endpoint, model, temperature, seed,

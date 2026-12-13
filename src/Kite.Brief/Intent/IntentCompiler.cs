@@ -90,6 +90,24 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
         return e.ViolatedNoFlyZone is null && e.NoFlyMargin >= limits.GeofenceMargin + 3;
     }
 
+    /// <summary>A route's steps in words for the operator ("orbit copse, goto farmhouse"), from the map's names.</summary>
+    private string Describe(IEnumerable<IntentStep> steps)
+    {
+        var parts = steps.Select(s =>
+        {
+            string act = (s.Action ?? "").Trim().ToLowerInvariant();
+            string? what = s.Place is string p ? map.FindPlace(p)?.Name ?? p
+                : s.Road is string r ? map.FindRoad(r)?.Name ?? r
+                : s.Subject is string sb ? map.FindSubject(sb)?.Name ?? sb
+                : s.LookAt is string la ? map.FindPlace(la)?.Name ?? map.FindSubject(la)?.Name ?? la
+                : null;
+            return what is null ? act : $"{act} {what}";
+        }).Where(x => x.Length > 0).ToList();
+        // consecutive repeats once ("goto copse, goto copse" from a split orbit)
+        var kept = parts.Where((x, i) => i == 0 || x != parts[i - 1]).ToList();
+        return kept.Count == 0 ? "route drawn from the brief" : string.Join(", ", kept);
+    }
+
     public const double DefaultHeightM = 30;
     public const double MinHeightM = 5;
     /// <summary>Distance kept from a building's footprint when the model only names the building.</summary>
@@ -110,12 +128,13 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
         double ceiling = map.CeilingM;
         bool startKnown = true;          // false after a shot on a moving subject: the drone is wherever the subject went
         double? transit = null;          // set on the route being built when it starts from an unknown position
+        IntentStep[] allSteps = [];
 
         void CloseRoute()
         {
             if (route.Count == 0) return;
             routes.Add(new CompiledRoute(segments.Count, routeStart, routeSteps.ToArray(), startKnown));
-            segments.Add(new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Description = "route drawn from the brief", Waypoints = route.ToArray(), TransitHeightM = transit });
+            segments.Add(new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Description = Describe(routeSteps.Where(k => k < allSteps.Length).Select(k => allSteps[k])), Waypoints = route.ToArray(), TransitHeightM = transit });
             route.Clear();
             routeSteps.Clear();
             startKnown = true;
@@ -166,7 +185,16 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
         }
 
         /// <summary>Where a step puts the drone (horizontal), from a place (with optional bearing and distance) or N/E.</summary>
-        Vec2? Where(IntentStep s, int i, out MapPlace? place) => WhereRaw(s, i, out place) is Vec2 v ? InSight(v, i) : null;
+        Vec2? Where(IntentStep s, int i, out MapPlace? place)
+        {
+            if (WhereRaw(s, i, out place) is not Vec2 raw) return null;
+            var v = InSight(raw, i);
+            // pulled towards the pilot into a zone (the stand-off in front of a tower): keep going towards the pilot until clear
+            double h = s.HeightM ?? DefaultHeightM;
+            var toPilot = map.Pilot - v;
+            if ((v - raw).Length > 0.01 && !Reachable(v, h) && toPilot.Length > 1) v = Clear(v, toPilot / toPilot.Length, h, i, notes);
+            return v;
+        }
 
         Vec2? WhereRaw(IntentStep s, int i, out MapPlace? place)
         {
@@ -194,7 +222,10 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                     notes.Add($"step {i + 1}: {place.Name} is a building; the drone stops {place.RadiusM + BuildingStandoffM:0} m from its centre");
                     return Clear(place.At + u * (place.RadiusM + BuildingStandoffM), u, hh, i, notes);
                 }
-                return place.At;
+                // an open place in or against a no-fly zone (the farmyard round the farmhouse): stop outside the zone, on
+                // the side the drone comes from
+                var back = cur.Horizontal - place.At;
+                return Clear(place.At, back.Length > 1 ? back / back.Length : new Vec2(-1, 0), hh, i, notes);
             }
             if (s.North is double n && s.East is double e) return new Vec2(n, e);
             return null;
@@ -283,6 +314,7 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                 intent = intent with { End = "returnHome" };
             }
         }
+        allSteps = steps;
         if (steps.Length > IntentJson.MaxSteps)
         {
             problems.Add(new(-1, $"the plan has {steps.Length} steps: use at most {IntentJson.MaxSteps}, one per move, without repeating steps"));
@@ -298,7 +330,11 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                 {
                     var at = Where(s, i, out var place);
                     if (at is null) { if (s.Place is null) problems.Add(new(i, "goto needs a place (or north and east)")); break; }
-                    Add(at.Value, Height(s.HeightM, cur.Z < -1 ? -cur.Z : DefaultHeightM, i), Speed(s.SpeedMps, 6), i, Target(s.LookAt, i), Aim(s), s.HoldS ?? 0, look, place?.Name);
+                    // going to a building (or to a place the drone has to stop short of): film it unless told otherwise
+                    string? lookAt = Target(s.LookAt, i);
+                    if (lookAt is null && s.CameraBearingDeg is null && place is not null && (place.IsBuilding || (at.Value - place.At).Length > 5))
+                        lookAt = Target(place.Id, i);
+                    Add(at.Value, Height(s.HeightM, cur.Z < -1 ? -cur.Z : DefaultHeightM, i), Speed(s.SpeedMps, 6), i, lookAt, Aim(s), s.HoldS ?? 0, look, place?.Name);
                     break;
                 }
                 case "orbit":

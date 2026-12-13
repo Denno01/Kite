@@ -37,7 +37,7 @@ internal static class Ui
         ];
         var path = candidates.FirstOrDefault(File.Exists);
         if (path is null) { _font = Raylib.GetFontDefault(); return; }
-        var cps = Enumerable.Range(32, 224).Concat([0x2192, 0x2190, 0x2022, 0x2013, 0x2014, 0x2026, 0x00B0]).ToArray();
+        var cps = Enumerable.Range(32, 224).Concat([0x2192, 0x2190, 0x2022, 0x2013, 0x2014, 0x2026, 0x00B0, 0x2018, 0x2019, 0x201C, 0x201D, 0x20AC]).ToArray();
         // large glyphs + mipmaps: sharp at every UI scale, from 11 px labels to 54 px titles on a 1440p screen
         _font = Raylib.LoadFontEx(path, 96, cps, cps.Length);
         var tex = _font.Texture;
@@ -90,6 +90,21 @@ internal static class Ui
         }
         if (cur.Length > 0) { Text(cur, x, yy, size, c); yy += line; }
         return yy - y;
+    }
+
+    /// <summary>The lines <see cref="Wrapped"/> would draw.</summary>
+    public static List<string> WrapLines(string s, int width, int size)
+    {
+        var lines = new List<string>();
+        var cur = "";
+        foreach (var word in s.Split(' '))
+        {
+            var test = cur.Length == 0 ? word : cur + " " + word;
+            if (Measure(test, size) > width && cur.Length > 0) { lines.Add(cur); cur = word; }
+            else cur = test;
+        }
+        if (cur.Length > 0) lines.Add(cur);
+        return lines;
     }
 
     public static string Clip(string s, int width, int size)

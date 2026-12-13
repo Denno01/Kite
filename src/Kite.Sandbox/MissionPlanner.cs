@@ -58,10 +58,81 @@ internal sealed class MissionPlanner
     private string _toast = "";
     private double _toastUntil;
 
+    // ---- written brief: the request box on the map, the model's live preview, the result in the sidebar ----
+    private BriefSession? _briefSession;
+    private BriefSession Brief => _briefSession ??= new BriefSession(_app, _app.BriefModel, EnvironmentId);
+    private readonly TextBox _prompt = new()
+    {
+        MaxLength = 1000,
+        Placeholder = "Tell the drone what to film, in Italian or English: \"Gira attorno al boschetto a 40 metri, poi segui la macchina rossa e torna a casa\"",
+    };
+    private Rectangle _promptR;
+    private bool _autoAsk;
+    private int _example;
+    /// <summary>The brief run whose result the sidebar shows.</summary>
+    private BriefRun? _shown;
+    /// <summary>The brief run whose plan is loaded: its operator checks must be ticked before flying.</summary>
+    private BriefRun? _loaded;
+    /// <summary>A plan with subject shots or several routes (from the brief or a file): shown and flown as written.</summary>
+    private ShotPlan? _asWritten;
+    private ShotPlan? AsWritten => Waypoints.Count == 0 ? _asWritten : null;
+
     public MissionPlanner(SandboxApp app, string environmentId)
     {
         _app = app;
         EnvironmentId = environmentId;
+    }
+
+    /// <summary>True while the request box has the keyboard (the app then leaves the keys alone).</summary>
+    public bool Typing => _prompt.Focused;
+    public void FocusPrompt() => _prompt.Focused = true;
+    public void Unfocus() => _prompt.Focused = false;
+
+    /// <summary>Puts a request in the box and plans it as soon as the model server has answered the check.</summary>
+    public void Ask(string text)
+    {
+        _prompt.Set(text);
+        _autoAsk = true;
+        _ = Brief;
+    }
+
+    /// <summary>True until a request given with <see cref="Ask"/> has been planned (screenshots wait for it).</summary>
+    public bool BriefWaiting => _autoAsk || (_briefSession?.Busy ?? false);
+    public int PreviewSteps => _briefSession?.Current is { Busy: true } r ? r.PreviewSteps : 0;
+
+    /// <summary>Background work of the brief (also without drawing): starts a queued request, loads a finished plan.</summary>
+    public void UpdateBrief()
+    {
+        if (_briefSession is null && !_autoAsk) return;
+        var b = Brief;
+        if (_autoAsk && b.Model.Checked && !b.Model.Checking) { _autoAsk = false; AskNow(); }
+        if (b.Update() is { } done) TakeResult(done);
+    }
+
+    private void AskNow()
+    {
+        var briefed = Targets.Where(t => t.Briefed && t.SubjectId is not null).Select(t => t.SubjectId!);
+        if (Brief.Start(_prompt.Text, Category, briefed) is string why) { Toast(why); return; }
+        _prompt.Focused = false;
+        _shown = Brief.Current;
+    }
+
+    /// <summary>A finished request: its plan goes into the planner (single route: editable; otherwise as written).</summary>
+    private void TakeResult(BriefRun run)
+    {
+        _shown = run;
+        if (run.Result?.Plan is not { } plan)
+        {
+            Toast(run.Error is not null ? "The model could not answer: see the sidebar" : "The model asks something: see the sidebar");
+            return;
+        }
+        Load(plan);
+        _loaded = run;
+        FitRoute();
+        int pending = run.Result.OperatorChecks.Count;
+        Toast(!run.Result.Ok ? "Plan drawn, with problems: see the sidebar"
+            : pending > 0 ? $"Plan ready: confirm {pending} check{(pending == 1 ? "" : "s")} in the sidebar, then fly"
+            : "Plan ready: press FLY");
     }
 
     /// <summary>True when the mouse is over the map canvas (the app uses it to route scroll and clicks).</summary>
@@ -69,6 +140,29 @@ internal sealed class MissionPlanner
     public bool HasErrors => _issues.Any(i => i.Level == RouteIssueLevel.Error);
 
     private void Toast(string s) { _toast = s; _toastUntil = Raylib.GetTime() + 4; }
+
+    /// <summary>An Open A3 distance issue: about the operating category, not about the route's geometry (orange, grouped).</summary>
+    private static bool IsCategoryIssue(RouteIssue i) => i.Message.StartsWith("Open A3", StringComparison.Ordinal);
+    private IEnumerable<RouteIssue> GeometryErrors => _issues.Where(i => i.Level == RouteIssueLevel.Error && !IsCategoryIssue(i));
+    private IEnumerable<RouteIssue> CategoryErrors => _issues.Where(i => i.Level == RouteIssueLevel.Error && IsCategoryIssue(i));
+    /// <summary>Red for a route problem, orange for an Open A3 distance (the category), null when the item is fine.</summary>
+    private Color? IssueColor(int index, bool leg)
+    {
+        var mine = _issues.Where(i => i.Level == RouteIssueLevel.Error && i.Waypoint == index && i.IsLeg == leg).ToList();
+        return mine.Count == 0 ? null : mine.Any(i => !IsCategoryIssue(i)) ? Ui.Bad : Ui.Warn;
+    }
+    private float _checksY;
+    private bool _scrollToChecks;
+
+    private void SetCategory(OperatingCategory c)
+    {
+        if (c == Category) return;
+        PushUndo();
+        Category = c;
+        Toast(Category == OperatingCategory.Specific
+            ? "Specific category: only with an ENAC operational authorisation or a declared standard scenario; the A3 distances are not checked"
+            : "Open A3: the route must keep 150 m from residential, commercial, industrial and recreational areas");
+    }
 
     // ==================================================================================================================
     // model
@@ -89,13 +183,17 @@ internal sealed class MissionPlanner
         if (_selTarget is not null && Targets.All(t => t.Id != _selTarget)) _selTarget = null;
     }
 
-    public void Clear() { PushUndo(); Waypoints.Clear(); Targets.Clear(); _sel = -1; _selTarget = null; }
+    public void Clear() { PushUndo(); Waypoints.Clear(); Targets.Clear(); _sel = -1; _selTarget = null; _asWritten = null; _loaded = null; }
 
     public void Load(ShotPlan plan)
     {
         PushUndo();
-        var seg = plan.Segments.FirstOrDefault(s => s.Preset == ShotPreset.Route);
         Waypoints.Clear(); Targets.Clear();
+        _loaded = null;
+        // the planner edits a single route; anything else (a route then a follow, several routes) is shown and flown as written
+        bool single = plan.Segments.Length == 1 && plan.Segments[0].Preset == ShotPreset.Route;
+        _asWritten = single || plan.Segments.Length == 0 ? null : plan;
+        var seg = single ? plan.Segments[0] : null;
         if (seg?.Waypoints is { } w) Waypoints.AddRange(w);
         if (plan.Targets is { } t) Targets.AddRange(t);
         EndAction = plan.EndAction;
@@ -153,7 +251,7 @@ internal sealed class MissionPlanner
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(MissionFile)!);
-            File.WriteAllText(MissionFile, ShotPlanJson.Serialize(ToPlan()));
+            File.WriteAllText(MissionFile, ShotPlanJson.Serialize(AsWritten is { } aw ? aw with { EndAction = EndAction, Category = Category } : ToPlan()));
             Toast($"Saved to missions/{EnvironmentId}.json");
         }
         catch (Exception ex) { Toast("Save failed: " + ex.Message); }
@@ -188,6 +286,7 @@ internal sealed class MissionPlanner
 
     private void Recheck()
     {
+        if (_asWritten is not null && Waypoints.Count > 0) { _asWritten = null; _loaded = null; }
         var key = string.Join(";", Waypoints.Select(w => $"{w.North:F1},{w.East:F1},{w.HeightM},{w.SpeedMps},{w.HoldS},{w.TurnRadiusM},{w.LookAt},{w.Camera}"))
                   + "|" + string.Join(";", Targets.Select(t => $"{t.Id}:{t.Briefed}")) + "|" + EndAction + "|" + Category + "|" + (_app.Host.Airborne ? "air" : "ground");
         if (key == _checkKey) return;
@@ -216,8 +315,11 @@ internal sealed class MissionPlanner
         var host = _app.Host;
         View.Rect = new Rectangle(0, TopH, w - SideW, h - TopH - BottomH);
         if (!_fitted) { View.FitScene(host.Scene, host.FlightControlConfig.Site); _fitted = true; }
-        if (Waypoints.Count == 0 && host.Laptop.ActivePlan is { } ap && ap.Segments.Any(s => s.Preset == ShotPreset.Route)) Load(ap);
+        if (Waypoints.Count == 0 && _asWritten is null && !Brief.Busy && host.Laptop.ActivePlan is { } ap && ap.Segments.Any(s => s.Preset == ShotPreset.Route)) Load(ap);
+        UpdateBrief();
         Recheck();
+        float pw = System.Math.Max(320, System.Math.Min(820, View.Rect.Width - 28 - 250));
+        _promptR = new Rectangle(View.Rect.X + 14, View.Rect.Y + View.Rect.Height - 14 - 104, pw, 104);
 
         Raylib.ClearBackground(Ui.Bg);
         Keys();
@@ -227,15 +329,21 @@ internal sealed class MissionPlanner
         MapRenderer.World(View, host.Scene, _app.AerialFor(host.Scene), Layers);
         MapRenderer.Memory(View, host.FlightControlConfig.Site, host.FlightControlConfig.Limits, Layers, _hoverWorld);
         if (Layers.Zones && Category == OperatingCategory.OpenA3) DrawLandUse(host.Scene);
-        DrawRoute();
+        // while the model writes: its route so far; a plan shown as written; else the route being edited
+        var live = Brief.Current is { Busy: true } cur ? cur.Preview : null;
+        if (live is not null) PlanOverlay.Draw(View, live, host, Layers.Labels, pen: true);
+        else if (AsWritten is { } aw) PlanOverlay.Draw(View, aw, host, Layers.Labels);
+        else DrawRoute();
         MapRenderer.Live(View, host, _app.Trail, _app.TrackedId, Layers);
         MapRenderer.End();
         MapRenderer.ScaleAndNorth(View);
         Legend();
+        PromptBar();
 
         TopBar(w);
         Sidebar(w, h);
         BottomBar(w, h);
+        IssueTooltip();
         if (Raylib.GetTime() < _toastUntil)
         {
             int tw = Ui.Measure(_toast, 15) + 30;
@@ -267,6 +375,7 @@ internal sealed class MissionPlanner
 
     private void Keys()
     {
+        if (_prompt.Focused) return;
         bool ctrl = Raylib.IsKeyDown(KeyboardKey.LeftControl) || Raylib.IsKeyDown(KeyboardKey.RightControl);
         bool P(KeyboardKey k) => Raylib.IsKeyPressed(k) || Raylib.IsKeyPressedRepeat(k);
         if (ctrl)
@@ -319,7 +428,8 @@ internal sealed class MissionPlanner
 
     private void FitRoute()
     {
-        var pts = Waypoints.Select(w => new Vec2(w.North, w.East)).Concat(Targets.Where(t => t.SubjectId is null).Select(t => new Vec2(t.North, t.East))).Append(Vec2.Zero).ToList();
+        var pts = Waypoints.Concat(AsWritten?.Segments.SelectMany(sg => sg.Waypoints ?? []) ?? []).Select(w => new Vec2(w.North, w.East))
+            .Concat(Targets.Where(t => t.SubjectId is null).Select(t => new Vec2(t.North, t.East))).Append(Vec2.Zero).ToList();
         if (pts.Count < 2) { View.FitScene(_app.Host.Scene, _app.Host.FlightControlConfig.Site); return; }
         View.Fit(new Vec2(pts.Min(p => p.X), pts.Min(p => p.Y)) - new Vec2(40, 40), new Vec2(pts.Max(p => p.X), pts.Max(p => p.Y)) + new Vec2(40, 40));
     }
@@ -361,7 +471,8 @@ internal sealed class MissionPlanner
     private void CanvasInput()
     {
         var m = Raylib.GetMousePosition();
-        bool over = View.Contains(m);
+        bool overPrompt = m.X >= _promptR.X && m.X < _promptR.X + _promptR.Width && m.Y >= _promptR.Y - (Brief.Busy ? 70 : 0) && m.Y < _promptR.Y + _promptR.Height;
+        bool over = View.Contains(m) && !overPrompt;
         _hoverWorld = over ? View.W(m) : null;
         if (over)
         {
@@ -471,8 +582,8 @@ internal sealed class MissionPlanner
     {
         var host = _app.Host;
         var running = host.Laptop.Shot is { } sh && sh.CurrentSegment?.Preset == ShotPreset.Route ? sh : null;
-        var errorWps = _issues.Where(i => i.Level == RouteIssueLevel.Error && !i.IsLeg).Select(i => i.Waypoint).ToHashSet();
-        var errorLegs = _issues.Where(i => i.Level == RouteIssueLevel.Error && i.IsLeg).Select(i => i.Waypoint).ToHashSet();
+        var legColor = new Dictionary<int, Color>();
+        for (int i = 0; i < Waypoints.Count; i++) if (IssueColor(i, leg: true) is Color lc) legColor[i] = lc;
 
         // look-at lines
         for (int i = 0; i < Waypoints.Count; i++)
@@ -499,9 +610,9 @@ internal sealed class MissionPlanner
                     var (b, leg) = pts[k];
                     if (Vector2.DistanceSquared(a, b) < 0.01f) continue;
                     if (pass == 0) { Raylib.DrawLineEx(a, b, 6, new Color(0, 0, 0, 90)); continue; }
-                    bool bad = errorLegs.Contains(leg);
+                    bool bad = legColor.TryGetValue(leg, out var badC);
                     bool active = running is not null && running.WaypointIndex == leg;
-                    var c = bad ? Ui.Bad : active ? Ui.Good : leg == 0 ? new Color(170, 200, 255, 170) : new Color(92, 172, 255, 255);
+                    var c = bad ? badC : active ? Ui.Good : leg == 0 ? new Color(170, 200, 255, 170) : new Color(92, 172, 255, 255);
                     Raylib.DrawLineEx(a, b, bad ? 3 : 3.5f, c);
                     Raylib.DrawCircleV(b, (bad ? 3 : 3.5f) / 2, c);
                 }
@@ -510,9 +621,9 @@ internal sealed class MissionPlanner
         {
             var a = View.S(new Vec2(Waypoints[i - 1].North, Waypoints[i - 1].East));
             var b = View.S(new Vec2(Waypoints[i].North, Waypoints[i].East));
-            bool bad = errorLegs.Contains(i);
+            bool bad = legColor.TryGetValue(i, out var badC);
             bool active = running is not null && running.WaypointIndex == i;
-            var c = bad ? Ui.Bad : active ? Ui.Good : new Color(92, 172, 255, 255);
+            var c = bad ? badC : active ? Ui.Good : new Color(92, 172, 255, 255);
             // direction chevron and leg label
             var mid = (a + b) / 2; var dir = Vector2.Normalize(b - a); var nrm = new Vector2(-dir.Y, dir.X);
             if (Vector2.Distance(a, b) > 40)
@@ -577,10 +688,11 @@ internal sealed class MissionPlanner
         {
             var w = Waypoints[i];
             var p = View.S(new Vec2(w.North, w.East));
-            bool sel = i == _sel, bad = errorWps.Contains(i);
+            var badC = IssueColor(i, leg: false);
+            bool sel = i == _sel, bad = badC is not null;
             bool active = running is not null && running.WaypointIndex == i;
             if (active) Raylib.DrawRing(p, 16, 18 + 3 * MathF.Sin((float)Raylib.GetTime() * 6), 0, 360, 32, Ui.Good);
-            var fill = bad ? Ui.Bad : sel ? new Color(255, 255, 255, 255) : new Color(40, 116, 214, 255);
+            var fill = bad ? badC!.Value : sel ? new Color(255, 255, 255, 255) : new Color(40, 116, 214, 255);
             Raylib.DrawCircleV(p, 12, new Color(0, 0, 0, 110));
             Raylib.DrawCircleV(p, 11, fill);
             Raylib.DrawRing(p, 10, 12, 0, 360, 32, sel ? Ui.Accent : Color.White);
@@ -682,9 +794,19 @@ internal sealed class MissionPlanner
         // ---- header ----
         Ui.Text("Mission", x, y, 20, Ui.Fg);
         int errors = _issues.Count(i => i.Level == RouteIssueLevel.Error), warnings = _issues.Count - errors;
+        int geomErrors = GeometryErrors.Count(), catErrors = errors - geomErrors;
         string ready = Category == OperatingCategory.Specific ? "READY · SPECIFIC" : "READY · A3";
-        var (chip, cc) = Waypoints.Count == 0 ? ("EMPTY", Ui.Faint) : errors > 0 ? ($"{errors} ERROR{(errors > 1 ? "S" : "")}", Ui.Bad) : warnings > 0 ? (ready + " · WARNINGS", Ui.Warn) : (ready, Ui.Good);
+        var (chip, cc) = AsWritten is { } awp ? (_loaded?.Result?.Ok == false ? "BRIEF PLAN · PROBLEMS" : $"BRIEF PLAN · {awp.Segments.Length} STEPS", _loaded?.Result?.Ok == false ? Ui.Warn : Ui.Accent)
+            : Waypoints.Count == 0 ? ("EMPTY", Ui.Faint)
+            : geomErrors == 0 && catErrors > 0 ? ("OPEN A3 · TOO CLOSE TO AREAS", Ui.Warn)
+            : geomErrors > 0 ? ($"{geomErrors} ERROR{(geomErrors > 1 ? "S" : "")}" + (catErrors > 0 ? " + A3" : ""), Ui.Bad) : errors > 0 ? ($"{errors} ERROR{(errors > 1 ? "S" : "")}", Ui.Bad) : warnings > 0 ? (ready + " · WARNINGS", Ui.Warn) : (ready, Ui.Good);
         Ui.Chip(chip, x0 + SideW - 18 - Ui.Measure(chip, 12) - 14, y + 4, cc);
+        var chipR = new Rectangle(x0 + SideW - 18 - Ui.Measure(chip, 12) - 14, y + 4, Ui.Measure(chip, 12) + 14, 20);
+        if (errors > 0 && Ui.Hover(chipR))
+        {
+            Raylib.SetMouseCursor(MouseCursor.PointingHand);
+            if (Raylib.IsMouseButtonPressed(MouseButton.Left)) _scrollToChecks = true;
+        }
         y += 36;
 
         // everything between the header and the buttons at the bottom scrolls (mouse wheel) when it does not fit
@@ -696,15 +818,21 @@ internal sealed class MissionPlanner
         Ui.BeginClip(contentR);
         y = contentTop - (int)_sideScroll;
 
+        y = BriefCard(x, y, cw);
+
         // ---- route list ----
         Ui.SectionTitle($"Route · {Waypoints.Count} waypoint{(Waypoints.Count == 1 ? "" : "s")}", x, y, x + cw - 178);
         bool ind = Ui.Toggle(new Rectangle(x + cw - 170, y - 6, 170, 24), "Independent camera", IndependentCamera, true, 12);
         if (ind != IndependentCamera) { PushUndo(); IndependentCamera = ind; Toast(ind ? "Independent camera: the nose follows the route, the gimbal aims the camera" : "Coupled camera: the drone turns to point the camera"); }
         y += 24;
         const int rowH = 24, rows = 6;
-        if (Waypoints.Count == 0)
+        if (AsWritten is not null)
         {
-            y += Ui.Wrapped("Pick the Waypoint tool (W) and click on the map. Click on a leg to insert a waypoint, drag to move it. Load the example to see a finished mission.", x, y, cw, 13, Ui.Dim) + 6;
+            y += Ui.Wrapped("The plan from the brief is shown on the map. Draw waypoints to start your own route instead.", x, y, cw, 13, Ui.Dim) + 6;
+        }
+        else if (Waypoints.Count == 0)
+        {
+            y += Ui.Wrapped("Write what to film in the box on the map (Enter), or pick the Waypoint tool (W) and click on the map. Click on a leg to insert a waypoint, drag to move it. Load the example to see a finished mission.", x, y, cw, 13, Ui.Dim) + 6;
         }
         else
         {
@@ -715,7 +843,11 @@ internal sealed class MissionPlanner
                 wheelUsed = true;
             }
             _listScroll = System.Math.Clamp(_listScroll, 0, System.Math.Max(0, Waypoints.Count - rows));
-            var bad = _issues.Where(i => i.Level == RouteIssueLevel.Error).Select(i => i.Waypoint).ToHashSet();
+            Color Dot(int i)
+            {
+                Color?[] c = [IssueColor(i, false), IssueColor(i, true)];
+                return c.Any(k => k is Color v && v.Equals(Ui.Bad)) ? Ui.Bad : c.Any(k => k is not null) ? Ui.Warn : new Color(40, 116, 214, 255);
+            }
             for (int k = 0; k < rows && k + _listScroll < Waypoints.Count; k++)
             {
                 int i = k + _listScroll;
@@ -725,7 +857,7 @@ internal sealed class MissionPlanner
                 if (sel) Ui.Box(r, new Color(40, 72, 118, 255), 0.3f);
                 else if (Ui.Hover(r)) Ui.Box(r, new Color(34, 40, 54, 255), 0.3f);
                 if (Ui.Clicked(r)) { _sel = i; _selTarget = null; }
-                Raylib.DrawCircleV(new Vector2(r.X + 12, r.Y + 11), 9, bad.Contains(i) ? Ui.Bad : new Color(40, 116, 214, 255));
+                Raylib.DrawCircleV(new Vector2(r.X + 12, r.Y + 11), 9, Dot(i));
                 Ui.TextCentered((i + 1).ToString(), new Rectangle(r.X + 3, r.Y + 2, 18, 18), 11, Color.White);
                 Ui.Text($"{wp.HeightM:F0} m", r.X + 30, r.Y + 4, 13, Ui.Fg);
                 Ui.Text($"{wp.SpeedMps:F0} m/s", r.X + 82, r.Y + 4, 13, Ui.Dim);
@@ -834,17 +966,11 @@ internal sealed class MissionPlanner
         y += 6;
 
         // ---- checks ----
+        if (_scrollToChecks) { _sideScroll = y - contentTop + _sideScroll - 4; _scrollToChecks = false; }
+        _checksY = y - contentTop + _sideScroll;
         Ui.SectionTitle("Pre-flight check", x, y, x + cw); y += 20;
         Ui.Text("Category", x, y + 6, 14, Ui.Dim);
-        int cat = Ui.Segmented(new Rectangle(x + 90, y, cw - 90, 28), ["Open A3", "Specific (authorised)"], (int)Category, 13);
-        if (cat != (int)Category)
-        {
-            PushUndo();
-            Category = (OperatingCategory)cat;
-            Toast(Category == OperatingCategory.Specific
-                ? "Specific category: only with an ENAC operational authorisation or a declared standard scenario; the A3 distances are not checked"
-                : "Open A3: the route must keep 150 m from residential, commercial, industrial and recreational areas");
-        }
+        SetCategory((OperatingCategory)Ui.Segmented(new Rectangle(x + 90, y, cw - 90, 28), ["Open A3", "Specific (authorised)"], (int)Category, 13));
         y += 34;
         if (host.Scene.CategoryNote is string note)
             y += Ui.Wrapped(note, x, y, cw, 12, Category == OperatingCategory.Specific ? Ui.Faint : Ui.Warn, Category == OperatingCategory.Specific ? 1 : 3) + 6;
@@ -857,14 +983,33 @@ internal sealed class MissionPlanner
         }
         else
         {
+            // route problems first (red: move the waypoint, hover it on the map for details), then warnings
             int shown = 0;
-            foreach (var i in _issues.OrderBy(i => i.Level))
+            var geom = GeometryErrors.ToList();
+            foreach (var i in geom.Concat(_issues.Where(i => i.Level == RouteIssueLevel.Warning)))
             {
-                if (shown == 6) { Ui.Text($"+{_issues.Count - shown} more", x + 14, y, 12, Ui.Faint); y += 16; break; }
-                var c = i.Level == RouteIssueLevel.Error ? Ui.Bad : Ui.Warn;
+                if (shown == 6) { Ui.Text($"+{geom.Count + _issues.Count(q => q.Level == RouteIssueLevel.Warning) - shown} more (hover the red waypoints and legs on the map)", x + 14, y, 12, Ui.Faint); y += 16; break; }
+                var c = i.Level == RouteIssueLevel.Error ? Ui.Bad : new Color(200, 170, 90, 255);
                 Raylib.DrawCircle(x + 4, y + 8, 4, c);
-                y += Ui.Wrapped(i.Message, x + 14, y, cw - 14, 13, c, 2);
+                string where = i.Waypoint < 0 ? "" : i.IsLeg ? $"leg to WP{i.Waypoint + 1}: " : $"WP{i.Waypoint + 1}: ";
+                y += Ui.Wrapped(where + i.Message, x + 14, y, cw - 14, 13, c, 2) + 2;
                 shown++;
+            }
+            // Open A3 distances: one entry, with the way out (the operator's decision, not the route's)
+            var cat = CategoryErrors.ToList();
+            if (cat.Count > 0)
+            {
+                y += 2;
+                Raylib.DrawCircle(x + 4, y + 8, 4, Ui.Warn);
+                string first = cat[0].Message.Split(". Plan it elsewhere")[0];
+                string what = cat.Count == 1 ? first + "." : $"{first}, and {cat.Count - 1} more part{(cat.Count > 2 ? "s" : "")} of the route within 150 m of residential, commercial or recreational areas (orange on the map).";
+                string advice = host.Scene.CategoryNote is not null
+                    ? " This whole site is Specific category only: no route here is Open A3."
+                    : " Move the orange waypoints away, or fly it as Specific with an authorisation.";
+                y += Ui.Wrapped(what + advice, x + 14, y, cw - 14, 13, Ui.Warn, 2) + 4;
+                if (Ui.Button(new Rectangle(x + 14, y, cw - 14, 26), "I have the authorisation: fly as Specific", Ui.Style.Normal, true, 13))
+                    SetCategory(OperatingCategory.Specific);
+                y += 32;
             }
         }
         y += 8;
@@ -875,6 +1020,11 @@ internal sealed class MissionPlanner
             var e = _est;
             string dur = e.DurationS >= 60 ? $"{(int)(e.DurationS / 60)} min {e.DurationS % 60:00} s" : $"{e.DurationS:F0} s";
             Ui.Text($"{(e.DistanceM >= 1000 ? $"{e.DistanceM / 1000:F2} km" : $"{e.DistanceM:F0} m")}   ·   {dur}   ·   ~{e.BatteryFraction * 100:F0} % battery", x, y, 14, e.BatteryFraction > 0.6 ? Ui.Warn : Ui.Fg);
+            y += 24;
+        }
+        else if (AsWritten is not null && _loaded?.Result is { } lr)
+        {
+            Ui.Text($"about {lr.EstimatedDurationS / 60:0.0} min of flight (estimate from the brief)", x, y, 14, Ui.Fg);
             y += 24;
         }
         Ui.Text("At the end", x, y + 6, 14, Ui.Dim);
@@ -912,19 +1062,251 @@ internal sealed class MissionPlanner
         }
         else
         {
-            bool can = Waypoints.Count > 0 && errors == 0 && _app.Bridge is null;
-            if (Ui.Button(new Rectangle(x, by, cw, 40), can ? "FLY MISSION   Enter" : Waypoints.Count == 0 ? "ADD WAYPOINTS TO FLY" : _app.Bridge is not null ? "EXTERNAL AI MODE" : "FIX THE ERRORS TO FLY", Ui.Style.Primary, can, 16)) Fly();
+            bool asWritten = AsWritten is not null;
+            bool checksOk = _loaded?.AllConfirmed ?? true;
+            bool planOk = asWritten ? _loaded is null || _loaded.Result?.Ok == true : Waypoints.Count > 0 && errors == 0;
+            bool can = planOk && checksOk && _app.Bridge is null;
+            string label = can ? (asWritten ? "FLY THE PLAN   Enter" : "FLY MISSION   Enter")
+                : _app.Bridge is not null ? "EXTERNAL AI MODE"
+                : !planOk && asWritten ? "THE PLAN HAS PROBLEMS"
+                : !planOk && Waypoints.Count == 0 ? "ASK THE MODEL OR ADD WAYPOINTS"
+                : !planOk && geomErrors == 0 ? "OPEN A3: TOO CLOSE TO AREAS (SEE CHECK)"
+                : !planOk ? "FIX THE RED ERRORS TO FLY"
+                : "CONFIRM THE CHECKS ABOVE";
+            if (Ui.Button(new Rectangle(x, by, cw, 40), label, Ui.Style.Primary, can, 16)) Fly();
         }
         by += 50;
         float bw = (cw - 3 * 8) / 4f;
         if (Ui.Button(new Rectangle(x, by, bw, 30), "Undo", Ui.Style.Normal, _undo.Count > 0, 13)) Restore(_undo.Pop());
-        if (Ui.Button(new Rectangle(x + (bw + 8), by, bw, 30), "Save", Ui.Style.Normal, Waypoints.Count > 0, 13)) Save();
+        if (Ui.Button(new Rectangle(x + (bw + 8), by, bw, 30), "Save", Ui.Style.Normal, Waypoints.Count > 0 || AsWritten is not null, 13)) Save();
         if (Ui.Button(new Rectangle(x + 2 * (bw + 8), by, bw, 30), "Load", Ui.Style.Normal, true, 13)) LoadFile();
-        if (Waypoints.Count == 0 && Example(EnvironmentId) is { } ex)
+        if (Waypoints.Count == 0 && AsWritten is null && Example(EnvironmentId) is { } ex)
         {
             if (Ui.Button(new Rectangle(x + 3 * (bw + 8), by, bw, 30), "Example", Ui.Style.Normal, true, 13)) { Load(ex); FitRoute(); Toast("Example mission loaded: press FLY MISSION"); }
         }
-        else if (Ui.Button(new Rectangle(x + 3 * (bw + 8), by, bw, 30), "Clear", Ui.Style.Normal, Waypoints.Count + Targets.Count > 0, 13)) Clear();
+        else if (Ui.Button(new Rectangle(x + 3 * (bw + 8), by, bw, 30), "Clear", Ui.Style.Normal, Waypoints.Count + Targets.Count > 0 || AsWritten is not null, 13)) Clear();
+    }
+
+    /// <summary>Over a red or orange waypoint or leg: what is wrong with it, next to the mouse.</summary>
+    private void IssueTooltip()
+    {
+        if (_hoverWorld is null || _issues.Count == 0 || AsWritten is not null) return;
+        var m = Raylib.GetMousePosition();
+        List<RouteIssue> mine;
+        string title;
+        int wi = HitWaypoint(m);
+        if (wi >= 0)
+        {
+            mine = _issues.Where(i => i.Waypoint == wi && !i.IsLeg).ToList();
+            title = $"Waypoint {wi + 1}";
+        }
+        else
+        {
+            // the leg under the mouse: the nearest point of the path that is flown
+            int leg = -1; float best = 8;
+            if (PlannedPath is { } path)
+                foreach (var q in path.Samples(2.0))
+                {
+                    float d = Vector2.Distance(View.S(q.Point.Horizontal), m);
+                    if (d < best) { best = d; leg = q.Leg; }
+                }
+            if (leg < 0) return;
+            mine = _issues.Where(i => i.Waypoint == leg && i.IsLeg).ToList();
+            title = leg == 0 ? "From the start to waypoint 1" : $"Leg from waypoint {leg} to {leg + 1}";
+        }
+        if (mine.Count == 0) return;
+        const int w = 380;
+        var lines = mine.Select(i => (Lines: Ui.WrapLines(i.Message, w - 34, 13), C: i.Level == RouteIssueLevel.Warning ? new Color(200, 170, 90, 255) : IsCategoryIssue(i) ? Ui.Warn : Ui.Bad)).ToList();
+        int h = 30 + lines.Sum(l => l.Lines.Count * 18 + 4);
+        float x = System.Math.Min(m.X + 18, View.Rect.X + View.Rect.Width - w - 8), y = System.Math.Max(View.Rect.Y + 8, m.Y - h - 10);
+        var r = new Rectangle(x, y, w, h);
+        Ui.Box(r, new Color(12, 14, 19, 240), 0.2f);
+        Ui.Outline(r, lines.Any(l => l.C.Equals(Ui.Bad)) ? Ui.Bad : Ui.Warn, 1.5f, 0.2f);
+        Ui.Text(title, x + 12, y + 8, 12, Ui.Dim);
+        float yy = y + 28;
+        foreach (var (ls, c) in lines)
+        {
+            Raylib.DrawCircle((int)x + 16, (int)yy + 8, 3.5f, c);
+            foreach (var l in ls) { Ui.Text(l, x + 26, yy, 13, Ui.Fg); yy += 18; }
+            yy += 4;
+        }
+    }
+
+    // ---- written brief ---------------------------------------------------------------------------------------------
+
+    /// <summary>The request box at the bottom of the map; above it, while the model writes, its summary and current step.</summary>
+    private void PromptBar()
+    {
+        var b = Brief;
+        var model = b.Model;
+        var run = b.Current;
+        bool busy = b.Busy;
+        var r = _promptR;
+        int x = (int)r.X + 12, y = (int)r.Y + 8;
+
+        if (busy && run is not null)
+        {
+            // what the model has written so far
+            string head = run.PreviewSteps > 0 ? $"drawing the route: {run.PreviewSteps} step{(run.PreviewSteps == 1 ? "" : "s")} so far" : "reading the map and the request...";
+            if (run.WritingStep is string ws) head += $"   ·   now: {ws}";
+            var lines = Ui.WrapLines(run.PreviewSummary ?? "", (int)r.Width - 24, 14).TakeLast(3).ToList();
+            int h = 30 + lines.Count * 19;
+            var lr = new Rectangle(r.X, r.Y - h - 8, r.Width, h);
+            Ui.Box(lr, new Color(12, 14, 19, 225), 0.3f);
+            float a = (float)(Raylib.GetTime() * 360 % 360);
+            Raylib.DrawRing(new Vector2(lr.X + 18, lr.Y + 15), 5, 8, a, a + 270, 24, Ui.Accent);
+            Ui.Text(Ui.Clip(head, (int)r.Width - 50, 13), lr.X + 34, lr.Y + 7, 13, Ui.Accent);
+            for (int i = 0; i < lines.Count; i++) Ui.Text(lines[i], lr.X + 12, lr.Y + 28 + i * 19, 14, Ui.Fg);
+        }
+
+        Ui.Box(r, new Color(14, 17, 24, 240), 0.3f);
+        Ui.Outline(r, _prompt.Focused ? Ui.Accent : Ui.Line, _prompt.Focused ? 2f : 1.5f, 0.3f);
+        Ui.Text("ASK THE MODEL", x, y + 2, 11, Ui.Faint);
+        int hx = x + Ui.Measure("ASK THE MODEL", 11) + 14;
+        if (model.Checking) Ui.Text(model.Status, hx, y + 1, 12, Ui.Dim);
+        else if (model.Ready)
+        {
+            // the model's name; a click picks the next one the server offers
+            string name = model.Model ?? "server's model";
+            var nr = new Rectangle(hx - 4, y - 2, Ui.Measure(name, 12) + 8 + (model.Models.Length > 1 ? 16 : 0), 18);
+            bool hov = !busy && model.Models.Length > 1 && Ui.Hover(nr);
+            if (hov) { Ui.Box(nr, new Color(34, 40, 54, 255), 0.4f); Raylib.SetMouseCursor(MouseCursor.PointingHand); }
+            Raylib.DrawCircle(hx + 3, y + 8, 3.5f, Ui.Good);
+            Ui.Text(name + (model.Models.Length > 1 ? "  >" : ""), hx + 12, y + 1, 12, Ui.Good);
+            if (hov && Raylib.IsMouseButtonPressed(MouseButton.Left)) model.Selected = (model.Selected + 1) % model.Models.Length;
+        }
+        else
+        {
+            Raylib.DrawCircle(hx + 3, y + 8, 3.5f, Ui.Bad);
+            string msg = Ui.Clip($"{model.Status}: start LM Studio's server (lms server start)", (int)r.Width - 300, 12);
+            Ui.Text(msg, hx + 12, y + 1, 12, Ui.Bad);
+            if (Ui.Button(new Rectangle(hx + 22 + Ui.Measure(msg, 12), y - 3, 56, 20), "Retry", Ui.Style.Normal, true, 11)) model.Check();
+        }
+        if (busy && run is not null)
+        {
+            string t = $"{run.Progress}  ·  {Raylib.GetTime() - run.StartedAt:F0} s";
+            Ui.Text(Ui.Clip(t, 260, 12), r.X + r.Width - 12 - System.Math.Min(260, Ui.Measure(t, 12)), y + 1, 12, Ui.Dim);
+        }
+        else
+        {
+            const string ex = "try an example";
+            var er = new Rectangle(r.X + r.Width - 20 - Ui.Measure(ex, 12), y - 2, Ui.Measure(ex, 12) + 8, 18);
+            bool hov = Ui.Hover(er);
+            Ui.Text(ex, er.X + 4, y + 1, 12, hov ? Ui.Fg : Ui.Accent);
+            if (hov) Raylib.SetMouseCursor(MouseCursor.PointingHand);
+            if (hov && Raylib.IsMouseButtonPressed(MouseButton.Left))
+            {
+                var all = BriefSession.Examples(EnvironmentId);
+                _prompt.Set(all[_example++ % all.Length]);
+                _prompt.Focused = true;
+            }
+        }
+
+        var box = new Rectangle(r.X + 10, r.Y + 28, r.Width - 20 - 104, r.Height - 38);
+        if (_prompt.Frame(box, 14, !busy)) AskNow();
+        var btn = new Rectangle(r.X + r.Width - 10 - 96, box.Y, 96, box.Height);
+        if (busy) { if (Ui.Button(btn, "STOP", Ui.Style.Ghost, true, 14)) b.Cancel(); }
+        else if (Ui.Button(btn, "PLAN IT", Ui.Style.Primary, _prompt.Text.Trim().Length > 0, 15)) AskNow();
+    }
+
+    /// <summary>The model's answer in the sidebar: summary, questions, steps, problems and the operator's checks.</summary>
+    private int BriefCard(int x, int y, int cw)
+    {
+        if (_shown is not { } run || run.Busy) return y;
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        Ui.SectionTitle("From the written brief", x, y, x + cw - 30);
+        if (Ui.Button(new Rectangle(x + cw - 24, y - 3, 24, 20), "x", Ui.Style.Ghost, true, 12)) { _shown = null; return y; }
+        y += 22;
+        if (run.Error is string err)
+        {
+            y += Ui.Wrapped(err == "cancelled" ? "Stopped." : "The model could not answer: " + err, x, y, cw, 13, err == "cancelled" ? Ui.Dim : Ui.Bad, 3) + 10;
+            return y;
+        }
+        var r = run.Result!;
+        Ui.Text($"{run.Model ?? "model"}: {r.Rounds} round{(r.Rounds == 1 ? "" : "s")}, {r.Elapsed.TotalSeconds.ToString("0.0", inv)} s", x, y, 11, Ui.Faint);
+        if (run.LogDir is string dir && Ui.Button(new Rectangle(x + cw - 72, y - 3, 72, 18), "open log", Ui.Style.Ghost, true, 11))
+        {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = dir, UseShellExecute = true }); }
+            catch (Exception e) { Toast("Cannot open the folder: " + e.Message); }
+        }
+        y += 18;
+        if (r.Summary is string sum && sum.Length > 0) y += Ui.Wrapped(sum, x, y, cw, 13, Ui.Fg, 3) + 6;
+        if (r.Questions.Count > 0)
+        {
+            foreach (var q in r.Questions) { Raylib.DrawCircle(x + 4, y + 8, 3, Ui.Warn); y += Ui.Wrapped(q, x + 14, y, cw - 14, 13, Ui.Warn, 3) + 3; }
+            if (Ui.Button(new Rectangle(x, y + 2, 200, 24), "Answer in the request box", Ui.Style.Normal, true, 12))
+            {
+                _prompt.Set(run.Request.TrimEnd() + " ");
+                _prompt.Focused = true;
+            }
+            y += 32;
+        }
+        bool isLoaded = _loaded == run;
+        if (r.Plan is { } plan && isLoaded)
+        {
+            if (AsWritten is not null)
+            {
+                for (int i = 0; i < plan.Segments.Length; i++)
+                {
+                    Raylib.DrawCircle(x + 8, y + 8, 7, PlanOverlay.SegmentColor(i));
+                    Ui.TextCentered((i + 1).ToString(inv), new Rectangle(x + 1, y + 1, 14, 14), 10, new Color(12, 16, 24, 255));
+                    y += Ui.Wrapped(BriefSession.StepText(plan, plan.Segments[i], run.Pipeline.Map), x + 22, y + 1, cw - 22, 12, Ui.Fg, 2) + 3;
+                }
+                y += Ui.Wrapped("Shots of a moving subject are flown as written; to edit by hand, ask for a route only.", x, y, cw, 11, Ui.Faint, 2) + 4;
+            }
+            else y += Ui.Wrapped("Loaded as the route below: drag, add or delete waypoints like any route.", x, y, cw, 11, Ui.Faint, 2) + 4;
+            if (BriefSession.CameraText(plan) is string cam) y += Ui.Wrapped("camera: " + cam, x, y, cw, 12, CamColor, 2) + 4;
+        }
+        if (r.Problems.Count > 0)
+        {
+            Ui.Text("The model could not fix:", x, y, 12, Ui.Bad); y += 17;
+            foreach (var pr in r.Problems.Take(4)) { Raylib.DrawCircle(x + 4, y + 7, 3, Ui.Bad); y += Ui.Wrapped(pr, x + 14, y, cw - 14, 12, Ui.Bad, 2) + 3; }
+            if (r.Problems.Count > 4) { Ui.Text($"+{r.Problems.Count - 4} more (see the log)", x + 14, y, 11, Ui.Faint); y += 15; }
+            y += 4;
+        }
+        if (isLoaded && r.OperatorChecks.Count > 0)
+        {
+            Ui.Text("Only you can confirm these:", x, y, 12, Ui.Warn); y += 18;
+            for (int i = 0; i < r.OperatorChecks.Count; i++)
+            {
+                // the category check is the planner's category: ticking it is flying as Specific
+                bool isCategory = r.OperatorChecks[i].Contains("Specific category", StringComparison.Ordinal);
+                if (isCategory) { if (Category == OperatingCategory.Specific) run.Confirmed.Add(i); else run.Confirmed.Remove(i); }
+                bool on = run.Confirmed.Contains(i);
+                int th = Ui.Wrapped(isCategory ? (on ? "Flying as Specific category (you have the ENAC authorisation). " : "Tick to fly as Specific category (needs an ENAC authorisation): ") + r.OperatorChecks[i] : r.OperatorChecks[i], x + 28, y + 1, cw - 28, 12, on ? Ui.Dim : Ui.Fg, 2);
+                var row = new Rectangle(x, y - 2, cw, System.Math.Max(24, th + 6));
+                var bx = new Rectangle(x + 2, y + 1, 17, 17);
+                Ui.Box(bx, on ? Ui.Good : new Color(30, 36, 48, 255), 0.2f);
+                Ui.Outline(bx, on ? Ui.Good : Ui.Faint, 1.5f, 0.2f);
+                if (on)
+                {
+                    var ink = new Color(12, 16, 24, 255);
+                    Raylib.DrawLineEx(new Vector2(bx.X + 4, bx.Y + 9), new Vector2(bx.X + 7.5f, bx.Y + 12.5f), 2.5f, ink);
+                    Raylib.DrawLineEx(new Vector2(bx.X + 7.5f, bx.Y + 12.5f), new Vector2(bx.X + 13, bx.Y + 5), 2.5f, ink);
+                }
+                if (Ui.Hover(row)) Raylib.SetMouseCursor(MouseCursor.PointingHand);
+                if (Ui.Clicked(row))
+                {
+                    on = !on;
+                    if (on) run.Confirmed.Add(i); else run.Confirmed.Remove(i);
+                    if (isCategory) SetCategory(on ? OperatingCategory.Specific : OperatingCategory.OpenA3);
+                    // a consent check: the target in the route is briefed (the pre-flight check stops asking)
+                    if (BriefSession.SubjectOf(run, i) is string sid)
+                        for (int k = 0; k < Targets.Count; k++)
+                            if (Targets[k].SubjectId == sid) Targets[k] = Targets[k] with { Briefed = on };
+                }
+                y += (int)row.Height + 3;
+            }
+            y += 4;
+        }
+        if (r.Notes.Count > 0)
+        {
+            Ui.Text($"{r.Notes.Count} adjustment{(r.Notes.Count == 1 ? "" : "s")} by the software:", x, y, 11, Ui.Faint); y += 15;
+            foreach (var nt in r.Notes.Take(3)) y += Ui.Wrapped("· " + nt, x + 4, y, cw - 4, 11, Ui.Faint, 1) + 1;
+            if (r.Notes.Count > 3) { Ui.Text("(the rest in the log)", x + 4, y, 11, Ui.Faint); y += 14; }
+        }
+        Raylib.DrawLine(x, y + 8, x + cw, y + 8, Ui.Line);
+        return y + 18;
     }
 
     private static readonly Color CamColor = new(255, 214, 90, 255);
@@ -943,8 +1325,18 @@ internal sealed class MissionPlanner
     private void Fly()
     {
         Recheck();
-        if (Waypoints.Count == 0) { Toast("Add waypoints first"); return; }
+        if (_loaded is { AllConfirmed: false }) { Toast("Confirm the checks from the brief first (sidebar)"); return; }
+        if (AsWritten is { } aw)
+        {
+            if (_loaded is { Result.Ok: false }) { Toast("The plan from the brief still has problems: change the request and ask again"); return; }
+            var plan = (_loaded is not null ? BriefSession.Confirmed(_loaded) : aw) with { EndAction = EndAction, Category = Category };
+            foreach (var t in plan.Targets ?? []) if (t.SubjectId is string id && t.Briefed) Brief.Briefed.Add(id);
+            _app.LaunchMission(plan);
+            return;
+        }
+        if (Waypoints.Count == 0) { Toast("Add waypoints first, or ask the model"); return; }
         if (HasErrors) { Toast("Fix the errors in the pre-flight check first"); return; }
+        foreach (var t in Targets) if (t.SubjectId is string id && t.Briefed) _briefSession?.Briefed.Add(id);
         _app.LaunchMission(ToPlan(flown: true));
     }
 }

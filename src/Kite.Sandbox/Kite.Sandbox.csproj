@@ -9,5 +9,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Kite.Testbed\Kite.Testbed.csproj" />
+    <ProjectReference Include="..\Kite.Brief\Kite.Brief.csproj" />
   </ItemGroup>
 </Project>

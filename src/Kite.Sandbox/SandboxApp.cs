@@ -30,6 +30,10 @@ public sealed record SandboxOptions
     public string? Screen { get; init; }
     /// <summary>Mission to load in the planner and fly: "example" or a ShotPlan JSON file.</summary>
     public string? Mission { get; init; }
+    /// <summary>Opens the written-brief screen with this request and plans it.</summary>
+    public string? Brief { get; init; }
+    /// <summary>Screenshots of a brief: take the picture once the model has written this many steps (the live preview).</summary>
+    public int? ShotAtStep { get; init; }
     /// <summary>Wind panel tab to show: horizontal or vertical.</summary>
     public string? WindTab { get; init; }
     /// <summary>Window (or screenshot) size in pixels; null = 90 % of the monitor.</summary>
@@ -90,6 +94,9 @@ internal sealed class SandboxApp : IDisposable
     private int _windIdx;
     private BootMenu? _boot;
     private readonly Dictionary<string, MissionPlanner> _planners = new();
+    private BriefModel? _briefModel;
+    /// <summary>The local model for the written brief (one connection for every environment).</summary>
+    internal BriefModel BriefModel => _briefModel ??= new BriefModel();
     private bool _sessionStarted;
     private ShotPlan? _launchPlan;
     private bool _launchTakeoffSent;
@@ -159,8 +166,9 @@ internal sealed class SandboxApp : IDisposable
         bool skipBoot = _opt.ScenarioId is not null || _opt.Env is not null || _opt.ExternalAi || (shot && _opt.Screen != "boot");
         Reset();
         _sessionStarted = skipBoot;
-        _screen = _opt.Screen switch { "map" => AppScreen.Map, "boot" => AppScreen.Boot, "flight" => AppScreen.Flight, _ => skipBoot ? AppScreen.Flight : AppScreen.Boot };
+        _screen = _opt.Screen switch { "map" or "brief" => AppScreen.Map, "boot" => AppScreen.Boot, "flight" => AppScreen.Flight, _ => skipBoot ? AppScreen.Flight : AppScreen.Boot };
         if (_opt.Mission is string mission) LoadMissionOption(mission);
+        if (_opt.Brief is string brief) { _screen = AppScreen.Map; Planner.Ask(brief); }
 
         if (shot)
         {
@@ -257,9 +265,9 @@ internal sealed class SandboxApp : IDisposable
     {
         if (_boot is not null && System.Math.Abs(_bootScale - scale) < 0.01f) return;
         int sel = _boot?.Selected ?? -1, wind = _boot?.Wind ?? _windIdx;
-        bool map = _boot?.StartInMap ?? false;
+        int startIn = _boot?.StartIn ?? 0;
         _boot?.Dispose();
-        _boot = new BootMenu(this, _envId, scale) { Wind = wind, StartInMap = map };
+        _boot = new BootMenu(this, _envId, scale) { Wind = wind, StartIn = startIn };
         if (sel >= 0) _boot.Selected = sel;
         _bootScale = scale;
     }
@@ -284,11 +292,14 @@ internal sealed class SandboxApp : IDisposable
         _windIdx = boot.Wind;
         if (envChanged) Reset();
         _sessionStarted = true;
-        _screen = boot.StartInMap ? AppScreen.Map : AppScreen.Flight;
+        _screen = boot.StartIn switch { 1 or 2 => AppScreen.Map, _ => AppScreen.Flight };
+        if (boot.StartIn == 2) Planner.FocusPrompt();
     }
 
     internal void OpenMap() { _screen = AppScreen.Map; }
     internal void CloseMap() { _screen = AppScreen.Flight; }
+    /// <summary>F3: the map with the keyboard in the request box of the written brief.</summary>
+    internal void OpenBrief() { _screen = AppScreen.Map; Planner.FocusPrompt(); }
 
     private void LoadMissionOption(string mission)
     {
@@ -419,6 +430,13 @@ internal sealed class SandboxApp : IDisposable
             // with an external AI the simulation must run in real time
             if (_bridge is not null) { double ahead = _host.Time - clock.Elapsed.TotalSeconds; if (ahead > 0) Thread.Sleep((int)(ahead * 1000)); }
         }
+        // a request typed with --brief: wait (in real time) for the model's plan before the picture
+        if (_screen == AppScreen.Map && Planner.BriefWaiting)
+        {
+            var wait = System.Diagnostics.Stopwatch.StartNew();
+            while (Planner.BriefWaiting && wait.Elapsed.TotalSeconds < 300 && !(_opt.ShotAtStep is int k && Planner.PreviewSteps >= k)) { Planner.UpdateBrief(); Thread.Sleep(100); }
+            if (_opt.ShotAtStep is null) Planner.UpdateBrief();
+        }
         var (w, h) = _opt.Size ?? (1600, 900);
         UpdateUiScale(w, h);
         if (_screen == AppScreen.Boot) BootMenuFor(_uiScale);
@@ -470,7 +488,7 @@ internal sealed class SandboxApp : IDisposable
             if (wind > 0) cfg = cfg with { Simulation = new SimulationConfig { Wind = WindSpec.From(wind, 250, wind / 4) } };
             _host = new SimulationHost(cfg);
             _scenario = null;
-            Banner($"{env.Title}. F1 = help, Tab = map planner, Esc = menu. Enter = arm, T = take off, 3 = AI authority, F5..F9 = shots.");
+            Banner($"{env.Title}. F1 = help, Tab = map planner, F3 = tell the drone in words, Esc = menu. Enter = arm, T = take off, 3 = AI authority, F5..F9 = shots.");
         }
         if (_opt.ExternalAi)
         {
@@ -578,11 +596,15 @@ internal sealed class SandboxApp : IDisposable
         // ---- screens ----------------------------------------------------------------------------------------------
         if (_screen == AppScreen.Map)
         {
+            // typing in the request box: the keys are text; Esc leaves the box
+            if (Planner.Typing) { if (P(KeyboardKey.Escape)) Planner.Unfocus(); return; }
             if (P(KeyboardKey.Tab) || P(KeyboardKey.M) || P(KeyboardKey.Escape)) CloseMap();
+            if (P(KeyboardKey.F3)) Planner.FocusPrompt();
             if (P(KeyboardKey.P)) _paused = !_paused;
             return;
         }
         if (P(KeyboardKey.Tab) || (P(KeyboardKey.M) && !ctrl)) { OpenMap(); return; }
+        if (P(KeyboardKey.F3)) { OpenBrief(); return; }
         if (P(KeyboardKey.Escape)) { if (_help) _help = false; else { _screen = AppScreen.Boot; return; } }
 
         // ---- simulation -----------------------------------------------------------------------------------------
@@ -877,33 +899,43 @@ internal sealed class SandboxApp : IDisposable
                 }
             }
         }
-        if (_planners.GetValueOrDefault(_host.Scene.Id) is { } pl && pl.Waypoints.Count > 0)
+        // the route: the running plan's (every route segment, e.g. a plan from the written brief), else the planner's draft
+        var activePlan = _host.Laptop.ActivePlan;
+        var draft = _planners.GetValueOrDefault(_host.Scene.Id);
+        var shotNow = _host.Laptop.Shot;
+        var routeC = new Color(90, 170, 255, 255);
+        IReadOnlyList<Waypoint> wps = activePlan is not null
+            ? activePlan.Segments.Where(sg => sg.Preset == ShotPreset.Route && sg.Waypoints is not null).SelectMany(sg => sg.Waypoints!).ToList()
+            : (IReadOnlyList<Waypoint>?)draft?.Waypoints ?? [];
+        IEnumerable<RecordTarget> targets = activePlan?.Targets ?? (IEnumerable<RecordTarget>?)draft?.Targets ?? [];
+        // the path actually flown (curves at fly-by waypoints): the running one, or the planned one
+        if ((shotNow?.Path ?? (activePlan is null ? draft?.PlannedPath : null)) is { } flown)
         {
-            var routeC = new Color(90, 170, 255, 255);
             Vector3? last = null;
-            int active = _host.Laptop.Shot?.CurrentSegment?.Preset == ShotPreset.Route ? _host.Laptop.Shot.WaypointIndex : -1;
-            // the path actually flown (curves at fly-by waypoints): the running one, or the planned one
-            if ((_host.Laptop.Shot?.Path ?? pl.PlannedPath) is { } flown)
-                foreach (var (q, _, _) in flown.Samples(2.0))
-                {
-                    var v = R.V(q.Horizontal, -q.Z);
-                    if (last is Vector3 lv && Vector3.DistanceSquared(lv, v) > 1e-4f) Raylib.DrawLine3D(lv, v, routeC);
-                    last = v;
-                }
-            for (int i = 0; i < pl.Waypoints.Count; i++)
+            foreach (var (q, _, _) in flown.Samples(2.0))
             {
-                var wp = pl.Waypoints[i];
-                var v = R.V(new Vec2(wp.North, wp.East), wp.HeightM);
-                Raylib.DrawSphere(v, i == active ? 1.4f : 0.9f, i == active ? Color.Lime : routeC);
-                Raylib.DrawLine3D(v, R.V(new Vec2(wp.North, wp.East), 0.1), R.A(routeC, 0.35f));
+                var v = R.V(q.Horizontal, -q.Z);
+                if (last is Vector3 lv && Vector3.DistanceSquared(lv, v) > 1e-4f) Raylib.DrawLine3D(lv, v, routeC);
+                last = v;
             }
-            foreach (var t in pl.Targets)
-            {
-                if (t.SubjectId is not null) continue;
-                var v = R.V(new Vec2(t.North, t.East), t.HeightM);
-                Raylib.DrawSphereWires(v, 2.5f, 6, 8, new Color(236, 92, 220, 255));
-                Raylib.DrawLine3D(v, R.V(new Vec2(t.North, t.East), 0.1), new Color(236, 92, 220, 120));
-            }
+        }
+        // index of the active waypoint among all the route segments' waypoints
+        int active = -1;
+        if (shotNow?.CurrentSegment?.Preset == ShotPreset.Route && activePlan is not null)
+            active = activePlan.Segments.Take(shotNow.SegmentIndex).Where(sg => sg.Preset == ShotPreset.Route).Sum(sg => sg.Waypoints?.Length ?? 0) + shotNow.WaypointIndex;
+        for (int i = 0; i < wps.Count; i++)
+        {
+            var wp = wps[i];
+            var v = R.V(new Vec2(wp.North, wp.East), wp.HeightM);
+            Raylib.DrawSphere(v, i == active ? 1.4f : 0.9f, i == active ? Color.Lime : routeC);
+            Raylib.DrawLine3D(v, R.V(new Vec2(wp.North, wp.East), 0.1), R.A(routeC, 0.35f));
+        }
+        foreach (var t in targets)
+        {
+            if (t.SubjectId is not null) continue;
+            var v = R.V(new Vec2(t.North, t.East), t.HeightM);
+            Raylib.DrawSphereWires(v, 2.5f, 6, 8, new Color(236, 92, 220, 255));
+            Raylib.DrawLine3D(v, R.V(new Vec2(t.North, t.East), 0.1), new Color(236, 92, 220, 120));
         }
         // vertical structure of the wind: thermal / downburst columns near the drone and the shear layer
         var ws = _host.World.Wind;
@@ -975,5 +1007,9 @@ internal sealed class SandboxApp : IDisposable
     internal string? TrackedId => _trackedId;
     internal string? EnvironmentTitle => _host.Scene.Title;
 
-    public void Dispose() => _bridge?.Dispose();
+    public void Dispose()
+    {
+        _bridge?.Dispose();
+        _briefModel?.Dispose();
+    }
 }

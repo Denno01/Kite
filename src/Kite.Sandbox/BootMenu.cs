@@ -22,7 +22,8 @@ internal sealed class BootMenu : IDisposable
 
     public int Selected { get; set; }
     public int Wind { get; set; }
-    public bool StartInMap { get; set; }
+    /// <summary>0 = 3D flight, 1 = map planner, 2 = written brief.</summary>
+    public int StartIn { get; set; }
     public static readonly double[] WindSpeeds = [0, 5, 10, 20];
     private static readonly string[] WindLabels = ["Calm", "5 m/s", "10 m/s", "20 m/s storm"];
 
@@ -136,14 +137,20 @@ internal sealed class BootMenu : IDisposable
         Ui.Text(Wind == 0 ? "No wind. Change it any time with the WIND panel." : Wind == 3 ? "From 250°, 5 m/s gusts: beyond what the drone can hold. Try FORCE LAND." : $"From 250° (WSW) with {WindSpeeds[Wind] / 4:F2} m/s gusts.", x, y, 12, Ui.Faint);
         y += 34;
         Ui.SectionTitle("Start in", x, y, x + ow); y += 22;
-        StartInMap = Ui.Segmented(new Rectangle(x, y, ow, 34), ["3D flight", "Map planner"], StartInMap ? 1 : 0, 13) == 1; y += 42;
-        Ui.Text(StartInMap ? "Plan waypoints and targets first, then fly." : "Fly from the RC and the dashboard; Tab opens the map.", x, y, 12, Ui.Faint);
+        StartIn = Ui.Segmented(new Rectangle(x, y, ow, 34), ["3D flight", "Map planner", "Written brief"], StartIn, 13); y += 42;
+        Ui.Text(StartIn switch
+        {
+            1 => "Plan waypoints and targets first, then fly.",
+            2 => "The map, with a box to describe the shots in words.",
+            _ => "Fly from the RC and the dashboard; Tab opens the map.",
+        }, x, y, 12, Ui.Faint);
         y += 34;
         Ui.SectionTitle("Controls", x, y, x + ow); y += 24;
         void K(string k, string s) { Ui.Key(k, x, y); Ui.Text(s, x + Ui.Measure(k, 12) + 22, y + 2, 13, Ui.Dim); y += 26; }
         K("Enter", "arm");
         K("T", "take off, then 3 to give the AI authority");
         K("Tab", "map planner: waypoints and targets");
+        K("F3", "tell the drone in words (local model)");
         K("F1", "all controls");
 
         int by = (int)(o.Y + o.Height - (canResume ? 140 : 96));
@@ -162,6 +169,7 @@ internal sealed class BootMenu : IDisposable
             F("← →", "choose environment");
             F("Enter", "start");
             F("M", "start in the map");
+            F("B", "written brief");
             if (canResume) F("Esc", "resume");
         }
         Ui.Text("Simulation only: the CityLife site is urban airspace (Milano, Linate CTR) and needs an authorisation to fly for real.", m, h - 28, 12, Ui.Faint);
@@ -170,7 +178,8 @@ internal sealed class BootMenu : IDisposable
         if (Raylib.IsKeyPressed(KeyboardKey.Right)) Selected = (Selected + 1) % n;
         if (Raylib.IsKeyPressed(KeyboardKey.Left)) Selected = (Selected + n - 1) % n;
         if (Raylib.IsKeyPressed(KeyboardKey.Enter) || Raylib.IsKeyPressed(KeyboardKey.KpEnter)) action = Action.Start;
-        if (Raylib.IsKeyPressed(KeyboardKey.M)) { StartInMap = true; action = Action.Start; }
+        if (Raylib.IsKeyPressed(KeyboardKey.M)) { StartIn = 1; action = Action.Start; }
+        if (Raylib.IsKeyPressed(KeyboardKey.B)) { StartIn = 2; action = Action.Start; }
         if (canResume && Raylib.IsKeyPressed(KeyboardKey.Escape)) action = Action.Resume;
         return action;
     }

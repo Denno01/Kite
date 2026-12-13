@@ -71,6 +71,38 @@ public class MapKnowledgeTests
 public class IntentTests
 {
     [Fact]
+    public void ParsePartial_KeepsOnlyTheClosedSteps()
+    {
+        const string full = "{\"summary\":\"Orbit the \\\"copse\\\", then",
+            two = full + " follow\",\"steps\":[{\"action\":\"orbit\",\"place\":\"copse\",\"look\":{\"profile\":\"log\"}},{\"action\":\"goto\",\"place\":\"farmhouse\"},{\"action\":\"fol";
+        Assert.Null(IntentJson.ParsePartial(full, out int n0));
+        Assert.Equal(0, n0);
+        Assert.Equal("Orbit the \"copse\", then", IntentJson.PartialSummary(full));
+
+        var i = IntentJson.ParsePartial(two, out int n);
+        Assert.Equal(2, n);
+        Assert.Equal(["orbit", "goto"], i!.Steps!.Select(s => s.Action));
+        Assert.Equal("farmhouse", i.Steps![1].Place);
+
+        // the array closed and other fields after it: every step, nothing more
+        var done = IntentJson.ParsePartial("{\"summary\":\"s\",\"steps\":[{\"action\":\"hold\",\"durationS\":5}],\"end\":\"ret", out n);
+        Assert.Equal(1, n);
+        Assert.Equal("hold", done!.Steps![0].Action);
+    }
+
+    [Fact]
+    public void Preview_DrawsTheRouteOfAPartialIntent()
+    {
+        var scene = Environments.Find("default")!.Create();
+        var fcc = SimulationHost.DefaultFlightControl(scene);
+        var pipeline = new BriefPipeline(new ScriptedLlmClient(), new PlanningContext { Scene = scene, Site = fcc.Site, Limits = fcc.Limits });
+        var partial = IntentJson.ParsePartial("{\"summary\":\"x\",\"steps\":[{\"action\":\"orbit\",\"place\":\"copse\",\"heightM\":40},{\"act", out _);
+        var plan = pipeline.Preview(partial!);
+        Assert.NotNull(plan);
+        Assert.True(plan!.Segments[0].Waypoints!.Length >= 8);
+    }
+
+    [Fact]
     public void Parse_ToleratesFencesAndText()
     {
         var i = IntentJson.Parse("Here is the plan:\n```json\n{\"summary\":\"x\",\"steps\":[{\"action\":\"goto\",\"place\":\"copse\",\"heightM\":\"35\"}]}\n```", out var err);
@@ -110,6 +142,36 @@ public class CompilerTests
     }
 
     [Fact]
+    public void Goto_AnOpenPlaceInANoFlyZone_StopsOutsideIt()
+    {
+        // the farmyard is the keep-out zone round the farmhouse: the drone stops outside it, with the margin
+        var c = new IntentCompiler(Fixture.Map(Field), OperationalLimits.Default, Field.Site)
+            .Compile(Fixture.Intent(new IntentStep { Action = "goto", Place = "farmyard", HeightM = 30 }), new Vec3(0, 0, -30));
+        var w = c.Plan.Segments.Single().Waypoints!.Last();
+        var p = new Vec2(w.North, w.East);
+        Assert.All(Field.Site.Geofence.NoFlyZones, z => Assert.True(z.HorizontalClearance(p) >= OperationalLimits.Default.GeofenceMargin, $"{z.Name}: {z.HorizontalClearance(p):0.0} m"));
+        Assert.Contains(c.Notes, n => n.Contains("keep clear of a no-fly zone"));
+    }
+
+    [Fact]
+    public void Goto_EveryTower_StopsOutsideItsZone_WithinSight()
+    {
+        // a stand-off point pulled back into the pilot's sight must not end up inside the tower's zone
+        var city = Fixture.CityLife();
+        var map = Fixture.Map(city);
+        foreach (var tower in new[] { "torre-allianz", "torre-generali", "torre-pwc" })
+        {
+            var c = new IntentCompiler(map, OperationalLimits.Default, city.Site)
+                .Compile(Fixture.Intent(new IntentStep { Action = "goto", Place = tower, HeightM = 40 }), new Vec3(0, 0, -40));
+            var w = c.Plan.Segments.Single().Waypoints!.Last();
+            var p = new Vec2(w.North, w.East);
+            Assert.All(city.Site.Geofence.NoFlyZones.Where(z => z.HorizontalClearance(p) < 0),
+                z => Assert.Fail($"{tower}: inside '{z.Name}'"));
+            Assert.Equal(tower, w.LookAt);
+        }
+    }
+
+    [Fact]
     public void Goto_ABuilding_StopsShortOfIt()
     {
         var c = Compile(new IntentStep { Action = "goto", Place = "farmhouse", HeightM = 30 });
@@ -117,6 +179,7 @@ public class CompilerTests
         var place = Fixture.Map(Field).FindPlace("farmhouse")!;
         Assert.True((new Vec2(w.North, w.East) - place.At).Length >= place.RadiusM + IntentCompiler.BuildingStandoffM - 0.5);
         Assert.Contains(c.Notes, n => n.Contains("building"));
+        Assert.Equal("farmhouse", w.LookAt);                                     // and films it
     }
 
     [Fact]
@@ -232,14 +295,15 @@ public class PipelineTests
     }
 
     [Fact]
-    public async Task NoFlyZone_IsSentBackToTheModel()
+    public async Task NoFlyZone_DestinationIsMovedOutside_WithoutAskingTheModel()
     {
+        // the village is a no-fly zone: the drone stops at its edge (with the margin) and the note says so
         var into = Json(Fixture.Intent(new IntentStep { Action = "goto", Place = "village", HeightM = 30 }));
-        var fixedPlan = Json(Fixture.Intent(new IntentStep { Action = "goto", Place = "south-meadow", HeightM = 30 }));
-        var llm = new ScriptedLlmClient(into, fixedPlan);
+        var llm = new ScriptedLlmClient(into);
         var r = await new BriefPipeline(llm, Fixture.Context(Fixture.Default())).RunAsync("vai al villaggio");
-        Assert.True(r.Ok);
-        Assert.Contains("no-fly zone", llm.Requests[1][^1].Content);
+        Assert.True(r.Ok, string.Join("; ", r.Problems));
+        Assert.Single(llm.Requests);
+        Assert.Contains(r.Notes, n => n.Contains("keep clear of a no-fly zone"));
     }
 
     [Fact]

@@ -234,6 +234,7 @@ internal static class Hud
             "  R          return-home switch     L   low-speed switch (3 m/s)     Shift+K   KILL switch",
             "  Moving any stick in an automatic mode gives control to the pilot.",
             "OPERATOR (dashboard)          T take off   G land   Shift+G FORCE LAND   H return home   Space hold   Y traffic",
+            "  F3 WRITTEN BRIEF: the map opens with a request box; describe the shots in words, a local model draws the route",
             "  F4 director's look (camera suite)   F5 follow car   F6 orbit hiker   F7 dolly   F8 reveal   F9 brief example   F10 stop shot",
             "  F11 (or the button) clear warnings and resume the paused shot",
             "MAP PLANNER     Tab or M: full-screen map, waypoints and targets to record, FLY MISSION.  Esc: boot menu",

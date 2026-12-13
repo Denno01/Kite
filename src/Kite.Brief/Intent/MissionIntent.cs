@@ -148,6 +148,59 @@ public static class IntentJson
         }
     }
 
+    /// <summary>
+    /// The intent as far as the model has written it: the summary and the steps already closed, the step being written
+    /// left out. Used to draw the route while the answer streams in; null before the first step is complete.
+    /// </summary>
+    public static MissionIntent? ParsePartial(string text, out int steps)
+    {
+        steps = 0;
+        int depth = 0, lastEnd = -1, keyStart = -1;
+        bool inString = false, escaped = false, inSteps = false, closed = false;
+        string? lastString = null;
+        for (int i = 0; i < text.Length && !closed; i++)
+        {
+            char c = text[i];
+            if (inString)
+            {
+                if (escaped) escaped = false;
+                else if (c == '\\') escaped = true;
+                else if (c == '"') { inString = false; if (depth == 1) lastString = text[(keyStart + 1)..i]; }
+                continue;
+            }
+            switch (c)
+            {
+                case '"': inString = true; keyStart = i; break;
+                case '{': depth++; break;
+                case '[':
+                    depth++;
+                    if (depth == 2 && lastString == "steps") inSteps = true;
+                    break;
+                case '}':
+                    depth--;
+                    if (inSteps && depth == 2) { lastEnd = i; steps++; }
+                    break;
+                case ']':
+                    depth--;
+                    if (inSteps && depth == 1) closed = true;
+                    break;
+            }
+        }
+        if (steps == 0) return null;
+        int a = text.IndexOf('{');
+        if (a < 0 || a > lastEnd) return null;
+        try { return JsonSerializer.Deserialize<MissionIntent>(text[a..(lastEnd + 1)] + "]}", Options); }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary>The summary as far as the model has written it (the string may still be open), or null.</summary>
+    public static string? PartialSummary(string text)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(text, "\"summary\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)");
+        if (!m.Success) return null;
+        return m.Groups[1].Value.Replace("\\\"", "\"").Replace("\\n", " ").Replace("\\\\", "\\");
+    }
+
     public static string Serialize(MissionIntent intent) => JsonSerializer.Serialize(intent, Options);
 
     /// <summary>JSON schema of <see cref="MissionIntent"/>, given to the server to constrain the answer.</summary>

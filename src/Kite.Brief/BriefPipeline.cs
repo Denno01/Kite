@@ -71,6 +71,16 @@ public sealed class BriefPipeline(ILlmClient llm, PlanningContext ctx)
 
     public string SystemPrompt => Prompts.System(Map, ctx.Camera);
 
+    /// <summary>
+    /// The plan for an intent as far as the model has written it (<see cref="IntentJson.ParsePartial"/>), compiled
+    /// without the checks: for drawing the route while the answer streams in, never for flying. Null if it does not compile.
+    /// </summary>
+    public ShotPlan? Preview(MissionIntent partial)
+    {
+        try { return new IntentCompiler(Map, ctx.Limits, ctx.Site).Compile(partial, ctx.Start, ctx.Category).Plan; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
     public async Task<BriefResult> RunAsync(string request, Action<string>? progress = null, CancellationToken cancel = default)
     {
         var sw = Stopwatch.StartNew();
@@ -165,12 +175,14 @@ public sealed class BriefPipeline(ILlmClient llm, PlanningContext ctx)
         foreach (var r in compiled.Routes)
         {
             if (!r.StartKnown) notes.Add($"the route after the subject shot is checked from the subject's last known position; the hop itself is flown at {Map.TransitHeightM:0} m");
-            var wps = RoutePlanning.ClearHeightBands(segments[r.Segment].Waypoints!, ctx.Site, ctx.Limits, r.Start, out var raised);
+            // a route with a transit height starts with a straight climb to it (ShotExecutor): the legs start up there
+            var start = segments[r.Segment].TransitHeightM is double th && -r.Start.Z < th ? new Vec3(r.Start.X, r.Start.Y, -th) : r.Start;
+            var wps = RoutePlanning.ClearHeightBands(segments[r.Segment].Waypoints!, ctx.Site, ctx.Limits, start, out var raised);
             notes.AddRange(raised.Select(n => $"{n}"));
-            var fitted = RoutePlanning.FitCorners(wps, ctx.Site, ctx.Limits, r.Start, ObstacleAt);
+            var fitted = RoutePlanning.FitCorners(wps, ctx.Site, ctx.Limits, start, ObstacleAt);
             segments[r.Segment] = segments[r.Segment] with { Waypoints = fitted };
-            duration += RoutePlanning.Estimate(fitted, ctx.Limits, r.Start).DurationS;
-            foreach (var issue in RoutePlanning.Check(fitted, targets, ctx.Site, ctx.Limits, r.Start, ObstacleAt, ctx.Scene.LandUse, ctx.Category))
+            duration += RoutePlanning.Estimate(fitted, ctx.Limits, start).DurationS + (start.Z - r.Start.Z) / ctx.Limits.MaxClimbRate;
+            foreach (var issue in RoutePlanning.Check(fitted, targets, ctx.Site, ctx.Limits, start, ObstacleAt, ctx.Scene.LandUse, ctx.Category))
             {
                 int step = issue.Waypoint >= 0 && issue.Waypoint < r.WaypointStep.Length ? r.WaypointStep[issue.Waypoint] : -1;
                 string msg = $"{StepLabel(step)}: {issue.Message}";

@@ -15,3 +15,6 @@ validation-report/
 # local aerial imagery (licensed per user, see assets/maps/README.md)
 assets/maps/*.png
 assets/maps/*.jpg
+
+# brief runs from the sandbox (request, model transcript, plan): testers send these back
+logs/

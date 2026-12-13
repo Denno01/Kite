@@ -102,8 +102,9 @@ python tools/python/kite_client.py --takeoff                     # ...for exampl
 
 ## From a written brief (local model)
 
-`kite-brief` turns a request in Italian or English into a checked flight plan with a model running on this PC (LM
-Studio or Ollama, or a bundled llama.cpp server), and can fly it in the simulator:
+In the sandbox, **F3** opens the map with a request box. Type what to film in Italian or English. A model running on this
+PC (LM Studio or Ollama, or a bundled llama.cpp server) draws the route step by step while it writes. Edit the route if
+you like, confirm what only the operator can decide, and fly. `kite-brief` does the same from the command line, and can fly the plan headless:
 
 ```powershell
 dotnet run --project src/Kite.BriefCli -- plan --env default --model google/gemma-4-e4b --assume-briefed --fly `

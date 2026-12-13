@@ -93,6 +93,9 @@ public sealed class OpenAiCompatibleClient : ILlmClient, IDisposable
 
     public LlmConfig Config => _cfg;
 
+    /// <summary>Called (on the network thread) with the whole answer so far each time a piece streams in.</summary>
+    public Action<string>? OnContent { get; set; }
+
     /// <summary>The request body sent to the server (exposed for tests and logs).</summary>
     public JsonObject BuildRequest(IReadOnlyList<ChatMessage> messages, JsonNode? jsonSchema, bool stream)
     {
@@ -163,6 +166,7 @@ public sealed class OpenAiCompatibleClient : ILlmClient, IDisposable
             {
                 sb.Append(delta.GetValue<string>());
                 onProgress?.Invoke(sb.Length);
+                OnContent?.Invoke(sb.ToString());
             }
             if (Str(chunk?["choices"]?[0]?["finish_reason"]) == "length") truncated = true;
             if (chunk?["usage"] is JsonNode u && u.GetValueKind() == JsonValueKind.Object)
@@ -183,6 +187,25 @@ public sealed class OpenAiCompatibleClient : ILlmClient, IDisposable
             return resp.IsSuccessStatusCode;
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { return false; }
+    }
+
+    /// <summary>
+    /// The chat models the server offers (GET /v1/models), embedding models left out; null when the server cannot be
+    /// reached. LM Studio lists every downloaded model and loads the one asked for on the first request.
+    /// </summary>
+    public async Task<string[]?> ListModelsAsync(CancellationToken cancel = default)
+    {
+        try
+        {
+            using var resp = await _http.GetAsync("v1/models", cancel);
+            if (!resp.IsSuccessStatusCode) return null;
+            var doc = JsonNode.Parse(await resp.Content.ReadAsStringAsync(cancel));
+            if (doc?["data"] is not JsonArray data) return [];
+            return data.Select(m => Str(m?["id"])).OfType<string>()
+                       .Where(id => !id.Contains("embed", StringComparison.OrdinalIgnoreCase))
+                       .ToArray();
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException) { return null; }
     }
 
     private static int? Int(JsonNode? n) => n is not null && n.GetValueKind() == JsonValueKind.Number ? n.GetValue<int>() : null;

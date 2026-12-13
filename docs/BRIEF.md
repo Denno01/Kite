@@ -50,7 +50,48 @@ the software draws and checks, the operator approves.
 
    These are listed as operator checks.
 
-## Running it
+## In the sandbox (the tester's way)
+
+The request box sits at the bottom of the map planner. Press **F3** in the 3D view (or pick *Written brief* in the start
+menu, or press B there) and the map opens with the cursor in it.
+
+1. **Ask**: type or paste (Ctrl+V) what to film, in Italian or English. Enter (or *PLAN IT*) sends it; Shift+Enter
+   starts a new line; *try an example* fills one in. The dot next to the model's name is green when the server answers
+   (LM Studio on port 1234 by default, or `kite-llm.json`); a click on the name picks another model the server offers.
+2. **Watch it draw**: while the model writes, every step it closes is compiled and drawn on the map at once, each step
+   in its own colour, with a pulsing ring where the pen is. Above the box: the summary as it is being written, and the
+   step being written now.
+3. **The result**:
+   * a single route becomes the planner's route: waypoints you can drag, add and delete, with the usual pre-flight
+     check; *FLY MISSION*.
+   * a plan with shots of a moving subject (follow, orbit a person...) or several routes is shown and flown as written:
+     *FLY THE PLAN*.
+   The sidebar's *From the written brief* card has the summary, the steps, the camera settings, what the model could
+   not fix and the software's adjustments. *Answer in the request box* is for the model's questions.
+4. **Only you can confirm these**: consent, Specific category, crowded places, ND filter. Tick each one before flying.
+   Ticking a consent check also marks that subject as briefed in the route.
+
+**Errors on the map**:
+* **red** is a problem with the route itself (a no-fly zone, a building, the operating area, line of sight): drag the
+  waypoint;
+* **orange** is the Open A3 rule (150 m from residential, commercial and recreational areas). On a site that is
+  Specific category only (CityLife) no route can satisfy it, so it is one grouped entry with *I have the authorisation:
+  fly as Specific*. Ticking the brief's "needs the Specific category" check does the same.
+
+Hovering a red or orange waypoint or leg shows what is wrong with it. A click on the error chip at the top of the
+sidebar scrolls to the pre-flight check. `kite-brief check --env citylife --plan logs/brief/.../plan.json
+[--category specific]` prints the same check for a saved plan.
+
+Ctrl+Z goes back to the route you had before the request. Every request is logged to `logs/brief/<time>-<environment>/`
+(`request.txt`, `result.txt`, `transcript.txt`, `intent.json`, `plan.json`, `system-prompt.txt`); *open log* shows the
+folder. It is git-ignored, so testers zip it and send it back.
+
+```powershell
+# the map with a request already sent to the model
+dotnet run --project src/Kite.Sandbox -- --env citylife --brief "Gira attorno a Torre Generali, poi segui il jogger"
+```
+
+## Running it from the command line
 
 ```powershell
 # a model server: LM Studio (lms server start, with a model loaded) or Ollama
@@ -88,6 +129,5 @@ What a 4B model gets wrong, and how the software deals with it:
 
 ## Next
 
-* the in-app brief screen (text box, plan on the map, approve and fly);
 * the evaluation suite: a set of requests scored automatically, to compare models and prompts;
 * packaging (bundled llama.cpp server and model).
