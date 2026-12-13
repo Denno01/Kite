@@ -202,6 +202,44 @@ The sandbox's map planner shows the two layers separately (map knowledge vs. dro
 both, and flies it as a `route` ShotPlan through the laptop, after the same pilot steps as any shot (arm, take-off,
 switch to SHOT).
 
+### 7.2 Camera: director, camera operator, camera
+
+Four roles, each with one job:
+
+1. **The LLM (server, before the flight) is the director.** It writes the ShotPlan: the flight path, and the
+   `cameraSetup` (settings and framing) for the plan, its segments and its legs.
+2. **The camera operator (laptop, live) is the vision model.** It keeps the picture as the director asked: the gimbal's
+   frame offsets for the position, the zoom for the size, the subject's distance for the focus, and recording on and
+   off. It uses only detections and telemetry.
+3. **The drone's camera controller** (`Kite.FlightControl.Payload.CameraController`, in the FBW):
+   * accepts camera messages from the operator at any time, and from the AI only with AI authority;
+   * clips them to the camera's capabilities (`CameraSpec`) and reports each change in the verdict;
+   * gives the gimbal controller the current zoom, so frame offsets stay right at any focal length.
+4. **The camera** does autofocus, auto exposure and drives its zoom and focus motors, and reports a `CameraStatus`.
+   In the simulator this is `SimCamera`.
+
+The pre-flight check (`CameraPlanning`) stops a plan the camera cannot deliver. In the simulator, `ShotCompliance`
+measures the result against the request:
+* framing error;
+* subject size;
+* focus blur, from focal length, aperture and focus distance;
+* exposure error;
+* smear of the subject during the exposure.
+
+Scenario S58 holds a car on the right third at 4K 50p, shutter 180 degrees:
+* framing RMS about 0.04 of the half-frame;
+* size within 25 % of the request all the time;
+* sharp all the time;
+* smear about 7 px at 4K.
+
+The gimbal shapes its pan in world yaw, so the picture doesn't swing when the drone turns, and feeds forward the
+target's rate, so it holds a turning line of sight without lag.
+
+**Hardware note.** The real camera has to expose these controls. Use MAVLink Camera Protocol v2 (a camera definition
+file with aperture, shutter, ISO, focus and zoom) or the vendor's SDK. Small fixed-lens gimbal cameras cannot set
+aperture or focus and often zoom only digitally: describe the camera with `CameraSpec` (see `CameraSpec.FixedLens`)
+and the pre-flight check says what it cannot do.
+
 ## 8. Path to hardware
 
 The FBW is written against `IFlightComputer` and the HAL types, so moving to hardware means writing a HAL runtime,

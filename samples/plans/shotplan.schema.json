@@ -231,9 +231,15 @@
                       "description": "pan during the hover (or along the leg without a hover): +360 = one full clockwise turn"
                     }
                   }
+                },
+                "cameraSetup": {
+                  "$ref": "#/$defs/cameraSetup"
                 }
               }
             }
+          },
+          "cameraSetup": {
+            "$ref": "#/$defs/cameraSetup"
           }
         }
       }
@@ -295,6 +301,151 @@
     "independentCamera": {
       "type": "boolean",
       "description": "route segments: the gimbal aims the camera independently of the vehicle's heading; the nose follows the route and turns only as much as the gimbal's pan range needs (default false: the drone turns to point the camera)"
+    },
+    "cameraSetup": {
+      "$ref": "#/$defs/cameraSetup"
+    }
+  },
+  "$defs": {
+    "cameraSetup": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "the director's look: camera settings and framing. Set on the plan, refined on segments and waypoints (fields left out keep the outer value). The drone clips requests to what the camera can do and says so in the verdict; the planner's pre-flight check refuses what the camera cannot deliver",
+      "properties": {
+        "settings": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "every field optional: missing = the camera's current or default value",
+          "properties": {
+            "resolution": {
+              "type": "string",
+              "pattern": "^[0-9]+x[0-9]+$",
+              "description": "e.g. 3840x2160"
+            },
+            "frameRate": {
+              "type": "number",
+              "description": "frames per second",
+              "minimum": 1,
+              "maximum": 240
+            },
+            "exposure": {
+              "enum": [
+                "auto",
+                "manual",
+                "shutterPriority",
+                "aperturePriority"
+              ],
+              "description": "auto = camera decides; shutterPriority keeps the shutter (e.g. 180 deg) and adapts aperture then ISO; aperturePriority keeps the depth of field; manual fixes shutter and aperture (ISO auto unless given)"
+            },
+            "shutterS": {
+              "type": "number",
+              "description": "shutter time in seconds (0.01 = 1/100)",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            },
+            "shutterAngleDeg": {
+              "type": "number",
+              "description": "shutter as an angle at the frame rate: 180 = 1/(2 x fps), the cinema standard",
+              "exclusiveMinimum": 0,
+              "maximum": 360
+            },
+            "aperture": {
+              "type": "number",
+              "description": "f-number: 2.8 = f/2.8 (shallow depth of field), 8 = deep",
+              "minimum": 0.7,
+              "maximum": 64
+            },
+            "iso": {
+              "type": "number",
+              "description": "fixed ISO",
+              "minimum": 25,
+              "maximum": 409600
+            },
+            "isoMax": {
+              "type": "number",
+              "description": "highest ISO automatic exposure may use (noise limit)",
+              "minimum": 25,
+              "maximum": 409600
+            },
+            "nd": {
+              "type": "number",
+              "description": "ND filter factor (16 = ND16, 4 stops). Fitted before take-off unless the camera has a variable ND",
+              "minimum": 1
+            },
+            "exposureCompensationEv": {
+              "type": "number",
+              "description": "+ brighter, - darker",
+              "minimum": -5,
+              "maximum": 5
+            },
+            "whiteBalanceK": {
+              "type": "number",
+              "description": "colour temperature in kelvin; omit for automatic",
+              "minimum": 1500,
+              "maximum": 15000
+            },
+            "focus": {
+              "enum": [
+                "auto",
+                "subject",
+                "manual",
+                "infinity"
+              ],
+              "description": "subject = keep the tracked subject sharp (the vision model sends its distance)"
+            },
+            "focusDistanceM": {
+              "type": "number",
+              "description": "manual focus distance",
+              "exclusiveMinimum": 0
+            },
+            "focalLengthMm": {
+              "type": "number",
+              "description": "35 mm-equivalent focal length (zoom); omit when framing.subjectHeight drives the zoom",
+              "minimum": 5,
+              "maximum": 2000
+            },
+            "profile": {
+              "enum": [
+                "standard",
+                "flat",
+                "log"
+              ]
+            },
+            "record": {
+              "type": "boolean"
+            }
+          }
+        },
+        "framing": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "where the vision model keeps the subject: -1..1 across the frame (+x right, +y down)",
+          "properties": {
+            "subjectX": {
+              "type": "number",
+              "description": "0.33 = right third, -0.33 = left third",
+              "minimum": -1,
+              "maximum": 1
+            },
+            "subjectY": {
+              "type": "number",
+              "description": "+ = lower in the frame (headroom above)",
+              "minimum": -1,
+              "maximum": 1
+            },
+            "subjectHeight": {
+              "type": "number",
+              "description": "subject height as a fraction of the frame height; the zoom keeps it there",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            },
+            "leadRoom": {
+              "type": "boolean",
+              "description": "keep the subject on the side opposite to its motion"
+            }
+          }
+        }
+      }
     }
   }
 }

@@ -86,6 +86,8 @@ public sealed class SimulationHost
     public LaptopStation Laptop { get; }
     public SafetyMonitor Safety { get; }
     public FlightRecorder Recorder { get; }
+    /// <summary>How closely the recording matches the director's camera setup (framing, size, focus, exposure, smear).</summary>
+    public ShotCompliance Compliance { get; } = new();
 
     /// <summary>Electronic image stabilisation applied to the camera feed (what the viewer / the AI sees).</summary>
     public ElectronicStabilizer Stabilizer { get; }
@@ -133,6 +135,7 @@ public sealed class SimulationHost
         {
             _nextLaptopTime += 1.0 / Config.LaptopRateHz;
             Laptop.Tick(now);
+            Compliance.Sample(this);
         }
 
         // --- flight computer ---------------------------------------------------------------------------------
@@ -193,6 +196,13 @@ public sealed class SimulationHost
                 case HeartbeatMessage h:
                     Fbw.OnHeartbeat(h, now);
                     break;
+                case CameraMessage cm:
+                {
+                    var v = Fbw.OnCamera(cm, now);
+                    Recorder.Add(v);
+                    Downlink.Send(v, now);
+                    break;
+                }
             }
         }
 
@@ -213,6 +223,7 @@ public sealed class SimulationHost
         _motorCommands = outputs.Motors;
         _armedOutput = outputs.Armed;
         _gimbalCommand = outputs.Gimbal;
+        if (outputs.Camera is { } cameraSettings) World.Camera.Apply(cameraSettings);
 
         _eventBuffer.Clear();
         if (Fbw.DrainEvents(_eventBuffer) > 0)
@@ -227,6 +238,7 @@ public sealed class SimulationHost
         // camera pipeline: gimbal output -> electronic stabilisation -> quality statistics (only while flying)
         double fdt = 1.0 / FlightControlConfig.BaseRateHz;
         var cam = World.CameraAttitude;
+        Compliance.RecordPose(now, World.CameraPosition, cam);
         var eis = Stabilizer.Update(cam, fdt);
         if (Airborne)
         {

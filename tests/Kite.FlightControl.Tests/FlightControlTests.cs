@@ -368,3 +368,53 @@ public class ValidatorAndAuthorityTests
         Assert.Equal(RejectReason.WrongMode, v.Reject);
     }
 }
+
+public class CameraControllerTests
+{
+    [Fact]
+    public void FixedLens_RequestsAreClippedAndExplained()
+    {
+        var c = new Kite.FlightControl.Payload.CameraController(CameraSpec.FixedLens);
+        c.OnStatus(new Kite.Core.Camera.CameraStatus { Nd = 1, FrameRate = 30 });
+        var notes = new List<string>();
+        var s = c.Clip(new Kite.Core.Camera.CameraSettings
+        {
+            Aperture = 4, Focus = Kite.Core.Camera.FocusMode.Subject, FocusDistanceM = 12, Profile = Kite.Core.Camera.PictureProfile.Log,
+            Nd = 16, FrameRate = 120, ShutterS = 0.1,
+        }, airborne: true, notes);
+        Assert.Equal(2.0, s.Aperture);
+        Assert.Null(s.Focus);
+        Assert.Equal(Kite.Core.Camera.PictureProfile.Flat, s.Profile);
+        Assert.Null(s.Nd);                                     // filters change on the ground
+        Assert.Equal(60, s.FrameRate);
+        Assert.Equal(1.0 / 60, s.ShutterS!.Value, 9);          // never longer than a frame
+        Assert.Contains(notes, n => n.Contains("fixed aperture"));
+        Assert.Contains(notes, n => n.Contains("fixed-focus"));
+        Assert.Contains(notes, n => n.Contains("on the ground"));
+    }
+
+    [Fact]
+    public void ZoomCamera_RequestWithinLimits_PassesUnchanged()
+    {
+        var c = new Kite.FlightControl.Payload.CameraController(CameraSpec.Default);
+        var req = new Kite.Core.Camera.CameraSettings { Aperture = 4, FocalLengthMm = 50, FrameRate = 50, ShutterS = 0.01, Focus = Kite.Core.Camera.FocusMode.Subject, FocusDistanceM = 20 };
+        var notes = new List<string>();
+        Assert.Equal(req, c.Clip(req, airborne: true, notes));
+        Assert.Empty(notes);
+    }
+
+    [Fact]
+    public void Gimbal_FrameOffsetAccountsForZoom()
+    {
+        var cam = CameraSpec.Default;
+        var g = new GimbalController(cam) { ZoomRatio = 4 };
+        var state = VehicleState.AtRest(0, new Vec3(0, 0, -20), 0.2);
+        var point = new Vec3(40, 5, 0);
+        GimbalCommand cmd = default;
+        for (int i = 0; i < 400; i++) cmd = g.Update(GimbalTarget.Aim(point, 0.33, 0.1), state, 0.02, out _);
+        var att = Frames.CameraAttitude(state.Yaw, cmd.PitchRad, cmd.YawRelRad);
+        Assert.True(Frames.ProjectToImage(point, state.Position, att, cam.Zoomed(4), out double x, out double y));
+        Assert.Equal(0.33, x, 2);
+        Assert.Equal(0.1, y, 2);
+    }
+}

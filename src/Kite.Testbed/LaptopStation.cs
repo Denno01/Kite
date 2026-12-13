@@ -53,6 +53,10 @@ public sealed class LaptopStation
     public MotionObjective? LastObjectiveSent { get; private set; }
 
     public ShotExecutor? Shot { get; private set; }
+    /// <summary>The camera operator (the vision model's job): framing, zoom, focus and recording for the running plan.</summary>
+    public CameraOperator? CameraOp { get; private set; }
+    /// <summary>Last camera settings sent.</summary>
+    public Kite.Core.Camera.CameraSettings? LastCameraSent { get; private set; }
     public ShotPlan? ActivePlan { get; private set; }
 
     /// <summary>Raised for every message the laptop receives from the drone (used by the UDP bridge).</summary>
@@ -109,6 +113,13 @@ public sealed class LaptopStation
         _host.Uplink.Send(new ObjectiveMessage(Header(source, ttl ?? ObjectiveTtlS), objective), _host.Time);
     }
 
+    /// <summary>Sends camera settings now (AI by default: the camera operator; the operator's dashboard uses Operator).</summary>
+    public void SendCamera(Kite.Core.Camera.CameraSettings settings, MessageSource source = MessageSource.Ai)
+    {
+        LastCameraSent = settings;
+        _host.Uplink.Send(new CameraMessage(Header(source, 1.0), settings), _host.Time);
+    }
+
     /// <summary>Sends an arbitrary pre-built message (used by robustness tests to send stale, replayed or malformed traffic).</summary>
     public void SendRaw(object message) => _host.Uplink.Send(message, _host.Time);
 
@@ -117,6 +128,7 @@ public sealed class LaptopStation
     {
         ActivePlan = plan;
         Shot = new ShotExecutor(plan, _host.FlightControlConfig.Limits, _host.FlightControlConfig.Camera);
+        CameraOp = new CameraOperator(_host.FlightControlConfig.Camera);
         Shot.Start(_host.Time);
         DesignateSubject();
         StartPending = sendStartCommand;
@@ -142,6 +154,10 @@ public sealed class LaptopStation
     /// <summary>Stops the executor and asks the drone to leave Shot mode.</summary>
     public void StopShot(bool sendStopCommand = true)
     {
+        // stop recording (as the operator: the AI loses its authority as soon as the shot ends)
+        if (CameraOp is not null && LastTelemetry?.Camera?.Recording == true)
+            SendCamera(new Kite.Core.Camera.CameraSettings { Record = false }, MessageSource.Operator);
+        CameraOp = null;
         Shot = null;
         ActivePlan = null;
         StartPending = false;
@@ -215,7 +231,7 @@ public sealed class LaptopStation
         var subject = subjectId is null ? null : _host.World.Subjects.FirstOrDefault(s => s.Id == subjectId);
         Tracker.Occluded = _host.World.Faults.TrackerOcclusion;
         if (subject is not null)
-            track = Tracker.Observe(time, subject, _host.World.CameraPosition, _host.World.CameraAttitude, _host.World.Config.Camera);
+            track = Tracker.Observe(time, subject, _host.World.CameraPosition, _host.World.CameraAttitude, _host.World.Camera.Current);
         if (track is not null) LastTrack = track;
 
         if (LastTelemetry is null) return;
@@ -245,6 +261,14 @@ public sealed class LaptopStation
         }
 
         var objective = Shot.Update(time, LastTelemetry, track);
+        // the camera operator frames the subject as the director asked (gimbal offsets) and drives zoom, focus, recording
+        if (CameraOp is not null && !Shot.IsFinished)
+        {
+            var gimbal = objective?.Gimbal;
+            var cam = CameraOp.Update(time, Shot.CurrentCameraSetup, LastTelemetry, track, Shot.RecordingNow, ref gimbal);
+            if (objective is not null && !ReferenceEquals(gimbal, objective.Gimbal)) objective = objective with { Gimbal = gimbal };
+            if (cam is not null) SendCamera(cam);
+        }
         if (objective is not null) SendObjective(objective);
 
         if (Shot.IsFinished)

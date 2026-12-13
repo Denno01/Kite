@@ -317,6 +317,12 @@ internal sealed class SandboxApp : IDisposable
         _launchPlan = plan;
         _launchTakeoffOnly = false;
         _launchTakeoffSent = false;
+        // the crew fits the ND filter the plan asks for (only possible on the ground)
+        if (plan.CameraSetup?.Settings?.Nd is double nd && _host.World.OnGround)
+        {
+            _host.Laptop.SendCamera(new Kite.Core.Camera.CameraSettings { Nd = nd }, MessageSource.Operator);
+            Banner($"Crew: ND{nd:0} filter fitted. Mission: the pilot arms and switches to SHOT, the operator takes off and starts the route");
+        }
         _launchWaitSince = double.NaN;
         RecordedS.Clear();
         LaunchStatus = "launching...";
@@ -615,6 +621,7 @@ internal sealed class SandboxApp : IDisposable
             if (P(KeyboardKey.H)) { laptop.SendCommand(CommandType.ReturnHome); Banner("Operator: return home"); }
             if (P(KeyboardKey.Space)) { laptop.SendCommand(CommandType.Hold); Banner("Operator: hold"); }
             if (P(KeyboardKey.Y)) { laptop.SendCommand(CommandType.TrafficAvoid); Banner("Operator: manned traffic, descend"); }
+            if (P(KeyboardKey.F4)) StartPlan(ShotLibrary.DirectorsLook());
             if (P(KeyboardKey.F5)) StartPlan(ShotLibrary.Follow("red-car", 15, 12));
             if (P(KeyboardKey.F6)) StartPlan(ShotLibrary.Orbit("hiker", 20, 12, 12));
             if (P(KeyboardKey.F7)) StartPlan(ShotLibrary.Dolly("hiker", 40, 12, 2, 10));
@@ -795,6 +802,9 @@ internal sealed class SandboxApp : IDisposable
         var eis = _host.Stabilizer;
         var att = eis.Enabled ? eis.Output : w.CameraAttitude;
         double fov = eis.Enabled ? eis.OutputVerticalFovDeg : w.Config.Camera.VerticalFovDeg;
+        // the zoom narrows the field of view
+        double zoom = System.Math.Max(1, w.Camera.ZoomRatio);
+        fov = 2 * System.Math.Atan(System.Math.Tan(0.5 * fov * MathUtil.Deg2Rad) / zoom) * MathUtil.Rad2Deg;
         var pos = w.CameraPosition;
         var fwd = att.Rotate(Vec3.UnitX);
         var upv = att.Rotate(-Vec3.UnitZ);
@@ -814,6 +824,10 @@ internal sealed class SandboxApp : IDisposable
         var gc = new Color(255, 255, 255, 70);
         Raylib.DrawLine(w / 3, 0, w / 3, h, gc); Raylib.DrawLine(2 * w / 3, 0, 2 * w / 3, h, gc);
         Raylib.DrawLine(0, h / 3, w, h / 3, gc); Raylib.DrawLine(0, 2 * h / 3, w, 2 * h / 3, gc);
+        // exposure: the picture washes out when overexposed and darkens when underexposed
+        double ev = _host.World.Camera.Status.ExposureErrorEv;
+        if (ev > 0.3) Raylib.DrawRectangle(0, 0, w, h, new Color(255, 255, 255, (int)System.Math.Min(190, 45 * ev)));
+        else if (ev < -0.3) Raylib.DrawRectangle(0, 0, w, h, new Color(0, 0, 0, (int)System.Math.Min(210, 50 * -ev)));
         Raylib.EndTextureMode();
     }
 

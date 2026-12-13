@@ -258,6 +258,9 @@ public sealed class GimbalController
     private readonly CameraSpec _cam;
     private readonly double _tanH, _tanV;
     private double _pitch, _yaw, _pitchRate, _yawRate;
+    // pan is shaped in WORLD yaw, so the drone turning does not swing the picture; the target's own rate is fed forward
+    private double _yawWorld = double.NaN;
+    private double _pitchTarget = double.NaN, _yawTarget = double.NaN, _pitchTargetRate, _yawTargetRate;
     /// <summary>Bandwidth of the command shaping (Hz): smooth, film-like camera moves without steps.</summary>
     public double SmoothingHz { get; init; } = 1.5;
     private GimbalTarget? _last;
@@ -270,6 +273,9 @@ public sealed class GimbalController
     }
 
     public GimbalCommand Current => new(_pitch, _yaw);
+
+    /// <summary>Current zoom (1 = wide): a frame offset is a fraction of the field of view, which zoom narrows.</summary>
+    public double ZoomRatio { get; set; } = 1;
 
     /// <param name="target">Null = keep the last target.</param>
     /// <param name="limited">True if the request had to be clamped by a mechanical limit.</param>
@@ -284,7 +290,8 @@ public sealed class GimbalController
         if (t.Mode == GimbalMode.LookAt && t.LookAt.IsFinite)
         {
             double fx = MathUtil.Clamp(t.FrameOffsetX, -1, 1), fy = MathUtil.Clamp(t.FrameOffsetY, -1, 1);
-            (pitchDes, double camYaw) = SolveAim(t.LookAt - state.Position, fx * _tanH, fy * _tanV);
+            double z = System.Math.Max(1, double.IsFinite(ZoomRatio) ? ZoomRatio : 1);
+            (pitchDes, double camYaw) = SolveAim(t.LookAt - state.Position, fx * _tanH / z, fy * _tanV / z);
             yawRelDes = MathUtil.WrapPi(camYaw - state.Yaw);
             if ((t.LookAt - state.Position).HorizontalLength < 0.5) yawRelDes = _yaw;
         }
@@ -302,17 +309,41 @@ public sealed class GimbalController
         pitchDes = MathUtil.Clamp(pitchDes, pMin, pMax);
         yawRelDes = MathUtil.Clamp(yawRelDes, -yMax, yMax);
 
-        // critically damped 2nd-order shaping with a rate limit: no steps, no overshoot
+        // Critically damped 2nd-order shaping with a rate limit: a jump in the target is followed smoothly, without
+        // overshoot. The target's own rate is fed forward, so a steadily turning line of sight (a subject crossing,
+        // a car cornering) is tracked without lag, which matters once the camera is zoomed in. Pan is shaped in world
+        // yaw: when the drone turns, the picture does not swing with it.
         double maxRate = _cam.MaxRateDegPerSec * MathUtil.Deg2Rad, h = System.Math.Max(dt, 0), wn = MathUtil.TwoPi * SmoothingHz;
-        void Shape(ref double x, ref double v, double target)
+        if (double.IsNaN(_yawWorld)) _yawWorld = MathUtil.WrapPi(state.Yaw + _yaw);
+        double yawWorldDes = MathUtil.WrapPi(state.Yaw + yawRelDes);
+        TargetRate(ref _pitchTarget, ref _pitchTargetRate, pitchDes, h, maxRate);
+        TargetRate(ref _yawTarget, ref _yawTargetRate, yawWorldDes, h, maxRate);
+        void Shape(ref double x, ref double v, double target, double targetRate)
         {
-            v += ((target - x) * wn * wn - 2 * wn * v) * h;
+            v += (MathUtil.WrapPi(target - x) * wn * wn + 2 * wn * (targetRate - v)) * h;
             v = MathUtil.Clamp(v, -maxRate, maxRate);
             x += v * h;
         }
-        Shape(ref _pitch, ref _pitchRate, pitchDes);
-        Shape(ref _yaw, ref _yawRate, yawRelDes);
+        Shape(ref _pitch, ref _pitchRate, pitchDes, _pitchTargetRate);
+        Shape(ref _yawWorld, ref _yawRate, yawWorldDes, _yawTargetRate);
+        _yawWorld = MathUtil.WrapPi(_yawWorld);
+        _pitch = MathUtil.Clamp(_pitch, pMin, pMax);
+        double rel = MathUtil.WrapPi(_yawWorld - state.Yaw);
+        if (System.Math.Abs(rel) > yMax) { rel = MathUtil.Clamp(rel, -yMax, yMax); _yawWorld = MathUtil.WrapPi(state.Yaw + rel); }
+        _yaw = rel;
         return Current;
+    }
+
+    /// <summary>Smoothed rate of a target angle (rad/s) for feed-forward; jumps (a new target) are not counted as motion.</summary>
+    private static void TargetRate(ref double prev, ref double rate, double target, double h, double maxRate)
+    {
+        if (double.IsNaN(prev) || !(h > 0)) { prev = target; rate = 0; return; }
+        double d = MathUtil.WrapPi(target - prev);
+        prev = target;
+        if (System.Math.Abs(d) > 5 * MathUtil.Deg2Rad) { rate = 0; return; }
+        double raw = MathUtil.Clamp(d / h, -maxRate, maxRate);
+        // targets arrive in steps (objectives at 10-20 Hz): average over 0.4 s so the steps do not shake the camera
+        rate += (raw - rate) * System.Math.Min(1, h / 0.4);
     }
 
     /// <summary>
@@ -343,5 +374,9 @@ public sealed class GimbalController
     }
 
     /// <summary>Forgets the target and returns the camera towards a neutral forward view.</summary>
-    public void SetNeutral(double pitchRad = -0.2) => _last = GimbalTarget.Angles(pitchRad, 0);
+    public void SetNeutral(double pitchRad = -0.2)
+    {
+        _last = GimbalTarget.Angles(pitchRad, 0);
+        _yawWorld = _pitchTarget = _yawTarget = double.NaN;
+    }
 }

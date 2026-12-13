@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Kite.Core.Camera;
 using Kite.Core.Math;
 
 namespace Kite.Core.Messages;
@@ -149,9 +150,14 @@ public sealed record ObjectiveMessage(MessageHeader Header, MotionObjective Obje
 public sealed record CommandMessage(MessageHeader Header, VehicleCommand Command);
 /// <summary>Keep-alive from the laptop (send at 5 Hz or more even when idle).</summary>
 public sealed record HeartbeatMessage(MessageHeader Header);
+/// <summary>Camera settings as received over the link (only the fields that are set change). See docs/PROTOCOL.md.</summary>
+public sealed record CameraMessage(MessageHeader Header, CameraSettings Settings);
 
 /// <summary>
 /// Subject estimate produced by the tracker on the laptop (or by the simulated tracker in the sandbox).
 /// Confidence in [0,1]; Visible = false when the subject is currently not detected (prediction only).
 /// </summary>
-public readonly record struct SubjectTrack(double Time, string SubjectId, Vec3 Position, Vec3 Velocity, double Confidence, bool Visible);
+/// <remarks>Image-space detection (what a vision model reports): ImageX and ImageY in -1..1 like
+/// <see cref="GimbalTarget.FrameOffsetX"/>, ImageHeight the subject's height as a fraction of the frame height.</remarks>
+public readonly record struct SubjectTrack(double Time, string SubjectId, Vec3 Position, Vec3 Velocity, double Confidence, bool Visible,
+    double? ImageX = null, double? ImageY = null, double? ImageHeight = null);

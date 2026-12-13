@@ -104,12 +104,40 @@ declares the laptop link lost. In Shot mode it brakes and holds, and after **10 
 link never resumes a shot automatically: the operator must send `resumeShot` (or `startShot`). While the drone is
 not in Shot mode the laptop should stop streaming objectives (they are only rejected) and keep tracking.
 
+### 4.4 Camera (`type: "camera"`)
+
+Camera settings: every field is optional and only the fields present change.
+
+```json
+{"resolution":"3840x2160","frameRate":50,"exposure":"shutterPriority","shutterAngleDeg":180,"isoMax":800,
+ "nd":16,"whiteBalanceK":5600,"focus":"subject","focusDistanceM":31.5,"focalLengthMm":49,"profile":"log","record":true}
+```
+
+| Field | Meaning |
+|---|---|
+| `resolution`, `frameRate`, `profile` | format: `"3840x2160"`, fps, `standard` / `flat` / `log` |
+| `exposure` | `auto`; `shutterPriority` (shutter fixed, the camera adapts aperture then ISO); `aperturePriority` (depth of field fixed); `manual` (shutter and aperture fixed, ISO fixed or auto) |
+| `shutterS` or `shutterAngleDeg` | shutter as a time, or as an angle at the frame rate (180 = 1/(2 x fps)) |
+| `aperture`, `iso`, `isoMax` | f-number; fixed ISO; highest ISO the auto exposure may use |
+| `nd` | ND filter factor (16 = ND16). Without a variable ND it is the filter fitted **before take-off**: in flight a change is refused |
+| `exposureCompensationEv`, `whiteBalanceK` | +/- EV; colour temperature (omit for auto) |
+| `focus`, `focusDistanceM` | `auto` (frame centre), `subject` (the vision model keeps sending the subject's distance), `manual`, `infinity` |
+| `focalLengthMm` | zoom, 35 mm-equivalent |
+| `record` | start / stop recording |
+
+The operator may set the camera at any time. The AI may only set it while it has authority (Shot mode, pilot's
+switch in SHOT). The drone clips every request to what the camera can do and answers with a verdict: `accepted`,
+or `modified` with constraint `cameraLimit` and a `detail` saying what changed (e.g. `camera: fixed aperture f/2.0;
+fixed-focus lens: focus cannot be set`). The camera is a payload: nothing here can change how the drone flies.
+
 ## 5. Drone to laptop
 
 * `telemetry` (10 Hz): mode, armed, landed, position, velocity, attitude `[w,x,y,z]`, altitude, distances from home and
   pilot, gimbal, battery, link states, active failsafes, estimator health, reference and active target, last verdict,
   pre-arm failures, status text, low-speed mode, current speed limit, `forcedLandingInS` (seconds until the battery
-  forces a landing: the critical countdown, or an estimate from the drain rate when under 5 minutes).
+  forces a landing: the critical countdown, or an estimate from the drain rate when under 5 minutes), `camera` (the
+  settings actually in use, `zoomRatio`, `focusDistanceM`, `recording`, and `exposureErrorEv`, the metered exposure
+  error: + overexposed).
 * `verdict` (one per objective or command):
   `{"time":..,"source":"ai","sequence":42,"kind":"modified","constraints":"altitudeCeiling, noFlyZone","reject":"none","detail":null}`
 * `event`: mode changes, failsafes, rejections (rate-limited): `{"time":..,"severity":"warning","category":"mode","message":".."}`
@@ -134,6 +162,31 @@ The server's large model turns a preset or a free-text prompt into a **ShotPlan*
 (`Kite.Shots.ShotExecutor`, or your own) turns that plan into objectives. Schema:
 [samples/plans/shotplan.schema.json](../samples/plans/shotplan.schema.json). Examples, including the brief's Italian
 prompt: [samples/plans/](../samples/plans/).
+
+### 7.0 The director's look (`cameraSetup`)
+
+A plan, a segment and a route waypoint can each carry a `cameraSetup`: camera `settings` (the fields of section 4.4)
+and `framing`.
+
+* `subjectX` and `subjectY` put the subject in the frame, -1..1 (+x right, +y down): 0.33 is the right third.
+* `subjectHeight` is the height of the subject's box as a fraction of the frame height. The zoom keeps it there.
+* `leadRoom` keeps the subject on the side opposite to its motion.
+
+Inner levels refine outer ones field by field. Example:
+[samples/plans/directors-look.json](../samples/plans/directors-look.json).
+
+The flight path comes from the plan. The look is held live by the **camera operator** on the laptop, the job of the
+small vision model (`Kite.Shots.CameraOperator`). It:
+
+* sends the settings when a segment or leg starts, and records only while it should;
+* places the subject with the gimbal's frame offset, corrected by what the detector sees;
+* zooms to the requested size, but widens when the subject sweeps across the view or nears the edge, and zooms out to
+  find it again when it is lost;
+* in `subject` focus, keeps sending the subject's distance.
+
+Before take-off, `Kite.Shots.CameraPlanning.Check` compares every setup with the camera and the expected light. It
+refuses an aperture the lens lacks, a shutter longer than a frame, focus on a fixed-focus lens, or more light than any
+ND filter can take (and says which ND to fit). It warns about digital zoom and shutters far from 180 degrees.
 
 ### 7.1 Routes and record targets
 

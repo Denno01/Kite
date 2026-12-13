@@ -52,6 +52,8 @@ public struct SensorFrame
     public MagSample? Mag;
     public BatterySample Battery;
     public GimbalState Gimbal;
+    /// <summary>Camera status as the camera reports it (settings in use, zoom, focus, metered exposure); null without a camera.</summary>
+    public Camera.CameraStatus? Camera;
 }
 
 /// <summary>
@@ -88,7 +90,8 @@ public struct MotorOutputs
 public readonly record struct GimbalCommand(double PitchRad, double YawRelRad);
 
 /// <summary>Output of one flight-computer step.</summary>
-public readonly record struct FlightOutputs(MotorOutputs Motors, GimbalCommand Gimbal, bool Armed);
+/// <remarks><c>Camera</c>: settings to send to the camera on this step (already checked against what it can do), or null.</remarks>
+public readonly record struct FlightOutputs(MotorOutputs Motors, GimbalCommand Gimbal, bool Armed, Camera.CameraSettings? Camera = null);
 
 /// <summary>Position of the 3-position mode switch on the pilot's transmitter.</summary>
 public enum RcModeSwitch { Manual = 0, Hold = 1, Shot = 2 }

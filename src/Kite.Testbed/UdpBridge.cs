@@ -47,6 +47,7 @@ public sealed class UdpBridge : IDisposable
                 WireType.Objective => r.Message.Objective,
                 WireType.Command => r.Message.Command,
                 WireType.Heartbeat => r.Message.Heartbeat,
+                WireType.Camera => r.Message.Camera,
                 _ => null,
             };
             if (msg is not null) { _host.Laptop.SendRaw(msg); n++; }

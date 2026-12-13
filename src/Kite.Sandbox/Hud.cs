@@ -88,11 +88,12 @@ internal static class Hud
 
         // ---- AI / laptop panel (right) --------------------------------------------------------------------------
         int rx = w - 500, ry = 40;
+        var laptop0 = host.Laptop;
         if (app.ShowPip)
         {
             var pip = app.PipTexture.Texture;
             var tex = (Width: 480, Height: 270); // logical size; the texture itself is rendered at the physical size
-            Raylib.DrawRectangle(rx - 4, ry - 4, tex.Width + 8, tex.Height + 44, Panel);
+            Raylib.DrawRectangle(rx - 4, ry - 4, tex.Width + 8, tex.Height + 80, Panel);
             Raylib.DrawTexturePro(pip, new Rectangle(0, 0, pip.Width, -pip.Height), new Rectangle(rx, ry, tex.Width, tex.Height), Vector2.Zero, 0, Color.White);
             if (app.RecordingTarget is string rec)
             {
@@ -107,7 +108,20 @@ internal static class Hud
             var (es, eh) = app.FootageEis;
             bool on = host.Stabilizer.Enabled;
             T($"shake {rs:F2}/{es:F2} deg  horizon {rh:F2}/{eh:F2} deg  (gimbal/EIS)  EIS {(on ? "ON" : "off")} [E]{(host.Stabilizer.Saturated ? " CROP LIMIT" : "")}", rx, ry + tex.Height + 22, 14, on ? Good : Dim);
-            ry += tex.Height + 50;
+            // the camera: what it is recording with, and how close the picture is to the director's request
+            var cs = host.World.Camera.Status;
+            string res = cs.Resolution.StartsWith("3840") ? "4K" : cs.Resolution.StartsWith("1920") ? "HD" : cs.Resolution;
+            string focus = cs.FocusDistanceM > 999 ? "inf" : $"{cs.FocusDistanceM:0.0} m";
+            T($"CAM {res}{cs.FrameRate:0}p {cs.Profile.ToString().ToLowerInvariant()}  f/{cs.Aperture:0.0}  1/{1 / cs.ShutterS:0}  ISO {cs.Iso:0}  ND{cs.Nd:0}  {cs.FocalLengthMm:0} mm  focus {focus}  {cs.ExposureErrorEv:+0.0;-0.0} EV{(cs.Recording ? "  REC" : "")}",
+                rx, ry + tex.Height + 40, 14, System.Math.Abs(cs.ExposureErrorEv) > 0.7 ? Warn : cs.Recording ? Text : Dim);
+            var cmp = host.Compliance;
+            string director = laptop0.CameraOp?.Setup is null ? "director: no camera setup in this plan (F4: director's look)"
+                : double.IsNaN(cmp.FramingError) ? "director: waiting for the subject in frame"
+                : $"director: framing {cmp.FramingError:0.00} (RMS {cmp.FramingRms:0.00})  size {cmp.SubjectHeight * 100:0}%" +
+                  (laptop0.CameraOp.DesiredHeight is double dh ? $"/{dh * 100:0}%" : "") +
+                  $"  focus blur {cmp.BlurPx:0.0} px  smear {cmp.MotionBlurPx:0.0} px";
+            T(director, rx, ry + tex.Height + 58, 14, laptop0.CameraOp?.Setup is null ? Dim : cmp.FramingError < 0.15 && cmp.BlurPx <= 2 ? Good : Warn);
+            ry += tex.Height + 86;
         }
         Raylib.DrawRectangle(rx - 4, ry, 488, 184, Panel);
         T("LAPTOP / AI", rx + 6, ry + 8, 18, Dim);
@@ -129,7 +143,9 @@ internal static class Hud
         if (tel.LastVerdict is { } v && v.Time > app.WarningsClearedAt)
         {
             var c = v.Kind switch { VerdictKind.Accepted => Good, VerdictKind.Modified => Warn, _ => Bad };
-            string detail = v.Kind == VerdictKind.Rejected ? $"{v.Reject} {v.Detail}" : v.Constraints == ConstraintFlags.None ? "executed as requested" : "clipped: " + v.Constraints;
+            string detail = v.Kind == VerdictKind.Rejected ? $"{v.Reject} {v.Detail}"
+                : v.Constraints.HasFlag(ConstraintFlags.CameraLimit) ? v.Detail ?? "camera request clipped"
+                : v.Constraints == ConstraintFlags.None ? "executed as requested" : "clipped: " + v.Constraints;
             T($"last verdict: {v.Source} #{v.Sequence} {v.Kind}", rx + 6, ry + 76, 16, c);
             T(Clip(detail, 60), rx + 6, ry + 96, 14, c);
         }
@@ -218,7 +234,7 @@ internal static class Hud
             "  R          return-home switch     L   low-speed switch (3 m/s)     Shift+K   KILL switch",
             "  Moving any stick in an automatic mode gives control to the pilot.",
             "OPERATOR (dashboard)          T take off   G land   Shift+G FORCE LAND   H return home   Space hold   Y traffic",
-            "  F5 follow car   F6 orbit hiker   F7 dolly   F8 reveal   F9 brief example   F10 stop shot",
+            "  F4 director's look (camera suite)   F5 follow car   F6 orbit hiker   F7 dolly   F8 reveal   F9 brief example   F10 stop shot",
             "  F11 (or the button) clear warnings and resume the paused shot",
             "MAP PLANNER     Tab or M: full-screen map, waypoints and targets to record, FLY MISSION.  Esc: boot menu",
             "FAULTS (Ctrl+)  1 laptop link  2 RC link  3 GNSS  4 gust  5 battery 20%  6 motor damage",

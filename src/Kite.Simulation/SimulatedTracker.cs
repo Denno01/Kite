@@ -72,7 +72,16 @@ public sealed class SimulatedTracker
             var noise = new Vec3(_rng.NextGaussian(sigma), _rng.NextGaussian(sigma), 0);
             var vNoise = new Vec3(_rng.NextGaussian(Spec.VelocityNoiseMps), _rng.NextGaussian(Spec.VelocityNoiseMps), 0);
             double conf = MathUtil.Clamp(1.0 - range / Spec.MaxRangeM * 0.5, 0.3, 1.0);
-            _pending.Enqueue(new SubjectTrack(time, subject.Id, subject.Position + noise, subject.Velocity + vNoise, conf, true));
+            // image-space box, as a vision model reports it: box centre and height as a fraction of the frame height
+            double? bx = null, by = null, bh = null;
+            if (subject.ImageBox(cameraPosition, cameraAttitude, camera, out double ix, out double iy, out double ih))
+            {
+                const double px = 0.006;
+                bx = ix + _rng.NextGaussian(px);
+                by = iy + _rng.NextGaussian(px);
+                bh = System.Math.Max(0, ih * (1 + _rng.NextGaussian(0.03)));
+            }
+            _pending.Enqueue(new SubjectTrack(time, subject.Id, subject.Position + noise, subject.Velocity + vNoise, conf, true, bx, by, bh));
         }
 
         while (_pending.Count > 0 && _pending.Peek().Time + Spec.LatencyS <= time + 1e-9)

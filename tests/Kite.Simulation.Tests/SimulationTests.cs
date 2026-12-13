@@ -320,3 +320,41 @@ public class VerticalWindTests
         Assert.True(down.Thermal(centre) < -2, "negative strength = downburst");
     }
 }
+
+public class SimCameraTests
+{
+    [Fact]
+    public void ShutterPriority_ExposesCorrectly_WithTheFittedNd()
+    {
+        var cam = new SimCamera(CameraSpec.Default);
+        cam.Apply(new Kite.Core.Camera.CameraSettings { FrameRate = 50, Exposure = Kite.Core.Camera.ExposureMode.ShutterPriority, ShutterAngleDeg = 180, Nd = 16, IsoMax = 800 });
+        for (int i = 0; i < 100; i++) cam.Step(0.02, 14, 30);
+        var s = cam.Status;
+        Assert.Equal(0.01, s.ShutterS, 9);
+        Assert.InRange(s.Aperture, 2.8, 11);
+        Assert.InRange(s.ExposureErrorEv, -0.1, 0.1);
+    }
+
+    [Fact]
+    public void Manual_InTooMuchLight_ReportsOverexposure()
+    {
+        var cam = new SimCamera(CameraSpec.Default);
+        cam.Apply(new Kite.Core.Camera.CameraSettings { Exposure = Kite.Core.Camera.ExposureMode.Manual, ShutterS = 1.0 / 60, Aperture = 2.8, Iso = 100 });
+        for (int i = 0; i < 100; i++) cam.Step(0.02, 15, 30);
+        Assert.True(cam.Status.ExposureErrorEv > 4, $"{cam.Status.ExposureErrorEv:F1} EV");
+    }
+
+    [Fact]
+    public void ZoomAndFocus_TakeTheirMotorTime()
+    {
+        var spec = CameraSpec.Default;
+        var cam = new SimCamera(spec);
+        cam.Apply(new Kite.Core.Camera.CameraSettings { FocalLengthMm = spec.TeleFocal35Mm, Focus = Kite.Core.Camera.FocusMode.Manual, FocusDistanceM = 2 });
+        cam.Step(0.5, 14, 30);
+        Assert.InRange(cam.ZoomRatio, 1.2, spec.MaxZoom - 0.5);              // half-way (in log), not there yet
+        for (int i = 0; i < 20; i++) cam.Step(0.25, 14, 30);
+        Assert.Equal(spec.MaxZoom, cam.ZoomRatio, 6);
+        Assert.Equal(2, cam.FocusDistanceM, 6);
+        Assert.Equal(spec.TeleFocal35Mm, cam.Status.FocalLengthMm, 6);
+    }
+}

@@ -26,7 +26,7 @@ public static class KiteJson
 }
 
 /// <summary>Message kinds on the wire.</summary>
-public enum WireType { Objective, Command, Heartbeat, Telemetry, Verdict, Event }
+public enum WireType { Objective, Command, Heartbeat, Telemetry, Verdict, Event, Camera }
 
 /// <summary>Shared secret for HMAC-SHA256 authentication of every datagram.</summary>
 public sealed class LinkSecurity
@@ -59,7 +59,8 @@ public sealed record DecodedMessage(
     HeartbeatMessage? Heartbeat = null,
     Telemetry? Telemetry = null,
     ObjectiveVerdict? Verdict = null,
-    FlightEvent? Event = null);
+    FlightEvent? Event = null,
+    CameraMessage? Camera = null);
 
 /// <summary>
 /// Wire format: one compact UTF-8 JSON object per UDP datagram
@@ -77,6 +78,9 @@ public static class WireCodec
 
     public static byte[] Encode(CommandMessage m, LinkSecurity? security = null) =>
         Pack("command", Src(m.Header.Source), m.Header.Sequence, m.Header.SentTime, m.Header.TimeToLive, m.Command, KiteJson.Strict, security);
+
+    public static byte[] Encode(CameraMessage m, LinkSecurity? security = null) =>
+        Pack("camera", Src(m.Header.Source), m.Header.Sequence, m.Header.SentTime, m.Header.TimeToLive, m.Settings, KiteJson.Strict, security);
 
     public static byte[] Encode(HeartbeatMessage m, LinkSecurity? security = null) =>
         Pack("heartbeat", Src(m.Header.Source), m.Header.Sequence, m.Header.SentTime, m.Header.TimeToLive, new { }, KiteJson.Strict, security);
@@ -165,6 +169,11 @@ public static class WireCodec
                     if (source is null) { error = "unknown source"; return false; }
                     var cmd = body.Deserialize<VehicleCommand>(KiteJson.Strict) ?? throw new JsonException("empty body");
                     message = new DecodedMessage(WireType.Command, src, seq, t, ttl, Command: new CommandMessage(Header(), cmd));
+                    return true;
+                case "camera":
+                    if (source is null) { error = "unknown source"; return false; }
+                    var cam = body.Deserialize<Kite.Core.Camera.CameraSettings>(KiteJson.Strict) ?? throw new JsonException("empty body");
+                    message = new DecodedMessage(WireType.Camera, src, seq, t, ttl, Camera: new CameraMessage(Header(), cam));
                     return true;
                 case "heartbeat":
                     if (source is null) { error = "unknown source"; return false; }

@@ -16,6 +16,9 @@ public sealed record SimulationConfig
     /// <summary>Camera and gimbal used for the gimbal actuator limits and by the simulated tracker.</summary>
     public CameraSpec Camera { get; init; } = new();
 
+    /// <summary>Scene brightness for the camera's exposure (EV at ISO 100): 15 full sun, 14 bright day, 12 overcast, 9 dusk.</summary>
+    public double LightEv100 { get; init; } = 14;
+
     /// <summary>Flight battery and propulsion power model.</summary>
     public BatterySpec Battery { get; init; } = new();
 

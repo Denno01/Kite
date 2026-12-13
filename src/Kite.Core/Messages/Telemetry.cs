@@ -82,6 +82,8 @@ public enum ConstraintFlags
     Bystander = 1 << 11,
     /// <summary>Speed capped because the pilot selected low-speed mode.</summary>
     LowSpeedMode = 1 << 12,
+    /// <summary>A camera request was clipped to what the camera can do (see the verdict's detail).</summary>
+    CameraLimit = 1 << 13,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<RejectReason>))]
@@ -125,6 +127,9 @@ public readonly record struct FlightEvent(double Time, EventSeverity Severity, s
 /// <summary>Snapshot of the drone's status, sent to the laptop at ~10-20 Hz.</summary>
 public sealed record Telemetry
 {
+    /// <summary>What the camera is doing (settings actually in use, zoom, focus, recording); null without a camera.</summary>
+    public Kite.Core.Camera.CameraStatus? Camera { get; init; }
+
     public double Time { get; init; }
     public FlightMode Mode { get; init; }
     public bool Armed { get; init; }

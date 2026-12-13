@@ -1,0 +1,34 @@
+{
+  "name": "Director's look: red car, right third",
+  "prompt": "Segui l'auto rossa da lontano in 4K 50p log, shutter a 180 gradi, auto sul terzo destro, un terzo dell'altezza del quadro, sempre a fuoco.",
+  "subjectId": "red-car",
+  "cameraSetup": {
+    "settings": {
+      "resolution": "3840x2160",
+      "frameRate": 50,
+      "exposure": "shutterPriority",
+      "shutterAngleDeg": 180,
+      "isoMax": 800,
+      "nd": 16,
+      "whiteBalanceK": 5600,
+      "focus": "subject",
+      "profile": "log"
+    },
+    "framing": {
+      "subjectX": 0.33,
+      "subjectY": 0.1,
+      "subjectHeight": 0.3
+    }
+  },
+  "segments": [
+    {
+      "preset": "follow",
+      "description": "follow from 30 m back, 15 m up",
+      "parameters": {
+        "distanceM": 30,
+        "heightM": 15,
+        "angleDeg": 180
+      }
+    }
+  ]
+}

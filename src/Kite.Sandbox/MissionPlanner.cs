@@ -33,6 +33,8 @@ internal sealed class MissionPlanner
     public bool IndependentCamera { get; private set; }
     /// <summary>Open A3 (the check keeps 150 m from residential, commercial, industrial and recreational areas) or Specific (authorised).</summary>
     public OperatingCategory Category { get; private set; } = OperatingCategory.OpenA3;
+    /// <summary>The plan's camera setup (from a loaded plan: the planner does not edit it yet).</summary>
+    public CameraSetup? PlanCamera { get; private set; }
 
     private sealed record Draft(Waypoint[] W, RecordTarget[] T, PlanEndAction E, bool Ind, OperatingCategory C);
     private const string FixedDirection = "@direction";
@@ -99,6 +101,7 @@ internal sealed class MissionPlanner
         EndAction = plan.EndAction;
         IndependentCamera = plan.IndependentCamera;
         Category = plan.Category;
+        PlanCamera = plan.CameraSetup;
         _sel = Waypoints.Count > 0 ? 0 : -1;
         _selTarget = null;
     }
@@ -112,6 +115,7 @@ internal sealed class MissionPlanner
         EndAction = EndAction,
         IndependentCamera = IndependentCamera,
         Category = Category,
+        CameraSetup = PlanCamera,
         Segments = [new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Description = "map planner route", Waypoints = flown && _flown.Length == Waypoints.Count ? _flown : Waypoints.ToArray() }],
     };
 
@@ -194,6 +198,8 @@ internal sealed class MissionPlanner
         _issues = Waypoints.Count == 0 ? new() : RoutePlanning.Check(Waypoints, Targets, host.FlightControlConfig.Site, host.FlightControlConfig.Limits, RouteStart(), ObstacleAt, scene.LandUse, Category);
         _flown = RoutePlanning.FitCorners(Waypoints, host.FlightControlConfig.Site, host.FlightControlConfig.Limits, RouteStart(), ObstacleAt);
         PlannedPath = Waypoints.Count == 0 ? null : RoutePath.Build(RouteStart(), _flown, host.FlightControlConfig.Limits);
+        if (Waypoints.Count > 0)
+            _issues.AddRange(CameraPlanning.Check(ToPlan(), host.FlightControlConfig.Camera, host.World.Config.LightEv100));
         if (Waypoints.Count > 0)
             foreach (var e in ShotPlanJson.Validate(ToPlan()))
                 _issues.Add(new RouteIssue(RouteIssueLevel.Error, -1, false, e));

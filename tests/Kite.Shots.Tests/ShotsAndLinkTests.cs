@@ -654,3 +654,141 @@ public class ComplianceCheckTests
         Assert.Equal(OperatingCategory.OpenA3, ShotPlanJson.Deserialize("{\"segments\":[{\"preset\":\"hold\"}]}").Category);
     }
 }
+
+public class CameraTests
+{
+    [Fact]
+    public void Optics_ExposureAndFocusArithmetic()
+    {
+        // f/2.8, 1/100 s, ISO 100: log2(7.84 x 100) = 9.6 EV; ND16 adds 4 stops
+        Assert.Equal(9.615, Kite.Core.Camera.Optics.SettingsEv(2.8, 0.01, 100), 3);
+        Assert.Equal(13.615, Kite.Core.Camera.Optics.SettingsEv(2.8, 0.01, 100, 16), 3);
+        Assert.Equal(0.385, Kite.Core.Camera.Optics.ExposureErrorEv(14, 2.8, 0.01, 100, 16), 3);
+        var cam = CameraSpec.Default;
+        Assert.Equal(0, Kite.Core.Camera.Optics.BlurPx(cam, 3, 2.8, 20, 20, 3840), 6);           // focused on it: sharp
+        Assert.InRange(Kite.Core.Camera.Optics.BlurPx(cam, 3, 2.8, 20, 10, 3840), 2, 3.5);       // half the distance: 2.5 px (1-inch sensor: deep focus)
+        Assert.True(Kite.Core.Camera.Optics.BlurPx(cam, 3, 11, 20, 10, 3840) < Kite.Core.Camera.Optics.BlurPx(cam, 3, 2.8, 20, 10, 3840));
+        Assert.Equal(1920, Kite.Core.Camera.Optics.WidthPx("1920x1080"));
+        Assert.Equal(3840, Kite.Core.Camera.Optics.WidthPx("3840x2160"));
+    }
+
+    [Fact]
+    public void Settings_MergeReplacesOnlyWhatIsSet_AndShutterEitherWay()
+    {
+        var a = new Kite.Core.Camera.CameraSettings { FrameRate = 50, ShutterAngleDeg = 180, Aperture = 4 };
+        var b = a.Merge(new Kite.Core.Camera.CameraSettings { ShutterS = 0.002 });
+        Assert.Equal(50, b.FrameRate);
+        Assert.Equal(4, b.Aperture);
+        Assert.Null(b.ShutterAngleDeg);
+        Assert.Equal(0.002, b.ShutterTime(50));
+        Assert.Equal(0.01, a.ShutterTime(50)!.Value, 9);
+    }
+
+    [Fact]
+    public void PreFlight_DirectorsLookFitsTheZoomCamera_NotTheFixedLens()
+    {
+        var plan = ShotLibrary.DirectorsLook();
+        Assert.DoesNotContain(CameraPlanning.Check(plan, CameraSpec.Default, 14), i => i.Level == RouteIssueLevel.Error);
+        var fixedLens = CameraPlanning.Check(plan, CameraSpec.FixedLens, 14);
+        Assert.Contains(fixedLens, i => i.Level == RouteIssueLevel.Error && i.Message.Contains("fixed focus"));
+        Assert.Contains(fixedLens, i => i.Message.Contains("log"));
+        var aperture = plan with { CameraSetup = plan.CameraSetup! with { Settings = plan.CameraSetup.Settings! with { Exposure = Kite.Core.Camera.ExposureMode.Manual, Aperture = 4, Focus = null } } };
+        Assert.Contains(CameraPlanning.Check(aperture, CameraSpec.FixedLens, 14), i => i.Message.Contains("fixed f/2"));
+    }
+
+    [Fact]
+    public void PreFlight_TooMuchLight_AsksForTheRightNd()
+    {
+        // full sun, 180 degrees at 25 fps (1/50), f/2.8 to f/11, no ND: too bright; ND16 would do
+        var plan = ShotLibrary.Follow("car") with
+        {
+            CameraSetup = new CameraSetup { Settings = new Kite.Core.Camera.CameraSettings { FrameRate = 25, Exposure = Kite.Core.Camera.ExposureMode.ShutterPriority, ShutterAngleDeg = 180 } },
+        };
+        var issues = CameraPlanning.Check(plan, CameraSpec.Default, 15);
+        Assert.Contains(issues, i => i.Level == RouteIssueLevel.Error && i.Message.Contains("too bright") && i.Message.Contains("ND"));
+        var withNd = plan with { CameraSetup = plan.CameraSetup with { Settings = plan.CameraSetup.Settings! with { Nd = 16 } } };
+        Assert.DoesNotContain(CameraPlanning.Check(withNd, CameraSpec.Default, 15), i => i.Level == RouteIssueLevel.Error);
+        // and a shutter longer than a frame is impossible
+        var slow = plan with { CameraSetup = plan.CameraSetup with { Settings = plan.CameraSetup.Settings! with { ShutterAngleDeg = null, ShutterS = 0.05 } } };
+        Assert.Contains(CameraPlanning.Check(slow, CameraSpec.Default, 15), i => i.Message.Contains("longer than a frame"));
+    }
+
+    [Fact]
+    public void PlanValidation_RejectsNonsenseCameraValues()
+    {
+        var bad = ShotLibrary.DirectorsLook() with
+        {
+            CameraSetup = new CameraSetup { Settings = new Kite.Core.Camera.CameraSettings { Aperture = 0.2, FrameRate = 1000 }, Framing = new Framing { SubjectX = 3 } },
+        };
+        var errors = ShotPlanJson.Validate(bad);
+        Assert.Contains(errors, e => e.Contains("aperture"));
+        Assert.Contains(errors, e => e.Contains("frameRate"));
+        Assert.Contains(errors, e => e.Contains("subjectX"));
+    }
+
+    private static Telemetry Tel(double zoom) => new()
+    {
+        Position = new Vec3(0, 0, -12), Mode = FlightMode.Shot,
+        Camera = new Kite.Core.Camera.CameraStatus { ZoomRatio = zoom, Recording = true },
+    };
+
+    [Fact]
+    public void Operator_ZoomsUntilTheSubjectHasTheRequestedSize()
+    {
+        var op = new CameraOperator(CameraSpec.Default);
+        var setup = new CameraSetup { Framing = new Framing { SubjectHeight = 0.25 } };
+        double zoom = 1;
+        for (int i = 0; i < 400; i++)
+        {
+            double t = i * 0.05;
+            // a subject 20 m away, standing still: its height in the frame is proportional to the zoom
+            var track = new SubjectTrack(t, "s", new Vec3(20, 0, 0), Vec3.Zero, 1, true, 0, 0, 0.07 * zoom);
+            GimbalTarget? g = GimbalTarget.Aim(new Vec3(20, 0, -1));
+            var msg = op.Update(t, setup, Tel(zoom), track, true, ref g);
+            if (msg?.FocalLengthMm is double fl) zoom = fl / CameraSpec.Default.WideFocal35Mm;     // an instant zoom motor
+        }
+        Assert.InRange(zoom, 0.25 / 0.07 * 0.95, 0.25 / 0.07 * 1.05);
+    }
+
+    [Fact]
+    public void Operator_ZoomsOutWhenTheSubjectIsLost()
+    {
+        var op = new CameraOperator(CameraSpec.Default);
+        var setup = new CameraSetup { Settings = new Kite.Core.Camera.CameraSettings { FocalLengthMm = 100 }, Framing = new Framing { SubjectX = 0.33 } };
+        GimbalTarget? g = GimbalTarget.Aim(new Vec3(20, 0, -1));
+        op.Update(0, setup, Tel(5), new SubjectTrack(0, "s", new Vec3(20, 0, 0), Vec3.Zero, 1, true, 0.3, 0, 0.2), true, ref g);
+        Kite.Core.Camera.CameraSettings? last = null;
+        for (int i = 1; i < 60; i++)
+        {
+            GimbalTarget? gg = GimbalTarget.Aim(new Vec3(20, 0, -1));
+            last = op.Update(i * 0.05, setup, Tel(5), new SubjectTrack(0, "s", new Vec3(20, 0, 0), Vec3.Zero, 0.5, false), true, ref gg) ?? last;
+        }
+        Assert.True(op.ZoomCommand < 1.2, $"zoom {op.ZoomCommand:F2}");
+        Assert.NotNull(last?.FocalLengthMm);
+    }
+
+    [Fact]
+    public void Operator_SendsTheSetupOnce_AndRecordingChanges()
+    {
+        var op = new CameraOperator(CameraSpec.Default);
+        var setup = ShotLibrary.DirectorsLook().CameraSetup;
+        GimbalTarget? g = null;
+        var first = op.Update(0, setup, Tel(1), null, true, ref g);
+        Assert.Equal("3840x2160", first!.Resolution);
+        Assert.True(first.Record);
+        Assert.Null(op.Update(1, setup, Tel(1), null, true, ref g));
+        Assert.False(op.Update(2, setup, Tel(1), null, false, ref g)!.Record);
+    }
+
+    [Fact]
+    public void CameraMessage_RoundTripsOnTheWire()
+    {
+        var key = LinkSecurity.FromHex("00112233445566778899aabbccddeeff");
+        var s = new Kite.Core.Camera.CameraSettings { Aperture = 4, Focus = Kite.Core.Camera.FocusMode.Subject, FocusDistanceM = 21.5, Record = true };
+        var bytes = WireCodec.Encode(new CameraMessage(new MessageHeader(MessageSource.Ai, 3, 1, 1), s), key);
+        Assert.Contains("\"focus\":\"subject\"", System.Text.Encoding.UTF8.GetString(bytes));
+        Assert.True(WireCodec.TryDecode(bytes, key, out var m, out var err), err);
+        Assert.Equal(WireType.Camera, m!.Type);
+        Assert.Equal(s, m.Camera!.Settings);
+    }
+}

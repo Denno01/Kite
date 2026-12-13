@@ -1198,6 +1198,53 @@ public static class ScenarioLibrary
             EndWhen = r => r.Host.Time > 55 && Settled(r),
         });
 
+        list.Add(new Scenario
+        {
+            Id = "S58", Title = "Director's look: framing, zoom, focus and exposure held on a moving car", Category = "Nominal", Requirements = ["CAM-02"], DurationS = 100,
+            Description = "The plan asks for 4K 50p log, a 180-degree shutter, ND16 (fitted before take-off), focus on the car, and the car " +
+                          "on the right third filling 30 % of the frame from 30 m back. The camera operator (vision model) keeps the framing " +
+                          "with the gimbal, the size with the zoom and the focus on the car's distance while the drone follows it round the loop.",
+            Script = s =>
+            {
+                // the crew fits the ND filter the pre-flight check asked for
+                s.At(1, "fit-nd", h => h.Laptop.SendCamera(new Kite.Core.Camera.CameraSettings { Nd = 16 }, MessageSource.Operator));
+                s.Preflight(12).Shot(12, ShotLibrary.DirectorsLook());
+                // measure once the zoom has settled
+                s.At(35, "measure", h => h.Compliance.Reset());
+                s.Every(0.5, 35.5, 100, "look", h =>
+                {
+                    var c = h.Compliance;
+                    var cam = h.World.Camera.Status;
+                    s.Metrics["framing error RMS"] = c.FramingRms;
+                    s.Metrics["framing bias x"] = c.FramingBiasX;
+                    s.Metrics["framing bias y"] = c.FramingBiasY;
+                    s.Metrics["subject size within 25 % %"] = 100 * c.SizeOkFraction;
+                    s.Metrics["subject sharp %"] = 100 * c.SharpFraction;
+                    s.Metrics["exposure within 0.7 EV %"] = 100 * c.ExposureOkFraction;
+                    s.Metrics["motion blur p95 px"] = c.MotionBlurP95;
+                    s.Metrics["motion blur median px"] = c.MotionBlurMedian;
+                    s.Metrics["shutter 1/x"] = 1 / cam.ShutterS;
+                    s.Metrics["zoom x"] = cam.ZoomRatio;
+                    s.Metrics["recording 4K50 log"] = cam.Recording && cam.Resolution == "3840x2160" && cam.FrameRate == 50 && cam.Profile == Kite.Core.Camera.PictureProfile.Log ? 1 : 0;
+                });
+            },
+            Checks =
+            [
+                // the car held on the right third at about 50 mm-equivalent round the loop: within 4 % of the frame (RMS)
+                MetricBelow("framing error RMS", 0.08, ""),
+                MetricAbove("subject size within 25 % %", 80, "%"),
+                MetricAbove("subject sharp %", 95, "%"),
+                MetricAbove("exposure within 0.7 EV %", 95, "%"),
+                // smear of the subject during the 1/100 s exposure at 4K (gimbal vibration and tracking): about 0.2 % of the width
+                MetricBelow("motion blur median px", 10, "px"),
+                MetricBelow("motion blur p95 px", 25, "px"),
+                MetricAbove("shutter 1/x", 95, ""), MetricBelow("shutter 1/x", 105, ""),
+                MetricAbove("zoom x", 1.5, "x"),
+                MetricAbove("recording 4K50 log", 0.5, ""),
+                NoCrash(),
+            ],
+        });
+
         // ===== environments ==========================================================================================
         list.Add(new Scenario
         {

@@ -69,6 +69,7 @@ public sealed class SimWorld
         _gnssErr = new Vec3(_gnssRng.NextGaussian(_ss.GnssHorizontalErrorStdM), _gnssRng.NextGaussian(_ss.GnssHorizontalErrorStdM),
             _gnssRng.NextGaussian(_ss.GnssVerticalErrorStdM));
         _gimbal = new GimbalSim(config.Gimbal, config.Camera, SeedMixer.Derive(config.Seed, SeedMixer.Gimbal));
+        Camera = new SimCamera(config.Camera);
         _gimbal.Step(_dt, _q, default, 0);
         SampleImu();
     }
@@ -91,6 +92,19 @@ public sealed class SimWorld
     /// <summary>Camera optical centre in NED.</summary>
     public Vec3 CameraPosition => _p + _q.Rotate(Config.Gimbal.MountOffsetBody);
     public GimbalSim GimbalModel => _gimbal;
+    /// <summary>The camera (zoom, focus, exposure, recording).</summary>
+    public SimCamera Camera { get; }
+
+    /// <summary>Distance along the camera axis to the ground (what autofocus at the frame centre would find), capped at 1 km.</summary>
+    public double CentreDistanceM
+    {
+        get
+        {
+            var dir = CameraAttitude.Rotate(new Vec3(1, 0, 0));
+            var p = CameraPosition;
+            return dir.Z > 1e-3 ? System.Math.Min(1000, -p.Z / dir.Z) : 1000;
+        }
+    }
     public Vec3 WindAtVehicle { get; private set; }
     public IReadOnlyList<SimSubject> Subjects => Scene.Subjects;
 
@@ -120,6 +134,7 @@ public sealed class SimWorld
         MotorCommand = commands;
         int n = System.Math.Max(1, (int)System.Math.Round(dt / _dt));
         for (int i = 0; i < n; i++) SubStep(commands, armed, gimbalCommand);
+        Camera.Step(n * _dt, Config.LightEv100, CentreDistanceM);
     }
 
     private void SubStep(in MotorOutputs u, bool armed, GimbalCommand gc)
@@ -351,6 +366,7 @@ public sealed class SimWorld
             Battery = new BatterySample(Time, b.Voltage + _batRng.NextGaussian(_ss.BatteryVoltageNoiseStdV),
                 b.CurrentA + _batRng.NextGaussian(_ss.BatteryCurrentNoiseStdA), b.RemainingFraction),
             Gimbal = Gimbal,
+            Camera = Camera.Status,
         };
         _pendingBaro = null;
         _pendingGnss = null;

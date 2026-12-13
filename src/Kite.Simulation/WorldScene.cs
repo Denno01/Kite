@@ -240,6 +240,30 @@ public abstract class SimSubject
     /// <summary>Geometric centre (half height above the base).</summary>
     public Vec3 Centre => Position + new Vec3(0, 0, -Size.Z / 2);
 
+    /// <summary>
+    /// The subject's bounding box in the image, as a detector would draw it: the 8 corners of its oriented box
+    /// projected, giving the centre (x, y in -1..1) and the box height as a fraction of the frame height. A car seen
+    /// from above is taller in the image than its 1.5 m: its length shows. False if any corner is behind the camera.
+    /// </summary>
+    public bool ImageBox(Vec3 cameraPosition, Quat cameraAttitude, CameraSpec camera, out double x, out double y, out double height)
+    {
+        x = y = height = 0;
+        double c = System.Math.Cos(Heading), s = System.Math.Sin(Heading);
+        double minX = double.MaxValue, maxX = double.MinValue, minY = double.MaxValue, maxY = double.MinValue;
+        for (int i = 0; i < 8; i++)
+        {
+            double l = (i & 1) == 0 ? -Size.X / 2 : Size.X / 2, w = (i & 2) == 0 ? -Size.Y / 2 : Size.Y / 2, up = (i & 4) == 0 ? 0 : -Size.Z;
+            var p = Position + new Vec3(c * l - s * w, s * l + c * w, up);
+            if (!Frames.ProjectToImage(p, cameraPosition, cameraAttitude, camera, out double px, out double py)) return false;
+            minX = System.Math.Min(minX, px); maxX = System.Math.Max(maxX, px);
+            minY = System.Math.Min(minY, py); maxY = System.Math.Max(maxY, py);
+        }
+        x = (minX + maxX) / 2;
+        y = (minY + maxY) / 2;
+        height = (maxY - minY) / 2;
+        return true;
+    }
+
     public abstract void Step(double time, double dt);
 
     /// <summary>Moves the subject instantly (scenario setup).</summary>

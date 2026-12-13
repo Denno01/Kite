@@ -80,6 +80,20 @@ public sealed class ShotExecutor
     /// <summary>True while the current route leg has recording enabled (and the plan is running).</summary>
     public bool Recording => !IsFinished && !IsPaused && CurrentSegment is { Preset: ShotPreset.Route, Waypoints: { } w } && _wp < w.Length && w[_wp].Record;
 
+    /// <summary>True while the camera should record: the current route leg records, or any other preset is running.</summary>
+    public bool RecordingNow => !IsFinished && !IsPaused && (CurrentSegment?.Preset == ShotPreset.Route ? Recording : CurrentSegment is not null);
+
+    /// <summary>The director's camera setup in force now: the plan's, refined by the segment's and the current waypoint's.</summary>
+    public CameraSetup? CurrentCameraSetup
+    {
+        get
+        {
+            var seg = CurrentSegment;
+            var wp = seg is { Preset: ShotPreset.Route, Waypoints: { } w } && _wp < w.Length ? w[_wp] : null;
+            return CameraSetup.Chain(_plan.CameraSetup, seg?.CameraSetup, wp?.CameraSetup);
+        }
+    }
+
     /// <summary>Route segments: compass direction (deg, 0..360) the camera is asked to point, if any.</summary>
     public double? CameraBearingDeg { get; private set; }
     /// <summary>Route segments: true while hovering at the current waypoint.</summary>

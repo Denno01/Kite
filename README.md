@@ -77,6 +77,11 @@ Then try:
 * **Ctrl+5** sets the battery to 20 %: the drone returns home, and the battery line shows **LANDS IN … s** as the time
   to the forced landing runs out. At critical (12 %) it stops and counts down 10 s: take over with the sticks, **1**
   (MANUAL) or **R** to land somewhere better, or let it land in place. At 5 % it lands in place anyway;
+* **F4** flies the *director's look*: 4K 50p log, 180-degree shutter, focus on the car, the car on the right third at
+  30 % of the frame. The camera view zooms, and the HUD shows the camera line (format, f/, shutter, ISO, ND, focal
+  length, focus, exposure error, REC) and how close the picture is to the request (framing, size, focus blur, smear).
+  Started in flight, the drone refuses the plan's ND16 (filters are fitted on the ground) and the picture comes out
+  slightly overexposed. Missions launched from the planner fit the filter first;
 * **G**, or **LAND**: an ordinary landing; **G** again (**ABORT LANDING**) before touchdown stops it and holds, at least
   3 m up. A landing started by a failsafe (low battery, lost RC link...) cannot be aborted from the laptop;
 * **Shift+G**, or the red **FORCE LAND** button: the drone descends in place whatever the wind (try it with the wind

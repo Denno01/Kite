@@ -106,6 +106,8 @@ public sealed class FlightComputer : IFlightComputer
     private ObjectiveVerdict? _lastVerdict;
     private bool _lowSpeed;
     private readonly Dictionary<MessageSource, uint> _lastCommandSeq = new();
+    private readonly Dictionary<MessageSource, uint> _lastCameraSeq = new();
+    private readonly Payload.CameraController _camera;
 
     // telemetry and events
     private Telemetry _telemetry = new();
@@ -125,6 +127,7 @@ public sealed class FlightComputer : IFlightComputer
         _rateCtl = new RateController(config.Gains, config.Model, config.BaseRateHz);
         _alloc = new ControlAllocator(config.Model);
         _gimbal = new GimbalController(config.Camera);
+        _camera = new Payload.CameraController(config.Camera);
         _env = new EnvelopeProtection(config.Limits, config.Site);
         _shaper = new TrajectoryShaper(config.Limits);
         _validator = new ObjectiveValidator(config.Limits);
@@ -190,6 +193,9 @@ public sealed class FlightComputer : IFlightComputer
         }
         _battery = sensors.Battery;
         _gimbalState = sensors.Gimbal;
+        _camera.OnStatus(sensors.Camera);
+        // frame offsets are angles within the field of view: the gimbal needs the zoom to place the subject right
+        _gimbal.ZoomRatio = _camera.Status?.ZoomRatio ?? 1;
         _rc = rc;
 
         if (_step % _outerDecimation == 0)
@@ -224,7 +230,7 @@ public sealed class FlightComputer : IFlightComputer
             _nextTelemetry = time + 1.0 / _cfg.TelemetryRateHz;
             BuildTelemetry();
         }
-        return new FlightOutputs(_motors, _gimbalCmd, _armed && _mode != FlightMode.Terminated);
+        return new FlightOutputs(_motors, _gimbalCmd, _armed && _mode != FlightMode.Terminated, _camera.TakePending());
     }
 
     // =================================================================================================================
@@ -916,6 +922,29 @@ public sealed class FlightComputer : IFlightComputer
         return v;
     }
 
+    /// <summary>
+    /// Camera settings from the laptop. The operator may set the camera at any time; the AI only while it has authority
+    /// (Shot mode, pilot's switch in SHOT). Requests are clipped to the camera and the verdict says what changed.
+    /// </summary>
+    public ObjectiveVerdict OnCamera(CameraMessage message, double receivedAt)
+    {
+        var src = message?.Header.Source ?? MessageSource.Ai;
+        uint seq = message?.Header.Sequence ?? 0;
+        if (message?.Settings is null || !message.Settings.IsFinite) return Reject(src, seq, RejectReason.Malformed, "bad camera settings", receivedAt);
+        if (_lastCameraSeq.TryGetValue(src, out var last) && seq <= last) return Reject(src, seq, RejectReason.OutOfSequence, null, receivedAt);
+        _lastCameraSeq[src] = seq;
+        _lastLaptopMsg = receivedAt;
+        if (src == MessageSource.Ai && (_mode != FlightMode.Shot || !_rcOk || _rc.ModeSwitch != RcModeSwitch.Shot))
+            return Reject(src, seq, RejectReason.NotAuthorized, "the AI sets the camera only with AI authority (Shot mode)", receivedAt);
+        var notes = _camera.Apply(message.Settings, Airborne);
+        var v = notes.Count == 0
+            ? new ObjectiveVerdict(receivedAt, src, seq, VerdictKind.Accepted, ConstraintFlags.None, RejectReason.None, "camera")
+            : new ObjectiveVerdict(receivedAt, src, seq, VerdictKind.Modified, ConstraintFlags.CameraLimit, RejectReason.None, "camera: " + string.Join("; ", notes));
+        _lastVerdict = v;
+        if (notes.Count > 0) Event(EventSeverity.Info, "camera", v.Detail!, rateKey: "cam:" + v.Detail);
+        return v;
+    }
+
     public ObjectiveVerdict OnCommand(CommandMessage message, double receivedAt)
     {
         var src = message?.Header.Source ?? MessageSource.Ai;
@@ -1124,6 +1153,7 @@ public sealed class FlightComputer : IFlightComputer
             DistanceFromHome = _s.Position.HorizontalLength,
             DistanceFromPilot = (_s.Position - _cfg.Site.PilotPosition).HorizontalLength,
             Gimbal = _gimbalState,
+            Camera = _camera.Status,
             BatteryVoltage = _battery.Voltage,
             BatteryRemaining = _battery.RemainingFraction,
             ForcedLandingInS = ForcedLandingInS,

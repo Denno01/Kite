@@ -1,7 +1,57 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Kite.Core.Camera;
 
 namespace Kite.Shots;
+
+/// <summary>
+/// How the director wants the subject framed. The camera operator (the vision model on the laptop) keeps the subject
+/// there live: gimbal for the position, zoom for the size. Positions are -1..1 across the frame (+x right, +y down).
+/// </summary>
+public sealed record Framing
+{
+    /// <summary>Horizontal position of the subject (0.33 = right third, -0.33 = left third).</summary>
+    public double? SubjectX { get; init; }
+    /// <summary>Vertical position of the subject's centre (+ = lower in the frame, leaving headroom above).</summary>
+    public double? SubjectY { get; init; }
+    /// <summary>Subject height as a fraction of the frame height (0.25 = a quarter): the zoom keeps it there.</summary>
+    public double? SubjectHeight { get; init; }
+    /// <summary>Leave space ahead of the subject: it is kept on the side opposite to where it is moving.</summary>
+    public bool? LeadRoom { get; init; }
+
+    public Framing Merge(Framing? over) => over is null ? this : new()
+    {
+        SubjectX = over.SubjectX ?? SubjectX,
+        SubjectY = over.SubjectY ?? SubjectY,
+        SubjectHeight = over.SubjectHeight ?? SubjectHeight,
+        LeadRoom = over.LeadRoom ?? LeadRoom,
+    };
+}
+
+/// <summary>
+/// The director's "look" for a plan, a segment or a route leg: camera settings (format, exposure, focus, zoom,
+/// profile) and framing. Set on the plan as the default and refined on segments and waypoints: fields left out keep
+/// the outer value.
+/// </summary>
+public sealed record CameraSetup
+{
+    public CameraSettings? Settings { get; init; }
+    public Framing? Framing { get; init; }
+
+    public CameraSetup Merge(CameraSetup? over) => over is null ? this : new()
+    {
+        Settings = Settings is null ? over.Settings : Settings.Merge(over.Settings),
+        Framing = Framing is null ? over.Framing : Framing.Merge(over.Framing),
+    };
+
+    /// <summary>Merges a chain of setups, outermost first (nulls skipped); null when all are null.</summary>
+    public static CameraSetup? Chain(params CameraSetup?[] setups)
+    {
+        CameraSetup? r = null;
+        foreach (var s in setups) if (s is not null) r = r is null ? s : r.Merge(s);
+        return r;
+    }
+}
 
 /// <summary>Camera-move presets. The server's large model composes them into a <see cref="ShotPlan"/>.</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<ShotPreset>))]
@@ -73,6 +123,8 @@ public sealed record Waypoint
     public string? Name { get; init; }
     /// <summary>Camera direction when no <see cref="LookAt"/> target is filmed: a compass bearing, tilt and optional pan.</summary>
     public CameraAim? Camera { get; init; }
+    /// <summary>Camera settings and framing on the leg that ends here (over the segment's and the plan's).</summary>
+    public CameraSetup? CameraSetup { get; init; }
 }
 
 /// <summary>
@@ -159,6 +211,8 @@ public sealed record ShotSegment
     public string? Description { get; init; }
     /// <summary>Waypoints of a <see cref="ShotPreset.Route"/> segment.</summary>
     public Waypoint[]? Waypoints { get; init; }
+    /// <summary>Camera settings and framing for this segment (over the plan's).</summary>
+    public CameraSetup? CameraSetup { get; init; }
 }
 
 /// <summary>A complete shot, as produced by the server from a preset or a free-text prompt.</summary>
@@ -176,6 +230,8 @@ public sealed record ShotPlan
     public PlanEndAction EndAction { get; init; } = PlanEndAction.Hold;
     /// <summary>Category the plan is meant for (default Open A3); see <see cref="OperatingCategory"/>.</summary>
     public OperatingCategory Category { get; init; } = OperatingCategory.OpenA3;
+    /// <summary>The director's default camera settings and framing for the whole plan.</summary>
+    public CameraSetup? CameraSetup { get; init; }
     /// <summary>
     /// Route segments: the camera is aimed independently of the vehicle's heading. The nose follows the route; the
     /// gimbal pans and tilts to the waypoint's target or direction, and the drone only turns as much as the gimbal's
@@ -264,9 +320,44 @@ public static class ShotPlanJson
             }
         }
         if (!Enum.IsDefined(plan.EndAction)) errors.Add("unknown endAction");
+        ValidateCamera(plan.CameraSetup, "plan", errors);
+        for (int i = 0; i < (plan.Segments?.Length ?? 0); i++)
+        {
+            ValidateCamera(plan.Segments![i].CameraSetup, $"segment {i + 1}", errors);
+            for (int k = 0; k < (plan.Segments[i].Waypoints?.Length ?? 0); k++)
+                ValidateCamera(plan.Segments[i].Waypoints![k]?.CameraSetup, $"segment {i + 1} waypoint {k + 1}", errors);
+        }
         if (plan.Segments is { Length: > 0 } && plan.Segments.Any(s => s.Preset is not (ShotPreset.Hold or ShotPreset.Route)) && string.IsNullOrWhiteSpace(plan.SubjectId))
             errors.Add("subjectId is required for presets that track a subject");
         return errors;
+    }
+
+    /// <summary>Range checks of a camera setup (what any camera could accept; the camera's own limits are checked by CameraPlanning).</summary>
+    private static void ValidateCamera(CameraSetup? c, string at, List<string> errors)
+    {
+        if (c is null) return;
+        if (c.Settings is { } s)
+        {
+            if (!s.IsFinite) errors.Add($"{at} camera: numbers must be finite");
+            if (s.FrameRate is double f && (f < 1 || f > 240)) errors.Add($"{at} camera: frameRate must be 1-240 fps");
+            if (s.ShutterS is double t && (t <= 0 || t > 1)) errors.Add($"{at} camera: shutterS must be in (0, 1] s");
+            if (s.ShutterAngleDeg is double a && (a <= 0 || a > 360)) errors.Add($"{at} camera: shutterAngleDeg must be in (0, 360]");
+            if (s.Aperture is double n && (n < 0.7 || n > 64)) errors.Add($"{at} camera: aperture must be f/0.7-f/64");
+            if (s.Iso is double iso && (iso < 25 || iso > 409600)) errors.Add($"{at} camera: iso out of range");
+            if (s.IsoMax is double im && (im < 25 || im > 409600)) errors.Add($"{at} camera: isoMax out of range");
+            if (s.Nd is double nd && (nd < 1 || nd > 100000)) errors.Add($"{at} camera: nd is a factor >= 1 (ND16 = 16)");
+            if (s.ExposureCompensationEv is double ev && System.Math.Abs(ev) > 5) errors.Add($"{at} camera: exposure compensation beyond 5 EV");
+            if (s.WhiteBalanceK is double wb && (wb < 1500 || wb > 15000)) errors.Add($"{at} camera: whiteBalanceK must be 1500-15000 K");
+            if (s.FocusDistanceM is double fd && fd <= 0) errors.Add($"{at} camera: focusDistanceM must be > 0");
+            if (s.FocalLengthMm is double fl && (fl < 5 || fl > 2000)) errors.Add($"{at} camera: focalLengthMm out of range");
+            if (s.Resolution is string r && Optics.WidthPx(r) == 1920 && r != "1920x1080") errors.Add($"{at} camera: resolution must look like 3840x2160");
+        }
+        if (c.Framing is { } fr)
+        {
+            if (fr.SubjectX is double x && (!double.IsFinite(x) || System.Math.Abs(x) > 1)) errors.Add($"{at} framing: subjectX must be within [-1, 1]");
+            if (fr.SubjectY is double y && (!double.IsFinite(y) || System.Math.Abs(y) > 1)) errors.Add($"{at} framing: subjectY must be within [-1, 1]");
+            if (fr.SubjectHeight is double h && (!double.IsFinite(h) || h <= 0 || h > 1)) errors.Add($"{at} framing: subjectHeight must be in (0, 1]");
+        }
     }
 }
 
@@ -305,6 +396,27 @@ public static class ShotLibrary
     /// «Segui l'auto rossa, tienila sulla destra dell'inquadratura e poi allontanati lentamente per mostrare il paesaggio.»
     /// = follow the red car keeping it on the right of the frame, then slowly pull away to reveal the landscape.
     /// </summary>
+    /// <summary>
+    /// A director's look on the red car, as the LLM would write it: 4K 50p in log, 180-degree shutter (exposure adapted
+    /// with the aperture, ISO up to 800, an ND16 fitted before take-off), white balance 5600 K, focus held on the car,
+    /// and the car on the right third, slightly low, its box filling 30 % of the frame height: from 30 m back that takes
+    /// a long lens, which the zoom keeps adjusted.
+    /// </summary>
+    public static ShotPlan DirectorsLook(string subjectId = "red-car") => Follow(subjectId, 30, 15, 180) with
+    {
+        Name = "Director's look: red car, right third",
+        Prompt = "Segui l'auto rossa da lontano in 4K 50p log, shutter a 180 gradi, auto sul terzo destro, un terzo dell'altezza del quadro, sempre a fuoco.",
+        CameraSetup = new CameraSetup
+        {
+            Settings = new CameraSettings
+            {
+                Resolution = "3840x2160", FrameRate = 50, Exposure = ExposureMode.ShutterPriority, ShutterAngleDeg = 180, IsoMax = 800,
+                Nd = 16, WhiteBalanceK = 5600, Focus = FocusMode.Subject, Profile = PictureProfile.Log,
+            },
+            Framing = new Framing { SubjectX = 0.33, SubjectY = 0.1, SubjectHeight = 0.3 },
+        },
+    };
+
     public static ShotPlan ExampleFromBrief() => new()
     {
         Name = "Red car: follow then reveal",

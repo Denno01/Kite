@@ -53,6 +53,7 @@ unexpected violation of these invariants.
 | FBW-03 | Robust to wind, gusts, noisy tracking and model error | S02, S15, S41, Monte Carlo |
 | FBW-04 | Hold position in steady wind up to 15 m/s with tilt margin; estimate the wind on board | S18 |
 | SHOT-02 | Subject lost by the tracker: keep following its last known direction, aim the camera there, reacquire it | S19, Monte Carlo |
+| CAM-02 | Director's look on a moving car (4K 50p log, 180-degree shutter, ND16, subject focus, right third, 30 % of the frame): framing RMS < 0.08, size within 25 % for > 80 % of the time, subject sharp > 95 %, exposure within 0.7 EV > 95 %, smear median < 10 px at 4K, shutter 1/100 | S58 |
 | CAM-01 | Stabilised footage: camera shake < 0.2 deg RMS from the gimbal, < 0.15 deg after EIS, level horizon, in 8 m/s gusty wind | S09, Monte Carlo |
 | ENV-01 | Never above 120 m AGL whatever the AI asks (EASA UAS.OPEN.010) | S10 |
 | ENV-02 | Stay inside the operating area | S11 |
