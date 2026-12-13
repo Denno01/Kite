@@ -131,21 +131,31 @@ Most of the shake measured during tracking shots comes from noise in the AI's es
 gimbal. This is why the shot executor smooths the subject track (an alpha-beta filter) and the fly-by-wire shapes gimbal
 commands with a critically damped filter. The AI side should smooth its detections the same way.
 
-## Open issue: heading drift on long flights
+## Fixed: tilt and heading drift on long flights
 
 Found on 2026-12-13 by the brief evaluation suite (`kite-brief eval --fly`, [BRIEF.md](BRIEF.md)): a dolly on the
 hiker never ended and the flight ran for over 15 minutes, longer than any scenario of this suite.
 
-* With the default sensors (seed 7) the estimated heading drifts away from the true one after about 8 minutes, even
-  in a plain hover over the home pad: 8 degrees at 530 s, 45 at 1030 s, 65 at 1130 s.
-* With a large heading error the position loop pushes the wrong way. In Hold the drone accelerated away from its
-  hold point to 6 m/s. GeofenceBreach and PilotDistanceExceeded were raised but could not bring it back (the breach
-  handler's hold target is flown with the same wrong heading). It ended over 900 m from the pilot.
-* With `SensorSpec.Ideal` there is no drift. With only one sensor's errors switched on: gyro 13-28 degrees,
-  accelerometer 2-5 degrees, magnetometer and GNSS none. So the magnetometer heading correction does not hold the
-  yaw against gyro noise over long flights.
-* Not yet fixed. Next steps: a hover scenario of 20 minutes; a heading consistency check (heading vs GNSS course
-  when moving, mag vs gyro); and a reaction for a Hold that cannot hold its position.
+* **Symptom.** With the default sensors (seed 7) the estimated heading left the true one after about 8 minutes, even in
+  a plain hover: 8 degrees at 530 s, 45 at 1030 s, 65 at 1130 s. With a large heading error the position loop pushes
+  the wrong way: in Hold the drone flew away at 6 m/s, raised GeofenceBreach and PilotDistanceExceeded, and ended over
+  900 m from the pilot.
+* **Cause.** The attitude filter removes the vehicle's linear acceleration from the accelerometer before using it as
+  a gravity reference. That acceleration was the attitude-derived one (q*f + g), and removing it leaves exactly the
+  gravity the current attitude predicts: in the air the tilt was never corrected, only integrated from the gyro. The
+  tilt then wandered with the gyro noise and, through the 60 degree inclination of the Earth field, the magnetometer
+  read a tilt error as a heading error. Estimator alone, level and still, gyro noise only: tilt 32 degrees and
+  heading 38 degrees after 500 s.
+* **Fix** (`StateEstimator`, as PX4's attitude_estimator_q does): the acceleration removed is the derivative of the
+  velocity that GNSS (horizontal) and the barometer (vertical) hold, low-passed at 2 Hz
+  (`EstimatorConfig.AccelCompensationCutoffHz`). Without healthy GNSS no horizontal acceleration is removed (plain
+  Mahony: accelerations taken as zero-mean).
+* **Evidence.** The same still bench: tilt under 0.15 degrees and heading within 1.3 degrees over 1300 s. The full
+  simulator hover with default sensors: heading error within 2 degrees until the battery ran low (1200 s). Two unit
+  tests (`EstimatorTests`: a 900 s hover, and 1.5 m/s^2 of real acceleration not read as tilt) fail on the old filter
+  (91 and 37 degrees of tilt) and pass on the new one. This suite: 163/163 runs still pass.
+* **Still to do.** A 20-minute scenario in this suite, a heading consistency check (mag vs gyro, heading vs GNSS course
+  when moving), and a reaction for a Hold that cannot hold its position.
 
 ## What this evidence does not cover
 

@@ -170,7 +170,7 @@ First scores (gemma-4-E4B on LM Studio, seed 7, ready plans flown):
 
 What the first run found:
 * **A dolly that never ended** (no duration on a moving subject). Its flight then ran past 15 minutes and showed a heading
-  drift of the FBW's estimator on long flights (see [VALIDATION.md](VALIDATION.md), "Open issue").
+  drift of the FBW's estimator on long flights, since fixed (see [VALIDATION.md](VALIDATION.md), "Fixed: tilt and heading drift").
 * **Durations dropped by the model** in three follow steps, even when the summary repeated them.
 * **"Panoramica completa" planned as an orbit.** Still the case after the prompt rule.
 * **Heights dropped** on a follow and a dolly. The model is asked once, but does not always add them.

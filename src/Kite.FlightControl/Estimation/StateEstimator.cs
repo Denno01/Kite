@@ -15,6 +15,11 @@ public sealed record EstimatorConfig
     public double MaxGyroBias { get; init; } = 0.05;
     /// <summary>The accelerometer is not used for attitude when | |f - a| - g | exceeds this (m/s^2).</summary>
     public double AccelRejectThreshold { get; init; } = 2.0;
+    /// <summary>
+    /// Cut-off of the linear acceleration removed from the accelerometer before it corrects the tilt (Hz). That
+    /// acceleration is the derivative of the GNSS/baro-anchored velocity, never the attitude-derived one.
+    /// </summary>
+    public double AccelCompensationCutoffHz { get; init; } = 2.0;
     public double AlignmentTimeS { get; init; } = 0.5;
     public double GyroCutoffHz { get; init; } = 80.0;
     /// <summary>Earth magnetic field in NED (only its horizontal direction is used).</summary>
@@ -51,6 +56,7 @@ public sealed class StateEstimator
     private readonly double _magDecl;
     private readonly LowPass2pVec3 _gyroFilter;
     private readonly LowPass1Vec3 _accFilter;
+    private readonly LowPass1Vec3 _accCompFilter;
 
     // attitude
     private Quat _q = Quat.Identity;
@@ -67,6 +73,8 @@ public sealed class StateEstimator
     private int _gnssRejects;
     private int _baroRejects;
     private Vec3 _accWorld; // linear acceleration (no gravity), unfiltered
+    private Vec3 _vPrev;    // velocity of the previous step, for the tilt-correction acceleration
+    private bool _vPrevValid;
     private double _lastTime = double.NaN;
 
     // history for delayed GNSS
@@ -83,6 +91,7 @@ public sealed class StateEstimator
         _magDecl = System.Math.Atan2(config.EarthMagneticFieldNed.Y, config.EarthMagneticFieldNed.X);
         _gyroFilter = new LowPass2pVec3(baseRateHz, config.GyroCutoffHz);
         _accFilter = new LowPass1Vec3(config.AccelerationCutoffHz);
+        _accCompFilter = new LowPass1Vec3(config.AccelCompensationCutoffHz);
     }
 
     public VehicleState State => _state;
@@ -111,6 +120,7 @@ public sealed class StateEstimator
         _kz.X[3] -= _kz.X[0];
         _kz.X[0] = 0;
         _kz.X[1] = 0;
+        _vPrevValid = false;
     }
 
     /// <summary>Processes one sensor frame. Called once per base-rate step, before the controllers.</summary>
@@ -165,6 +175,7 @@ public sealed class StateEstimator
                     // persistent disagreement: re-synchronise the vertical channel on the barometer
                     _kz.X[0] = _kz.X[3] - b.Altitude;
                     _kz.X[1] = 0;
+                    _vPrevValid = false;
                     _kz.SetDiag(1.0, 1.0, 0.05, 1.0);
                     _baroRejects = 0;
                 }
@@ -176,6 +187,9 @@ public sealed class StateEstimator
         var p = new Vec3(_kx.X[0], _ky.X[0], _kz.X[0]);
         var v = new Vec3(_kx.X[1], _ky.X[1], _kz.X[1]);
         var a = _accFilter.Update(_accWorld - new Vec3(0, 0, _kz.X[2]), dt);
+        if (dt > 0 && _vPrevValid) _accCompFilter.Update((v - _vPrev) / dt, dt);
+        _vPrev = v;
+        _vPrevValid = true;
         _state = new VehicleState(time, p, v, a, _q, _rate);
     }
 
@@ -208,12 +222,19 @@ public sealed class StateEstimator
     {
         var corr = Vec3.Zero;
 
-        // gravity, with the estimated linear acceleration removed
+        // gravity, with the linear acceleration removed
+        // The acceleration removed is the derivative of the velocity that GNSS (horizontal) and the barometer
+        // (vertical) hold, never the one the IMU gives through the attitude: that one is q*f + g, and removing it
+        // leaves exactly the gravity the current attitude predicts, so a tilt error is never corrected. In the air
+        // the tilt then wanders with the gyro noise, and through the 60 deg inclination of the Earth field it shows up
+        // as a heading error (the long-flight heading drift). Without GNSS the horizontal velocity is IMU-only too, so
+        // no horizontal compensation then (accelerations are taken as zero-mean, plain Mahony).
         // On the ground (LandedHint) the vehicle is not accelerating: no compensation, and a 5x stronger correction.
-        // Compensating with an acceleration derived from a wrong attitude would read part of gravity as motion, reject
-        // the accelerometer and keep a stale tilt for ever (seen after landings in strong wind).
         var k = _q.InverseRotate(Vec3.UnitZ);
-        var aLinBody = LandedHint ? Vec3.Zero : _q.InverseRotate(_state.Acceleration);
+        var ac = _accCompFilter.Value;
+        bool hAnchored = _hInit && GnssHealthy;
+        var aLin = new Vec3(hAnchored ? ac.X : 0, hAnchored ? ac.Y : 0, _vInit ? ac.Z : 0);
+        var aLinBody = LandedHint ? Vec3.Zero : _q.InverseRotate(aLin);
         var fComp = acc - aLinBody;
         double dev = System.Math.Abs(fComp.Length - Frames.Gravity);
         if (dev < _c.AccelRejectThreshold && fComp.LengthSquared > 1)
@@ -288,6 +309,7 @@ public sealed class StateEstimator
             _hInit = true;
             _lastGnssTime = now;
             _hCount = 0;
+            _vPrevValid = false;
             return;
         }
 
@@ -319,6 +341,7 @@ public sealed class StateEstimator
             _lastGnssTime = now;
             _hCount = 0;
             GnssResets++;
+            _vPrevValid = false;
         }
     }
 

@@ -6,6 +6,7 @@ using Kite.Core.Messages;
 using Kite.Core.Vehicle;
 using Kite.FlightControl;
 using Kite.FlightControl.Control;
+using Kite.FlightControl.Estimation;
 using Kite.FlightControl.Supervisor;
 
 namespace Kite.FlightControl.Tests;
@@ -416,5 +417,58 @@ public class CameraControllerTests
         Assert.True(Frames.ProjectToImage(point, state.Position, att, cam.Zoomed(4), out double x, out double y));
         Assert.Equal(0.33, x, 2);
         Assert.Equal(0.1, y, 2);
+    }
+}
+
+public class EstimatorTests
+{
+    /// <summary>
+    /// Feeds the estimator a level, non-rotating vehicle moving north with v = 5 sin(0.3 t): gyro white noise as in
+    /// flight, ideal accelerometer, magnetometer at 50 Hz, barometer at 50 Hz and GNSS at 10 Hz (true position and
+    /// velocity). Returns the worst tilt and heading errors after the first minute (degrees).
+    /// </summary>
+    private static (double Tilt, double Yaw) Fly(double seconds, double speed)
+    {
+        const double rate = 500;
+        var cfg = new EstimatorConfig();
+        var est = new StateEstimator(cfg, rate);
+        var rng = new Random(7);
+        double Noise() => System.Math.Sqrt(-2 * System.Math.Log(1 - rng.NextDouble())) * System.Math.Cos(2 * System.Math.PI * rng.NextDouble()) * 0.019;
+        double tilt = 0, yaw = 0;
+        for (int i = 0; i < seconds * rate; i++)
+        {
+            double t = i / rate;
+            if (t > 1) est.LandedHint = false;
+            double v = speed * System.Math.Sin(0.3 * t), a = speed * 0.3 * System.Math.Cos(0.3 * t), p = -speed / 0.3 * System.Math.Cos(0.3 * t);
+            var f = new SensorFrame { Imu = new ImuSample(t, new Vec3(Noise(), Noise(), Noise()), new Vec3(a, 0, -Frames.Gravity)) };
+            if (i % 10 == 0) f.Mag = new MagSample(t, cfg.EarthMagneticFieldNed);
+            if (i % 10 == 5) f.Baro = new BaroSample(t, 0);
+            if (i % 50 == 0) f.Gnss = new GnssSample(t, new Vec3(p, 0, 0), new Vec3(v, 0, 0), GnssFixType.Fix3D, 14, 1.2, 2, 0.2);
+            est.Update(t, f);
+            if (t < 60) continue;
+            tilt = System.Math.Max(tilt, est.State.Attitude.TiltAngle * MathUtil.Rad2Deg);
+            yaw = System.Math.Max(yaw, System.Math.Abs(est.State.Attitude.Yaw) * MathUtil.Rad2Deg);
+        }
+        return (tilt, yaw);
+    }
+
+    [Fact]
+    public void LongHover_GyroNoise_TiltAndHeadingStayPut()
+    {
+        // The tilt correction once removed an acceleration derived from the attitude itself, which cancels the
+        // correction: tilt wandered to 30 deg and heading to 38 deg in 500 s of hover (the long-flight heading drift).
+        var (tilt, yaw) = Fly(900, 0);
+        Assert.True(tilt < 1.0, $"tilt error {tilt:0.0} deg");
+        Assert.True(yaw < 3.0, $"heading error {yaw:0.0} deg");
+    }
+
+    [Fact]
+    public void RealAccelerations_AreNotReadAsTilt()
+    {
+        // 1.5 m/s^2 back and forth: the GNSS-anchored acceleration is removed from the accelerometer, so the level
+        // vehicle stays level in the estimate (uncompensated it would lean by up to 9 deg).
+        var (tilt, yaw) = Fly(300, 5);
+        Assert.True(tilt < 2.0, $"tilt error {tilt:0.0} deg");
+        Assert.True(yaw < 3.0, $"heading error {yaw:0.0} deg");
     }
 }
