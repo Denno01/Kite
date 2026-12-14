@@ -64,6 +64,7 @@ internal sealed class BriefModel : IDisposable
     public void Download()
     {
         if (Downloading || DownloadPlan is not { Nothing: false } plan) return;
+        DownloadState = new DownloadProgress("starting the download...", 0, plan.Bytes, 0);
         Downloading = true;
         DownloadError = null;
         _downloadCts = new CancellationTokenSource();

@@ -1175,16 +1175,17 @@ internal sealed class MissionPlanner
         {
             // the built-in model on its way: bar, GB so far, speed, time left; Pause keeps the part for later
             var p = model.DownloadState;
-            var inv = System.Globalization.CultureInfo.InvariantCulture;
             int bw = System.Math.Max(120, (int)r.Width - (hx - (int)r.X) - 420);
             var bar = new Rectangle(hx, y + 3, bw, 9);
             Ui.Box(bar, new Color(34, 40, 54, 255), 1f);
             Ui.Box(bar with { Width = System.Math.Max(2, bw * (float)p.Fraction) }, Ui.Accent, 1f);
             string eta = p.BytesPerS > 1e5 && p.Total > p.Done ? $" · {System.TimeSpan.FromSeconds((p.Total - p.Done) / p.BytesPerS):h\\:mm\\:ss} left" : "";
-            string t = p.Stage.StartsWith("downloading")
+            // Stage is null until the download thread reports (the first frame after the click)
+            string stage = p.Stage ?? "starting the download...";
+            string t = stage.StartsWith("downloading")
                 ? $"{p.Done / 1e9:0.00} / {p.Total / 1e9:0.0} GB · {p.BytesPerS / 1e6:0} MB/s{eta}"
-                : p.Stage;
-            Ui.Text(Ui.Clip(t.ToString(inv), 270, 12), hx + bw + 10, y + 1, 12, Ui.Dim);
+                : stage;
+            Ui.Text(Ui.Clip(t, 270, 12), hx + bw + 10, y + 1, 12, Ui.Dim);
             if (Ui.Button(new Rectangle(r.X + r.Width - 10 - 64, y - 3, 64, 20), "Pause", Ui.Style.Ghost, true, 11)) model.CancelDownload();
         }
         else if (model.Checking) Ui.Text(model.Status, hx, y + 1, 12, Ui.Dim);
