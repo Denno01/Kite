@@ -105,8 +105,12 @@ Puoi mettere più cose in fila con «poi». Il drone esegue i passi in ordine.
   valori ragionevoli.
 - Se il modello non capisce, fa una domanda (in giallo). Clicca **Answer in the request box**, aggiungi la risposta in
   fondo alla richiesta e ripremi **PLAN IT**.
-- Le persone che non fanno parte delle riprese, come i passanti, non possono essere filmate: il programma si rifiuta di
-  seguirle.
+- Le persone che non fanno parte delle riprese, come i passanti, non possono essere filmate e non sono sulla mappa:
+  nessuno sa in anticipo dove saranno. In volo il drone tiene 30 m da chi vede e non è il soggetto.
+- Sulla mappa i partecipanti (auto rossa, jogger...) compaiono come **percorso tratteggiato**: è il giro che la
+  produzione ha dato loro, non dove sono adesso. Durante il volo compare quello che vede la camera: il soggetto
+  cerchiato, le altre persone in arancione con il loro cerchio di 30 m. Il pulsante **Sim truth** in alto mostra dove
+  sono davvero tutti (serve solo per controllare il simulatore).
 
 ### La casella di testo
 

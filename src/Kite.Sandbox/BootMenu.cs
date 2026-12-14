@@ -54,8 +54,8 @@ internal sealed class BootMenu : IDisposable
         var layers = new MapLayers { Labels = false, People = false };
         MapRenderer.World(v, scene, _app.AerialFor(scene), layers);
         MapRenderer.Memory(v, scene.SuggestedSite, OperationalLimits.Default, layers, null);
-        foreach (var s in scene.Subjects)
-            Raylib.DrawCircleV(v.S(s.Position), 4, s.Kind == SubjectKind.Car ? new Color(220, 44, 40, 255) : s.Involved ? new Color(60, 170, 250, 255) : new Color(255, 160, 40, 255));
+        // the participants' routes (what the production says; nobody knows where anyone is before the flight)
+        OperatorView.Routes(v, scene.Subjects.Where(s => s.Brief is not null), labels: false);
         Rlgl.DrawRenderBatchActive();
         Rlgl.EnableBackfaceCulling();
         Raylib.EndTextureMode();

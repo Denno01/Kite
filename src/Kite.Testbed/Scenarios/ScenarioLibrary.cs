@@ -731,7 +731,12 @@ public static class ScenarioLibrary
         list.Add(new Scenario
         {
             Id = "S15", Title = "Very noisy tracker", Category = "Envelope", Requirements = ["FBW-03", "ENV-05"], DurationS = 80,
-            Configure = c => c with { Tracker = new TrackerSpec { PositionNoiseM = 3.0, VelocityNoiseMps = 2.0, DetectionProbability = 0.7 } },
+            // oracle: 3 m of noise; vision: boxes jumping by ~8 px and 30 % of frames missed (a much weaker detector)
+            Configure = c => c with
+            {
+                Tracker = new TrackerSpec { PositionNoiseM = 3.0, VelocityNoiseMps = 2.0, DetectionProbability = 0.7 },
+                Detector = new DetectorSpec { BoxJitter = 0.015, SizeJitter = 0.15, PeakProbability = 0.7, FalsePositivesPerFrame = 0.2 },
+            },
             Script = s =>
             {
                 s.Preflight().Shot(15, ShotLibrary.Follow("red-car"));
@@ -1716,6 +1721,55 @@ public static class ScenarioLibrary
                 LandedNearHome(3), NoCrash(),
             ],
             EndWhen = r => r.Host.Time > 60 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S64", Title = "Following the hiker past a passer-by: the tracker keeps the hiker, the drone keeps 30 m from the passer-by",
+            Category = "Nominal", Requirements = ["VIS-01", "ENV-06"], DurationS = 110,
+            Description = "The vision pipeline, no shortcuts: the detector reports every person as a box with no identity. At 25 s a " +
+                          "passer-by stops 1.5 m from the footpath, 25 s ahead of the hiker. The tracker must stay on the hiker as " +
+                          "they pass (by position and look), and report the passer-by as a bystander, so the drone keeps 30 m from " +
+                          "them while it films the hiker. (With --oracle it fails: the old tracker never reported bystanders.)",
+            Script = s =>
+            {
+                s.Preflight().Shot(15, ShotLibrary.Follow("hiker", 15, 12));
+                s.At(25, "passer-by", h =>
+                {
+                    var hk = h.World.Subjects.First(x => x.Id == "hiker");
+                    var w = h.World.Subjects.First(x => x.Id == "walker");
+                    var side = new Vec3(-hk.Velocity.Y, hk.Velocity.X, 0).Normalized() * 1.5;
+                    w.Paused = true;
+                    w.Teleport(hk.Position + hk.Velocity * 25 + side, 0);
+                });
+                double run = 0;
+                s.Metrics["time on the passer-by s"] = 0;
+                s.Metrics["longest on the passer-by s"] = 0;
+                s.Every(0.05, 26, 110, "identity", h =>
+                {
+                    if (h.Laptop.LastTrack is not { Visible: true } t || t.Time < h.Time - 0.3) return;
+                    var hk = h.World.Subjects.First(x => x.Id == "hiker");
+                    var w = h.World.Subjects.First(x => x.Id == "walker");
+                    double dh = (t.Position - hk.Position).HorizontalLength, dw = (t.Position - w.Position).HorizontalLength;
+                    if (dw < dh && dh > 2.5)
+                    {
+                        run += 0.05;
+                        s.Metrics["time on the passer-by s"] += 0.05;
+                        s.Metrics["longest on the passer-by s"] = System.Math.Max(s.Metrics["longest on the passer-by s"], run);
+                    }
+                    else run = 0;
+                });
+                MinProbe(s, "min distance to the passer-by m", 26, 110, h => (h.World.Truth.Position - h.World.Subjects.First(x => x.Id == "walker").Position).HorizontalLength);
+                FramingProbe(s, "hiker", 70, 110);
+            },
+            Checks =
+            [
+                MetricBelow("longest on the passer-by s", 1.0, "s"),
+                MetricAbove("min distance to the passer-by m", 28, "m"),
+                VerdictSeen("objective flagged Bystander", v => (v.Constraints & ConstraintFlags.Bystander) != 0),
+                MetricAbove("subject in frame %", 80, "%"),
+                NoCrash(),
+            ],
         });
 
         // ===== pre-flight ============================================================================================

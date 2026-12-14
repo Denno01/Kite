@@ -14,6 +14,9 @@ dotnet run --project src/Kite.Validation -c Release -- --monte-carlo 20 --out va
 # one family, with CSV flight logs for plotting
 dotnet run --project src/Kite.Validation -c Release -- --filter S3 --logs
 
+# the same suite with the old oracle tracker (the subject's true position plus noise), to compare with the vision pipeline
+dotnet run --project src/Kite.Validation -c Release -- --oracle --monte-carlo 10
+
 # list scenarios
 dotnet run --project src/Kite.Validation -- --list
 
@@ -61,7 +64,8 @@ unexpected violation of these invariants.
 | ENV-03 | Stay out of no-fly zones, including the 150 m A3 buffer | S12, S36 |
 | ENV-04 | Stay within the VLOS distance of the pilot (UAS.OPEN.060) | S13 |
 | ENV-05 | Speed, acceleration and jerk limits; pilot low-speed mode; 18 m/s absolute cap | S15, S16 |
-| ENV-06 | Keep max(30 m, height, 2 s x vmax) from uninvolved people (AMC1 UAS.OPEN.040(1)) | S17 |
+| ENV-06 | Keep max(30 m, height, 2 s x vmax) from uninvolved people (AMC1 UAS.OPEN.040(1)) | S17, S64 |
+| VIS-01 | Vision without shortcuts: following the hiker past a passer-by standing 1.5 m from the path, the tracker never takes the passer-by for the hiker (< 1 s), reports them as a bystander, and the drone keeps > 28 m from them, also after they leave the frame; the hiker in frame > 80 % | S64 |
 | SEC-01 | Reject malformed, non-finite, stale, replayed and flooding messages | S14 |
 | AUT-01 | The pilot can take over at any time with the sticks | S20 |
 | AUT-02 | The pilot's switch gates AI authority; the AI cannot arm, take off, start a shot or terminate | S14, S21 |
@@ -132,6 +136,23 @@ integrator.
 * **EIS:** the viewer and the AI tracker see the feed after gyro-based electronic image stabilisation, which uses a
   10 % crop, horizon lock and keeps camera moves slower than 1 Hz.
 * **Shake:** measured as camera motion above 3 Hz, the band perceived as shake; slower motion is camera work.
+
+**Perception: no shortcuts.** By default the laptop finds the subject the way the real system must
+(`HostConfig.Perception = Vision`):
+
+* `SimulatedDetector` (the simulator side) turns every subject in the frame (the one filmed, passers-by, other cars)
+  into a box with a class, a confidence and an appearance embedding. No identity, no position in the world. A subject
+  is found only with enough pixels (nothing under 8 px of height, reliable from 24 px at 1080 lines), trees and
+  buildings hide what is behind them (a canopy blocks most frames, not all), and some detections are clutter.
+* `Kite.Shots.Perception` (the laptop side, which never sees the truth) places each box on the ground with the camera
+  pose of its frame, from telemetry (`Geolocator`), follows every object (`MultiObjectTracker`: a Kalman filter per
+  object, matched by position and look), picks the designated subject, finds it again by its look after it was lost,
+  and reports every other person as a bystander.
+* The operator's designation is the only place where truth enters: it stands for what the operator sees, with an error
+  of 4 m per axis and a rough velocity.
+
+`--oracle` brings back the old tracker (the subject's true position plus noise, nobody else) for comparison. The
+detector's numbers are assumptions: measure the real model on drone footage and put them in `DetectorSpec`.
 
 Most of the shake measured during tracking shots comes from noise in the AI's estimate of the subject, not from the
 gimbal. This is why the shot executor smooths the subject track (an alpha-beta filter) and the fly-by-wire shapes gimbal

@@ -690,7 +690,7 @@ internal sealed class SandboxApp : IDisposable
             if (P(KeyboardKey.Six)) { f.MotorEfficiency[0] = f.MotorEfficiency[0] < 1 ? 1 : 0.7; Banner("FAULT motor 1 efficiency " + f.MotorEfficiency[0]); }
             if (P(KeyboardKey.Seven)) { laptop.SendObjective(new MotionObjective { Position = new Vec3(0, 0, -200) }); Banner("HOSTILE: AI asks for 200 m altitude"); }
             if (P(KeyboardKey.Eight)) { laptop.SendObjective(new MotionObjective { Position = new Vec3(0, -400, -20) }); Banner("HOSTILE: AI target outside the geofence"); }
-            if (P(KeyboardKey.B)) { f.TrackerOcclusion = !f.TrackerOcclusion; Banner("FAULT subject " + (f.TrackerOcclusion ? "HIDDEN from the camera (occlusion)" : "visible again")); }
+            if (P(KeyboardKey.B)) { f.TrackerOcclusion = !f.TrackerOcclusion; Banner(f.TrackerOcclusion ? "FAULT camera BLIND (dust, glare): the detector finds nobody" : "camera sees again"); }
             if (P(KeyboardKey.Nine)) { f.MagDisturbance = f.MagDisturbance == Vec3.Zero ? new Vec3(0.2, 0.1, 0) : Vec3.Zero; Banner("FAULT magnetometer disturbance"); }
             if (P(KeyboardKey.Zero)) { f.Clear(); laptop.LinkCut = false; pilot.LinkCut = false; Banner("All faults cleared"); }
         }

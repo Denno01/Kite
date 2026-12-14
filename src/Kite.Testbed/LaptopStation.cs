@@ -6,8 +6,9 @@ using Kite.Simulation;
 namespace Kite.Testbed;
 
 /// <summary>
-/// The field laptop as seen by the drone: operator dashboard actions, the AI tracker (emulated from ground truth by
-/// <see cref="SimulatedTracker"/>) and the shot executor that turns a <see cref="ShotPlan"/> into motion objectives.
+/// The field laptop as seen by the drone: operator dashboard actions, the AI tracker (<see cref="ISubjectTracker"/>: by
+/// default the vision pipeline, which finds the subject among the detector's boxes) and the shot executor that turns a
+/// <see cref="ShotPlan"/> into motion objectives.
 /// In external-AI mode the internal tracker/executor are disabled and objectives come from a real AI process over UDP.
 /// </summary>
 public sealed class LaptopStation
@@ -20,14 +21,17 @@ public sealed class LaptopStation
     private uint _aiSeq;
     private double _nextHeartbeat;
 
-    internal LaptopStation(SimulationHost host, SimulatedTracker tracker)
+    internal LaptopStation(SimulationHost host, ISubjectTracker tracker)
     {
         _host = host;
         Tracker = tracker;
     }
 
-    /// <summary>Emulated AI tracker.</summary>
-    public SimulatedTracker Tracker { get; }
+    /// <summary>The AI tracker (vision pipeline, or the oracle kept for comparison).</summary>
+    public ISubjectTracker Tracker { get; }
+
+    /// <summary>People the tracker reported as bystanders in the last objective (vision mode).</summary>
+    public Vec3[]? LastBystanders { get; private set; }
 
     /// <summary>TTL attached to objectives produced by the internal executor.</summary>
     public double ObjectiveTtlS { get; set; } = 0.5;
@@ -144,6 +148,10 @@ public sealed class LaptopStation
     /// <summary>The subject the route was filming at the last tick (null between subjects).</summary>
     private string? _routeSubject;
 
+    /// <summary>
+    /// The operator points out the plan's subject (in the field: a click on the dashboard's map or video). The simulator
+    /// looks the subject up only to stand for the operator's eyes; the tracker gets the operator's rough point.
+    /// </summary>
     private void DesignateSubject()
     {
         var id = Shot?.ActiveSubjectId ?? ActivePlan?.SubjectId;
@@ -195,7 +203,7 @@ public sealed class LaptopStation
         if (OperatorHoldsZoom || _opZoomDir != 0) ReleaseZoom();
         Shot = new ShotExecutor(plan, _host.FlightControlConfig.Limits, _host.FlightControlConfig.Camera)
         {
-            RadarMaxRangeM = 0.8 * Tracker.Spec.MaxRangeM,   // a sweep is pointless where the tracker cannot see
+            RadarMaxRangeM = Tracker.SearchRangeM,   // a sweep is pointless where the tracker cannot see
         };
         CameraOp = new CameraOperator(_host.FlightControlConfig.Camera);
         Shot.Start(_host.Time);
@@ -234,6 +242,8 @@ public sealed class LaptopStation
         ResumePending = false;
         PauseReason = null;
         TrackedSubjectId = null;
+        LastBystanders = null;
+        Tracker.Clear();
         if (sendStopCommand) SendCommand(CommandType.StopShot);
     }
 
@@ -245,7 +255,7 @@ public sealed class LaptopStation
         {
             switch (m)
             {
-                case Telemetry t: LastTelemetry = t; break;
+                case Telemetry t: LastTelemetry = t; Tracker.OnTelemetry(t); break;
                 case ObjectiveVerdict v:
                     LastVerdict = v;
                     _verdicts.Add(v);
@@ -291,7 +301,7 @@ public sealed class LaptopStation
             }
         }
 
-        // Emulated AI tracker: what the camera + detector would report about the subject.
+        // The AI tracker: what the camera, the detector and the laptop's tracking report about the subject.
         SubjectTrack? track = null;
         // a route can film several subjects one after the other: the operator (re)designates each one as the route
         // turns to it, also one designated earlier (the plan's subject at the start): that track is long out of date
@@ -302,11 +312,7 @@ public sealed class LaptopStation
             Shot.ResetSubject();
         }
         _routeSubject = active;
-        var subjectId = TrackedSubjectId;
-        var subject = subjectId is null ? null : _host.World.Subjects.FirstOrDefault(s => s.Id == subjectId);
-        Tracker.Occluded = _host.World.Faults.TrackerOcclusion;
-        if (subject is not null)
-            track = Tracker.Observe(time, subject, _host.World.CameraPosition, _host.World.CameraAttitude, _host.World.Camera.Current);
+        track = Tracker.Tick(time);
         if (track is not null) LastTrack = track;
 
         if (LastTelemetry is null) return;
@@ -344,6 +350,13 @@ public sealed class LaptopStation
             if (objective is not null && !ReferenceEquals(gimbal, objective.Gimbal)) objective = objective with { Gimbal = gimbal };
             if (cam is not null) SendCamera(cam);
         }
+        if (objective is not null && _host.Config.ReportBystanders && Tracker.Bystanders(time, LastTelemetry.Position) is { Length: > 0 } people)
+        {
+            // uninvolved people the camera sees: the drone keeps its distance from them (EASA: 30 m in A2, horizontal 1:1)
+            objective = objective with { Bystanders = objective.Bystanders is { } b ? [.. b, .. people] : people };
+            LastBystanders = people;
+        }
+        else if (objective is not null) LastBystanders = null;
         if (objective is not null) SendObjective(objective);
 
         if (Shot.IsFinished)

@@ -39,7 +39,10 @@ public sealed class FaultInjection
     /// <summary>When true the barometer keeps reporting the last value it measured before the fault (stuck sensor).</summary>
     public bool BaroFrozen { get; set; }
 
-    /// <summary>The tracked subject is hidden from the camera (occlusion, dust, glare): the AI tracker cannot detect it.</summary>
+    /// <summary>
+    /// The camera sees nothing useful (dust, sun glare, a dirty lens): the detector finds nobody. With the oracle tracker:
+    /// the tracked subject is hidden. Trees and buildings hide subjects by themselves (<see cref="DetectorSpec.Occlusion"/>).
+    /// </summary>
     public bool TrackerOcclusion { get; set; }
 
     /// <summary>True when no fault is active.</summary>

@@ -457,7 +457,8 @@ internal sealed partial class MissionPlanner
 
     private Vector2 TargetScreen(RecordTarget t)
     {
-        if (t.SubjectId is string id && _app.Host.World.Subjects.FirstOrDefault(s => s.Id == id) is { } s) return View.S(s.Position);
+        // a subject: where the tracker sees it, else on its route (the operator does not know where it is)
+        if (t.SubjectId is string id && OperatorView.Where(_app.Host, id) is Vec2 at) return View.S(at);
         return View.S(new Vec2(t.North, t.East));
     }
 
@@ -470,7 +471,8 @@ internal sealed partial class MissionPlanner
 
     private RecordTarget? HitTarget(Vector2 m) => Targets.LastOrDefault(t => Vector2.Distance(TargetScreen(t), m) < 13);
 
-    private SimSubject? HitSubject(Vector2 m) => _app.Host.World.Subjects.FirstOrDefault(s => Vector2.Distance(View.S(s.Position), m) < 12);
+    /// <summary>A participant under the mouse (its marker or its route); passers-by are not on the operator's map.</summary>
+    private SimSubject? HitSubject(Vector2 m) => OperatorView.Hit(View, _app.Host, m);
 
     private int HitLeg(Vector2 m)
     {
@@ -771,7 +773,8 @@ internal sealed partial class MissionPlanner
         Layers.Zones = Ui.Toggle(new Rectangle(x, 14, 76, 26), "Zones", Layers.Zones); x += 82;
         Layers.Buildings = Ui.Toggle(new Rectangle(x, 14, 96, 26), "Buildings", Layers.Buildings); x += 102;
         Layers.People = Ui.Toggle(new Rectangle(x, 14, 82, 26), "People", Layers.People); x += 88;
-        Layers.Labels = Ui.Toggle(new Rectangle(x, 14, 78, 26), "Labels", Layers.Labels); x += 92;
+        Layers.Labels = Ui.Toggle(new Rectangle(x, 14, 78, 26), "Labels", Layers.Labels); x += 84;
+        Layers.Truth = Ui.Toggle(new Rectangle(x, 14, 96, 26), "Sim truth", Layers.Truth); x += 110;
 
         string mode = host.Fbw.Mode.ToString().ToUpperInvariant();
         int mx = w - SideW - 8 - Ui.Measure(mode, 13) - 14 - 140;

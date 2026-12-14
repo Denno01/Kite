@@ -6,7 +6,7 @@ using Kite.Testbed.Scenarios;
 // Kite validation campaign: runs the scenario suite headless (deterministic, faster than real time) and writes a
 // Markdown + JSON report. Exit code 0 = every run passed, 1 = at least one failure (CI friendly).
 //
-//   dotnet run --project src/Kite.Validation -c Release -- [--filter S0] [--seeds 1] [--monte-carlo 10] [--out validation-report] [--logs] [--list]
+//   dotnet run --project src/Kite.Validation -c Release -- [--filter S0] [--seeds 1] [--monte-carlo 10] [--out validation-report] [--logs] [--oracle] [--list]
 
 CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
@@ -16,6 +16,7 @@ int seeds = 1;
 int monteCarlo = 0;
 string outDir = "validation-report";
 bool logs = false;
+bool oracle = false;
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -25,12 +26,13 @@ for (int i = 0; i < args.Length; i++)
         case "--monte-carlo": monteCarlo = int.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--out": outDir = args[++i]; break;
         case "--logs": logs = true; break;
+        case "--oracle": oracle = true; break;   // the old tracker (true position + noise), to compare with the vision pipeline
         case "--list":
             foreach (var sc in ScenarioLibrary.All) Console.WriteLine($"{sc.Id,-4} {sc.Category,-11} {sc.Title}  [{string.Join(", ", sc.Requirements)}]");
             return 0;
         case "-h":
         case "--help":
-            Console.WriteLine("Options: --filter <id prefix> --seeds <n> --monte-carlo <n> --out <dir> --logs --list");
+            Console.WriteLine("Options: --filter <id prefix> --seeds <n> --monte-carlo <n> --out <dir> --logs --oracle --list");
             return 0;
         default:
             Console.Error.WriteLine($"unknown option {args[i]}");
@@ -53,7 +55,7 @@ var logDir = logs ? Path.Combine(outDir, "logs") : null;
 Parallel.For(0, jobs.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 2) }, i =>
 {
     var (s, seed, rnd) = jobs[i];
-    results[i] = ScenarioRunner.Run(s, seed, new RunOptions { Randomise = rnd, LogDirectory = logDir });
+    results[i] = ScenarioRunner.Run(s, seed, new RunOptions { Randomise = rnd, LogDirectory = logDir, Oracle = oracle });
     var r = results[i];
     lock (results)
     {

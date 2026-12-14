@@ -27,6 +27,8 @@ public sealed record RunOptions
     public string? LogDirectory { get; init; }
     /// <summary>Apply Monte Carlo randomisation (wind, mass error, noise) derived from the seed.</summary>
     public bool Randomise { get; init; }
+    /// <summary>Use the old oracle tracker instead of the vision pipeline (to compare the two).</summary>
+    public bool Oracle { get; init; }
 }
 
 /// <summary>Executes scenarios headless, as fast as the CPU allows, fully deterministic per seed.</summary>
@@ -39,6 +41,7 @@ public static class ScenarioRunner
         var config = new HostConfig { Seed = seed };
         if (options.Randomise) config = MonteCarlo.Randomise(config, seed);
         if (scenario.Configure is not null) config = scenario.Configure(config);
+        if (options.Oracle) config = config with { Perception = PerceptionMode.Oracle };
         var host = new SimulationHost(config);
         foreach (var r in scenario.ExpectedViolations) host.Safety.ExpectedViolations.Add(r);
         var run = new ScenarioRun(scenario, seed, host);
