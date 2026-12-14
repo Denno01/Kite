@@ -38,6 +38,12 @@ public sealed record IntentStep
     public double? BearingDeg { get; init; }
     public double? DistanceM { get; init; }
     public double? HeightM { get; init; }
+    /// <summary>Orbits of places and road runs: climb or descend evenly to this height along the step (a spiral).</summary>
+    public double? ToHeightM { get; init; }
+    /// <summary>Orbits of places and road runs: [min, max]; every point of the step gets a different height in it.</summary>
+    public double[]? HeightRangeM { get; init; }
+    /// <summary>Orbits of places and road runs: [min, max]; every leg gets a different speed in it.</summary>
+    public double[]? SpeedRangeMps { get; init; }
     public double? RadiusM { get; init; }
     /// <summary>Orbit: how far round (360 = full circle).</summary>
     public double? Degrees { get; init; }
@@ -53,6 +59,24 @@ public sealed record IntentStep
     public double? CameraPitchDeg { get; init; }
     public double? SweepDeg { get; init; }
     public IntentLook? Look { get; init; }
+    /// <summary>A zoom that changes during this step (a push-in, a pull-out, the vertigo dolly zoom).</summary>
+    public IntentZoom? Zoom { get; init; }
+}
+
+/// <summary>
+/// A zoom move in the model's words: to a focal length (<see cref="ToMm"/>), to a subject size (<see cref="ToSize"/>,
+/// fraction of the frame height), or <see cref="Vertigo"/> (the subject keeps its size while the drone moves: with
+/// a dolly). Over the whole step unless <see cref="DurationS"/> is given, after <see cref="StartS"/> seconds.
+/// </summary>
+public sealed record IntentZoom
+{
+    public double? FromMm { get; init; }
+    public double? ToMm { get; init; }
+    public double? FromSize { get; init; }
+    public double? ToSize { get; init; }
+    public bool? Vertigo { get; init; }
+    public double? DurationS { get; init; }
+    public double? StartS { get; init; }
 }
 
 /// <summary>The director's look in the model's words: format, exposure, focus and framing.</summary>
@@ -254,6 +278,9 @@ public static class IntentJson
                   "bearingDeg": { "type": "number" },
                   "distanceM": { "type": "number" },
                   "heightM": { "type": "number" },
+                  "toHeightM": { "type": "number" },
+                  "heightRangeM": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                  "speedRangeMps": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
                   "radiusM": { "type": "number" },
                   "degrees": { "type": "number" },
                   "clockwise": { "type": "boolean" },
@@ -265,7 +292,20 @@ public static class IntentJson
                   "cameraBearingDeg": { "type": "number" },
                   "cameraPitchDeg": { "type": "number" },
                   "sweepDeg": { "type": "number" },
-                  "look": LOOK
+                  "look": LOOK,
+                  "zoom": {
+                    "type": "object",
+                    "properties": {
+                      "fromMm": { "type": "number" },
+                      "toMm": { "type": "number" },
+                      "fromSize": { "type": "number" },
+                      "toSize": { "type": "number" },
+                      "vertigo": { "type": "boolean" },
+                      "durationS": { "type": "number" },
+                      "startS": { "type": "number" }
+                    },
+                    "additionalProperties": false
+                  }
                 },
                 "required": ["action"],
                 "additionalProperties": false

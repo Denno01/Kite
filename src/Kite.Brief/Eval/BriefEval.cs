@@ -100,6 +100,14 @@ public sealed record EvalStep
     public double? SpeedMps { get; init; }
     public double? Degrees { get; init; }
     public double? SweepDeg { get; init; }
+    /// <summary>A zoom move on the step: "in", "out" or "vertigo" ("|" for alternatives).</summary>
+    public string? Zoom { get; init; }
+    /// <summary>The focal length the zoom ends at.</summary>
+    public double? ZoomToMm { get; init; }
+    /// <summary>Heights that change along the step (heightRangeM or toHeightM).</summary>
+    public bool? VariedHeights { get; init; }
+    /// <summary>Speeds that change along the step (speedRangeMps).</summary>
+    public bool? VariedSpeeds { get; init; }
 
     public override string ToString()
     {
@@ -294,8 +302,15 @@ public static class EvalScorer
         Near("duration", duration, want.DurationS, 0.20, 5, "s");
         if (want.MinDurationS is double min && !(duration >= min)) why.Add($"duration {Num(duration)} s, expected at least {min:0} s");
         Near("speed", s.SpeedMps, want.SpeedMps, 0.20, 1, "m/s");
-        Near("degrees", s.Degrees, want.Degrees, 0.15, 15, "°");
+        double? degrees = s.Degrees ?? (s.Action.Equals("orbit", StringComparison.OrdinalIgnoreCase) ? 360 : null);
+        Near("degrees", degrees, want.Degrees, 0.15, 15, "°");
+        bool variedH = s.HeightRangeM is [double hl, double hh] && System.Math.Abs(hh - hl) >= 1 || s.ToHeightM is not null;
+        bool variedS = s.SpeedRangeMps is [double sl, double sh] && System.Math.Abs(sh - sl) >= 0.5;
+        if (want.VariedHeights is bool vh && vh != variedH) why.Add(vh ? "one height, expected heights that change" : "heights change, expected one");
+        if (want.VariedSpeeds is bool vs && vs != variedS) why.Add(vs ? "one speed, expected speeds that change" : "speeds change, expected one");
         Near("sweep", s.SweepDeg, want.SweepDeg, 0.15, 15, "°");
+        if (want.Zoom is not null && !Is(ZoomKind(s.Zoom), want.Zoom)) why.Add($"zoom {ZoomKind(s.Zoom) ?? "none"}, expected {want.Zoom}");
+        if (want.ZoomToMm is not null) Near("zoom to", s.Zoom?.ToMm, want.ZoomToMm, 0.10, 5, "mm");
         return why.Count == 0 ? null : string.Join(", ", why);
 
         void Near(string what, double? got, double? expected, double rel, double abs, string unit)
@@ -315,13 +330,32 @@ public static class EvalScorer
 
     private static string[] Alternatives(string s) => s.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
+    /// <summary>
+    /// What kind of zoom move a step has: "vertigo", "in" (to a longer focal length or a bigger subject) or "out"; null
+    /// without one. Without a start, focal lengths from 30 mm (about 1.5x on a 20 mm-wide camera) count as in, sizes
+    /// from 25 % of the frame as in.
+    /// </summary>
+    public static string? ZoomKind(IntentZoom? z)
+    {
+        if (z is null) return null;
+        if (z.Vertigo == true) return "vertigo";
+        if (z.ToMm is double mm) return (z.FromMm is double f ? mm > f : mm >= 30) ? "in" : "out";
+        if (z.ToSize is double sz) return (z.FromSize is double f2 ? sz > f2 : sz >= 0.25 || sz > 1) ? "in" : "out";
+        return "unclear";
+    }
+
     public static string Describe(IntentStep s)
     {
         var sb = new StringBuilder(s.Action);
         foreach (var w in new[] { s.Place, s.Subject, s.Road }) if (w is not null) sb.Append(' ').Append(w);
-        if (s.HeightM is double h) sb.Append($" {h.ToString("0", Inv)} m");
+        if (s.HeightRangeM is [double lo, double hi]) sb.Append($" {lo.ToString("0", Inv)}-{hi.ToString("0", Inv)} m");
+        else if (s.HeightM is double h) sb.Append($" {h.ToString("0", Inv)} m");
+        if (s.ToHeightM is double th) sb.Append($" to {th.ToString("0", Inv)} m");
+        if (s.SpeedRangeMps is [double slo, double shi]) sb.Append($" {slo.ToString("0.#", Inv)}-{shi.ToString("0.#", Inv)} m/s");
+        if (s.Degrees is double dg && dg != 360) sb.Append($" {dg.ToString("0", Inv)}°");
         if ((s.DurationS ?? s.HoldS) is double d) sb.Append($" {d.ToString("0", Inv)} s");
         if (s.LookAt is not null) sb.Append($" look {s.LookAt}");
+        if (ZoomKind(s.Zoom) is string zk) sb.Append($" zoom {zk}").Append(s.Zoom!.ToMm is double zm ? $" {zm.ToString("0", Inv)} mm" : "");
         return sb.ToString();
     }
 

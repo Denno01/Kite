@@ -189,6 +189,61 @@
         ],
         "operatorChecks": [ "Specific" ]
       }
+    },
+    {
+      "id": "it-push-in",
+      "env": "default",
+      "note": "a zoom that changes during the hover, with a focal length",
+      "request": "Vai sopra il boschetto a 40 metri, resta fermo 15 secondi e fai uno zoom lento sugli alberi fino a 100 mm.",
+      "expect": {
+        "ready": true,
+        "steps": [
+          { "action": "goto", "place": "copse", "heightM": 40 },
+          { "action": "goto|hold|pan", "zoom": "in", "zoomToMm": 100 }
+        ]
+      }
+    },
+    {
+      "id": "en-vertigo",
+      "env": "default",
+      "note": "the dolly zoom: vertigo on a dolly, never on another move",
+      "request": "Dolly zoom on the hiker: fly towards them from 40 m with the vertigo effect, then land.",
+      "expect": {
+        "ready": true,
+        "steps": [
+          { "action": "dolly", "subject": "hiker", "zoom": "vertigo" }
+        ],
+        "end": "land",
+        "maxSteps": 2
+      }
+    },
+    {
+      "id": "citylife-one-lap-varied",
+      "env": "citylife",
+      "category": "specific",
+      "note": "the tester's request: ONE lap (not a tangle of orbits), heights and speeds changing along it",
+      "request": "Fai un singolo giro attorno alla torre generali, velocità ed altezza diverse per ogni waypoint.",
+      "expect": {
+        "ready": true,
+        "steps": [
+          { "action": "orbit", "place": "torre-generali", "degrees": 360, "variedHeights": true, "variedSpeeds": true }
+        ],
+        "maxSteps": 1
+      }
+    },
+    {
+      "id": "it-spiral-up",
+      "env": "default",
+      "category": "specific",
+      "note": "two laps climbing: one orbit of 720 degrees with toHeightM",
+      "request": "Fai due giri attorno al boschetto salendo da 20 a 60 metri.",
+      "expect": {
+        "ready": true,
+        "steps": [
+          { "action": "orbit", "place": "copse", "degrees": 720, "heightM": 20, "variedHeights": true }
+        ],
+        "maxSteps": 1
+      }
     }
   ]
 }

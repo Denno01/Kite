@@ -19,7 +19,13 @@ the software draws and checks, the operator approves.
    examples, the map brief) and the request. The answer is constrained to the `MissionIntent` JSON schema
    (`IntentJson.Schema`, sent as the OpenAI `response_format`), so it always parses.
 3. **Intent.** A short list of steps (`goto`, `orbit`, `alongRoad`, `follow`, `reveal`, `dolly`, `hold`, `pan`)
-   that refer to ids, plus a camera `look` and an end action. The model never writes raw waypoints for the whole flight.
+   that refer to ids, plus a camera `look` and an end action. A step can carry a `zoom` that changes during it:
+   `toMm` (a push-in or pull-out to a focal length), `toSize` (the subject's height in the frame) or `vertigo` (the
+   dolly zoom, on a dolly only), with optional `durationS` and `startS`. One `orbit` step is one lap (`degrees` 720 for
+   two). On an orbit of a place or an `alongRoad`, the heights and speeds can change from point to point:
+   `heightRangeM` [low, high] and `speedRangeMps` [slow, fast] give each point its own value in the range (spread
+   evenly, the same plan every time), and `toHeightM` climbs or descends steadily (a spiral). The model never writes
+   raw waypoints for the whole flight.
 4. **Compiler.** `IntentCompiler` draws the steps on the map:
    * orbits become arcs of waypoints: the smallest radius that keeps the whole circle clear of zones, inside the area
      and within sight of the pilot, otherwise the longest reachable stretch (a tower against the area edge gets a
@@ -33,8 +39,15 @@ the software draws and checks, the operator approves.
    * trailing "go to the home pad" steps become the plan's end action;
    * heights and speeds are clamped to the limits; at most 12 steps.
 5. **Request coverage.** The camera details a request states (4K, 25 fps, log, 180-degree shutter, left/right third,
-   in focus, ND, white balance) are read from the text and filled in where the model dropped them. A focal length
-   nobody asked for is removed.
+   in focus, ND, white balance) are read from the text and filled in where the model dropped them. A focal length or a
+   zoom move nobody asked for is removed (the request must mention a zoom, mm, tele, vertigo, "stringi su"...).
+   Laps are counted as the request counts them: with "un giro" / "one lap" / "due giri" in the request, consecutive
+   orbits of the same centre beyond that number become one orbit of that many laps, their heights and speeds kept as
+   ranges (the small model split one lap into two or three circles to change height, a tangle on the map), and a lone
+   orbit longer than asked is cut. "Altezze diverse" / "velocità diverse" / "different heights" with one value on the
+   step fills the range: about ±30 % of the height (at least 10 m apart) and 0.6 to 1.4 times the speed. "Salendo da
+   20 a 60 metri" / "climbing from 20 to 60 m" on the one orbit or road run sets heightM 20 and toHeightM 60 (the
+   26B model kept one number, and the repair then asked it for heightM 60).
 6. **Checks.** Waypoints are raised over height-limited zones (a low roof's zone plus the drone's margin), corners
    are fitted, then the route check runs: obstacles, zones, the area, unreachable points, line of sight, Open A3 land
    use. Then the plan validation, a battery check (about 15 minutes of plan), and the camera check. If the light needs
@@ -96,7 +109,8 @@ dotnet run --project src/Kite.Sandbox -- --env citylife --brief "Gira attorno a 
 ```powershell
 # a model server: LM Studio (lms server start, with a model loaded) or Ollama
 dotnet run --project src/Kite.BriefCli -- map --env citylife                 # what the model reads
-dotnet run --project src/Kite.BriefCli -- plan --env default --model google/gemma-4-e4b `
+dotnet run --project src/Kite.BriefCli -- plan --env default --model google/gemma-4-26b-a4b-qat
+ `
     --text "Gira attorno al boschetto a 40 metri, poi segui l'auto rossa da destra per 30 secondi" `
     --assume-briefed --fly --log runs/1                                       # plan, check, fly in the simulator
 dotnet run --project src/Kite.BriefCli -- fly --env default --plan runs/1/plan.json

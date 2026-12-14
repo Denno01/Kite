@@ -869,3 +869,214 @@ public class RequestNumbersTests
         Assert.InRange(dolly.DurationS, 15, 25);                     // (60 - 12) m at 4 m/s, plus 5 s
     }
 }
+
+public class ZoomIntentTests
+{
+    private static readonly (WorldScene Scene, SiteConfig Site) Field = Fixture.Default();
+    private static CompiledPlan Compile(params IntentStep[] steps) =>
+        new IntentCompiler(Fixture.Map(Field), OperationalLimits.Default).Compile(Fixture.Intent(steps), new Vec3(0, 0, -30));
+
+    [Fact]
+    public void Zooms_BecomeZoomMoves_OnTheSegment_OrOnTheHover()
+    {
+        var c = Compile(
+            new IntentStep { Action = "dolly", Subject = "hiker", Zoom = new IntentZoom { Vertigo = true } },
+            new IntentStep { Action = "hold", DurationS = 12, Zoom = new IntentZoom { ToMm = 100, DurationS = 8, StartS = 2 } },
+            new IntentStep { Action = "goto", Place = "copse", HoldS = 10 },
+            new IntentStep { Action = "hold", DurationS = 10, Zoom = new IntentZoom { ToSize = 60 } });
+        Assert.Empty(c.Problems);
+        var segs = c.Plan.Segments;
+        Assert.True(segs[0].CameraSetup!.Zoom!.KeepSize);
+        Assert.Equal(new ZoomMove { ToMm = 100, DurationS = 8, StartS = 2 }, segs[1].CameraSetup!.Zoom);
+        // the hold after a goto lengthens the hover, and the zoom plays during it ("60" read as 60 %)
+        var wp = segs[2].Waypoints![^1];
+        Assert.Equal(20, wp.HoldS);
+        Assert.Equal(0.6, wp.CameraSetup!.Zoom!.ToSubjectHeight);
+        Assert.Equal("zoom to the subject at 60 % of the frame", wp.CameraSetup.Zoom.ToString());
+    }
+
+    [Theory]
+    [InlineData("goto", true, null, null, "dolly")]           // vertigo needs a dolly
+    [InlineData("dolly", null, 100.0, 0.5, "only one")]       // two kinds at once
+    [InlineData("dolly", null, null, null, "needs toMm")]     // nothing to do
+    [InlineData("dolly", null, 3.0, null, "not a focal length")]
+    public void ImpossibleZooms_AreSentBack(string action, bool? vertigo, double? toMm, double? toSize, string problem)
+    {
+        var c = Compile(new IntentStep { Action = action, Subject = "hiker", Place = action == "goto" ? "copse" : null, Zoom = new IntentZoom { Vertigo = vertigo, ToMm = toMm, ToSize = toSize } });
+        Assert.Contains(c.Problems, p => p.Message.Contains(problem));
+    }
+
+    [Fact]
+    public void ZoomMoves_TheRequestDidNotAskFor_AreRemoved()
+    {
+        var intent = Fixture.Intent(new IntentStep { Action = "dolly", Subject = "hiker", Zoom = new IntentZoom { ToMm = 80 } });
+        var notes = new List<string>();
+        Assert.Null(RequestCoverage.Apply("avvicinati all'escursionista", intent, notes).Steps![0].Zoom);
+        Assert.Contains(notes, n => n.Contains("zoom move"));
+        Assert.NotNull(RequestCoverage.Apply("avvicinati all'escursionista con effetto vertigo", intent, []).Steps![0].Zoom);
+        Assert.NotNull(RequestCoverage.Apply("poi stringi sull'escursionista", intent, []).Steps![0].Zoom);
+    }
+
+    [Fact]
+    public void Eval_ScoresTheKindOfZoom()
+    {
+        Assert.Equal("vertigo", EvalScorer.ZoomKind(new IntentZoom { Vertigo = true }));
+        Assert.Equal("in", EvalScorer.ZoomKind(new IntentZoom { ToMm = 100 }));
+        Assert.Equal("out", EvalScorer.ZoomKind(new IntentZoom { FromMm = 100, ToMm = 24 }));
+        Assert.Equal("out", EvalScorer.ZoomKind(new IntentZoom { ToSize = 0.1 }));
+        Assert.Null(EvalScorer.ZoomKind(null));
+    }
+
+    [Fact]
+    public void ThePrompt_TeachesTheZoom_AndTheSchemaAcceptsIt()
+    {
+        var map = Fixture.Map(Field);
+        string sys = Prompts.System(map, CameraSpec.Default);
+        Assert.Contains("vertigo", sys);
+        Assert.Contains("toMm", sys);
+        var parsed = IntentJson.Parse("""{"summary":"x","steps":[{"action":"dolly","subject":"hiker","zoom":{"vertigo":true,"startS":1}}]}""", out var err);
+        Assert.Null(err);
+        Assert.True(parsed!.Steps![0].Zoom!.Vertigo);
+        Assert.Contains("\"zoom\"", IntentJson.Schema.ToJsonString());
+    }
+}
+
+public class LapAndVariationTests
+{
+    private static readonly (WorldScene Scene, SiteConfig Site) Field = Fixture.Default();
+    private static CompiledPlan Compile(params IntentStep[] steps) =>
+        new IntentCompiler(Fixture.Map(Field), OperationalLimits.Default).Compile(Fixture.Intent(steps), new Vec3(0, 0, -30));
+    private static Waypoint[] Points(CompiledPlan c) => c.Plan.Segments.SelectMany(s => s.Waypoints ?? []).ToArray();
+
+    [Fact]
+    public void OneLap_WithRanges_GivesEachPointItsOwnHeightAndSpeed()
+    {
+        var c = Compile(new IntentStep { Action = "orbit", Place = "copse", HeightM = 40, Degrees = 360, HeightRangeM = [30, 50], SpeedRangeMps = [3, 7] });
+        Assert.Empty(c.Problems);
+        var wps = Points(c);
+        Assert.All(wps, w => Assert.InRange(w.HeightM, 30, 50));
+        Assert.All(wps, w => Assert.InRange(w.SpeedMps, 3, 7));
+        Assert.True(wps.Select(w => w.HeightM).Distinct().Count() >= wps.Length / 2, "heights should differ from point to point");
+        Assert.True(wps.Select(w => w.SpeedMps).Distinct().Count() >= wps.Length / 2, "speeds should differ from point to point");
+        Assert.True(wps.Max(w => w.HeightM) - wps.Min(w => w.HeightM) >= 12, "the range should be used, not a corner of it");
+    }
+
+    [Fact]
+    public void ToHeight_ClimbsSteadily_AlongTheLaps()
+    {
+        var c = Compile(new IntentStep { Action = "orbit", Place = "copse", HeightM = 20, ToHeightM = 60, Degrees = 720 });
+        Assert.Empty(c.Problems);
+        var h = Points(c).Select(w => w.HeightM).ToArray();
+        Assert.Equal(20, h[0]);
+        Assert.Equal(60, h[^1]);
+        Assert.True(h.Zip(h.Skip(1)).All(p => p.Second >= p.First), "a spiral only climbs");
+    }
+
+    [Fact]
+    public void OrbitsOfOneCentre_BeyondTheLapsAsked_BecomeOneLap()
+    {
+        // what the small model did on the CityLife map: one lap split into three orbits to change height and speed
+        var intent = Fixture.Intent(
+            new IntentStep { Action = "orbit", Place = "copse", HeightM = 30, SpeedMps = 4 },
+            new IntentStep { Action = "orbit", Place = "copse", HeightM = 45, SpeedMps = 5 },
+            new IntentStep { Action = "orbit", Place = "copse", HeightM = 60, SpeedMps = 4 },
+            new IntentStep { Action = "hold", DurationS = 5 });
+        var notes = new List<string>();
+        var steps = RequestCoverage.Apply("fai un singolo giro attorno al boschetto", intent, notes).Steps!;
+        Assert.Equal(2, steps.Length);
+        Assert.Equal(360, steps[0].Degrees);
+        Assert.Equal([30.0, 60.0], steps[0].HeightRangeM!);
+        Assert.Equal([4.0, 5.0], steps[0].SpeedRangeMps!);
+        Assert.Contains(notes, n => n.Contains("joined into 1 lap"));
+        // one circle on the map instead of three
+        var compiler = new IntentCompiler(Fixture.Map(Field), OperationalLimits.Default);
+        int before = Points(compiler.Compile(intent, new Vec3(0, 0, -30))).Length;
+        int after = Points(compiler.Compile(intent with { Steps = steps }, new Vec3(0, 0, -30))).Length;
+        Assert.True(after * 2 < before, $"{after} waypoints after, {before} before");
+
+        // a lone orbit of two laps when one was asked is cut; two orbits for two laps stay; no count, nothing changes
+        var twice = Fixture.Intent(new IntentStep { Action = "orbit", Place = "copse", Degrees = 720 });
+        Assert.Equal(360, RequestCoverage.Apply("one lap around the copse", twice, []).Steps![0].Degrees);
+        var two = Fixture.Intent(new IntentStep { Action = "orbit", Place = "copse", HeightM = 30 }, new IntentStep { Action = "orbit", Place = "copse", HeightM = 60 });
+        Assert.Equal(2, RequestCoverage.Apply("fai due giri del boschetto, il primo basso e il secondo alto", two, []).Steps!.Length);
+        Assert.Equal(3, RequestCoverage.Apply("gira attorno al boschetto", intent, []).Steps!.Length - 1);
+    }
+
+    [Theory]
+    [InlineData("fai un giro attorno alla torre", 1)]
+    [InlineData("Fai un singolo giro attorno alla torre generali", 1)]
+    [InlineData("one lap around the tower", 1)]
+    [InlineData("two laps around the church", 2)]
+    [InlineData("fai 3 giri del parco", 3)]
+    [InlineData("gira attorno alla torre", null)]
+    [InlineData("un giro della torre e poi due giri del parco", null)]
+    public void Laps_AreReadFromTheRequest(string request, int? laps) => Assert.Equal(laps, RequestCoverage.Laps(request));
+
+    [Theory]
+    [InlineData("velocità ed altezza diverse per ogni waypoint", true, true)]
+    [InlineData("a different height at every point", true, false)]
+    [InlineData("varying the speed along the road", false, true)]
+    [InlineData("a velocità massima, altezza 40 metri", false, false)]
+    public void Variation_IsReadFromTheRequest(string request, bool heights, bool speeds) =>
+        Assert.Equal((heights, speeds), RequestCoverage.AsksVariation(request));
+
+    [Fact]
+    public void Variation_TheModelLeftOut_IsFilled_OnPlacesAndRoads_NotOnSubjects()
+    {
+        var intent = Fixture.Intent(
+            new IntentStep { Action = "orbit", Place = "copse", HeightM = 40 },
+            new IntentStep { Action = "orbit", Subject = "hiker" });
+        var notes = new List<string>();
+        var steps = RequestCoverage.Apply("un giro del boschetto con altezze e velocità diverse, poi un giro dell'escursionista", intent, notes).Steps!;
+        Assert.Equal([28.0, 52.0], steps[0].HeightRangeM!);
+        Assert.Equal([3.0, 7.0], steps[0].SpeedRangeMps!);
+        Assert.Null(steps[1].HeightRangeM);
+        Assert.Contains(notes, n => n.Contains("varying heights or speeds"));
+        // a range the model gave is kept
+        var given = Fixture.Intent(new IntentStep { Action = "orbit", Place = "copse", HeightRangeM = [20, 70] });
+        Assert.Equal([20.0, 70.0], RequestCoverage.Apply("altezze diverse", given, []).Steps![0].HeightRangeM!);
+    }
+
+    [Fact]
+    public void ThePrompt_TeachesLapsAndRanges_AndTheSchemaAcceptsThem()
+    {
+        string sys = Prompts.System(Fixture.Map(Field), CameraSpec.Default);
+        Assert.Contains("ONE orbit step is ONE lap", sys);
+        Assert.Contains("heightRangeM", sys);
+        Assert.Contains("speedRangeMps", sys);
+        Assert.Contains("toHeightM", sys);
+        var parsed = IntentJson.Parse("""{"summary":"x","steps":[{"action":"orbit","place":"copse","heightRangeM":[30,50],"speedRangeMps":[3,6],"toHeightM":null}]}""", out var err);
+        Assert.Null(err);
+        Assert.Equal([30.0, 50.0], parsed!.Steps![0].HeightRangeM!);
+        Assert.Contains("heightRangeM", IntentJson.Schema.ToJsonString());
+    }
+}
+
+public class RampAndLanguageTests
+{
+    [Fact]
+    public void ClimbingFromOneHeightToAnother_BecomesASpiral_AndCountsAsBothNumbers()
+    {
+        // what gemma-4-26b answered: two laps at one height, and the repair asked it for heightM 60
+        const string request = "Fai due giri attorno al boschetto salendo da 20 a 60 metri.";
+        var intent = Fixture.Intent(new IntentStep { Action = "orbit", Place = "copse", Degrees = 720, SpeedMps = 4 });
+        var notes = new List<string>();
+        var applied = RequestCoverage.Apply(request, intent, notes);
+        Assert.Equal(20, applied.Steps![0].HeightM);
+        Assert.Equal(60, applied.Steps[0].ToHeightM);
+        Assert.Contains(notes, n => n.Contains("from 20 m to 60 m"));
+        Assert.Empty(RequestCoverage.MissingNumbers(request, applied));
+        // without a climbing word, or with two candidate steps, nothing is guessed
+        Assert.Null(RequestCoverage.Apply("fai due giri del boschetto, da 20 a 60 metri di distanza", intent, []).Steps![0].ToHeightM);
+        var two = Fixture.Intent(new IntentStep { Action = "orbit", Place = "copse" }, new IntentStep { Action = "alongRoad", Road = "farm-track" });
+        Assert.All(RequestCoverage.Apply(request, two, []).Steps!, s => Assert.Null(s.ToHeightM));
+    }
+
+    [Theory]
+    [InlineData("Fai due giri attorno al boschetto salendo da 20 a 60 metri.", "Italian")]
+    [InlineData("Il drone fa due giri attorno al boschetto salendo da 20 a 60 metri.", "Italian")]
+    [InlineData("Fai un singolo giro attorno alla torre generali", "Italian")]
+    [InlineData("Do two laps around the copse climbing from 20 to 60 m.", "English")]
+    [InlineData("Fly a lap over the field", "English")]
+    public void TheLanguage_IsReadFromCommonWords(string text, string language) => Assert.Equal(language, RequestCoverage.Language(text));
+}

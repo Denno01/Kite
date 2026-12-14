@@ -289,11 +289,21 @@ internal sealed class BriefSession
         var inv = CultureInfo.InvariantCulture;
         string what = s.Preset switch
         {
-            ShotPreset.Route => $"{s.Waypoints?.Length ?? 0} waypoints",
+            ShotPreset.Route => $"{s.Waypoints?.Length ?? 0} waypoints" + Spread(s.Waypoints ?? [], inv),
             ShotPreset.Hold => $"hold {s.DurationS.ToString("0", inv)} s",
             _ => $"{s.Preset.ToString().ToLowerInvariant()} {map.FindSubject(p.SubjectId)?.Name ?? p.SubjectId}" + (s.DurationS > 0 ? $", {s.DurationS.ToString("0", inv)} s" : ""),
         };
+        var zooms = new[] { s.CameraSetup?.Zoom }.Concat((s.Waypoints ?? []).Select(w => w.CameraSetup?.Zoom)).OfType<ZoomMove>().Distinct().ToList();
+        if (zooms.Count > 0) what += ", " + string.Join(", ", zooms);
         return string.IsNullOrWhiteSpace(s.Description) ? what : $"{s.Description} · {what}";
+    }
+
+    /// <summary>The heights and speeds of a route when they change (", 28-52 m, 3-7 m/s"), empty when they do not.</summary>
+    private static string Spread(Waypoint[] wps, IFormatProvider inv)
+    {
+        if (wps.Length < 2) return "";
+        double h0 = wps.Min(w => w.HeightM), h1 = wps.Max(w => w.HeightM), v0 = wps.Min(w => w.SpeedMps), v1 = wps.Max(w => w.SpeedMps);
+        return (h1 - h0 >= 1 ? $", {h0.ToString("0", inv)}-{h1.ToString("0", inv)} m" : "") + (v1 - v0 >= 0.5 ? $", {v0.ToString("0.#", inv)}-{v1.ToString("0.#", inv)} m/s" : "");
     }
 
     /// <summary>The plan's camera settings in a line ("3840x2160 24 fps, 1/48 s, ND8, log"), or null without any.</summary>

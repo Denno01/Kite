@@ -110,6 +110,8 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
 
     public const double DefaultHeightM = 30;
     public const double MinHeightM = 5;
+    /// <summary>Height and speed of an orbit of a place, and of a road run, when the step gives none.</summary>
+    public const double OrbitHeightM = 40, OrbitSpeedMps = 5, RoadHeightM = 25, RoadSpeedMps = 6;
     /// <summary>Distance kept from a building's footprint when the model only names the building.</summary>
     public const double BuildingStandoffM = 20;
 
@@ -156,6 +158,23 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
             return c;
         }
         double Speed(double? v, double def) => System.Math.Clamp(v ?? def, 1, map.MaxSpeedMps);
+
+        /// <summary>
+        /// Height and speed of point <paramref name="k"/> of <paramref name="n"/> on a step that varies them: evenly to
+        /// toHeightM (a spiral), or a different value at every point inside a range (spread with the golden ratio, so
+        /// neighbours differ and the whole range is used, the same plan every time).
+        /// </summary>
+        (double Height, double Speed) Varied(IntentStep s, double h, double sp, int k, int n, int step)
+        {
+            static double Spread(int k, double phase) { double u = 0.5 + phase + k * 0.6180339887; return u - System.Math.Floor(u); }
+            double hk = h, sk = sp;
+            if (s.ToHeightM is double to) hk = h + (Height(to, h, step) - h) * k / System.Math.Max(1, n);
+            else if (s.HeightRangeM is [double lo, double hi] && System.Math.Abs(hi - lo) >= 1)
+                hk = Height(System.Math.Min(lo, hi) + Spread(k, 0) * System.Math.Abs(hi - lo), h, step);
+            if (s.SpeedRangeMps is [double slo, double shi] && System.Math.Abs(shi - slo) >= 0.5)
+                sk = Speed(System.Math.Min(slo, shi) + Spread(k, 0.37) * System.Math.Abs(shi - slo), sp);
+            return (System.Math.Round(hk), System.Math.Round(sk, 1));
+        }
 
         string? Target(string? key, int i)
         {
@@ -324,6 +343,7 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
         {
             var s = steps[i];
             var look = ToSetup(s.Look, i, problems);
+            if (ToZoom(s, i, problems) is { } zm) look = (look ?? new CameraSetup()) with { Zoom = zm };
             switch ((s.Action ?? "").Trim().ToLowerInvariant())
             {
                 case "goto":
@@ -343,6 +363,8 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                     {
                         if (!UseSubject(subj, i)) break;
                         CloseRoute();
+                        if (s.HeightRangeM is not null || s.SpeedRangeMps is not null || s.ToHeightM is not null)
+                            notes.Add($"step {i + 1}: an orbit of a moving subject keeps one height and speed (varying them works on orbits of places and on roads)");
                         double r = System.Math.Max(8, s.RadiusM ?? 20), sp = Speed(s.SpeedMps, 4);
                         double degPerS = sp / r * MathUtil.Rad2Deg;
                         double deg = System.Math.Abs(s.Degrees ?? 360);
@@ -363,7 +385,7 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                     double minR = centre is { IsBuilding: true } ? centre.RadiusM + 15 : 10;
                     double radius = s.RadiusM ?? (centre is { IsBuilding: true } ? centre.RadiusM + 25 : System.Math.Clamp((centre?.RadiusM ?? 0) + 25, 30, 80));
                     if (radius < minR) { notes.Add($"step {i + 1}: orbit radius {radius:0} m too tight for {centre?.Name ?? "the point"}; widened to {minR:0} m"); radius = minR; }
-                    double h = Height(s.HeightM, 40, i);
+                    double h = Height(s.HeightM, OrbitHeightM, i);
                     double sweep = System.Math.Clamp(System.Math.Abs(s.Degrees ?? 360), 30, 720);
                     int n0 = System.Math.Max(4, (int)System.Math.Ceiling(sweep / 30));
                     double sign = (s.Clockwise ?? true) ? 1 : -1;
@@ -398,11 +420,12 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                     n0 = System.Math.Max(2, (int)System.Math.Ceiling(sweep / 30));
                     string? tgt = centre is not null ? Target(centre.Id, i) : null;
                     if (s.LookAt is not null) tgt = Target(s.LookAt, i);
-                    double sp2 = Speed(s.SpeedMps, 5);
+                    double sp2 = Speed(s.SpeedMps, OrbitSpeedMps);
                     for (int k = 0; k <= n0; k++)
                     {
                         double a = a0 + sign * sweep * MathUtil.Deg2Rad * k / n0;
-                        Add(c.Value + new Vec2(System.Math.Cos(a), System.Math.Sin(a)) * radius, h, sp2, i, tgt, null, 0, look, k == 0 ? $"orbit {centre?.Name ?? "point"}" : null);
+                        var (hk, sk) = Varied(s, h, sp2, k, n0, i);
+                        Add(c.Value + new Vec2(System.Math.Cos(a), System.Math.Sin(a)) * radius, hk, sk, i, tgt, null, 0, look, k == 0 ? $"orbit {centre?.Name ?? "point"}" : null);
                     }
                     break;
                 }
@@ -412,9 +435,13 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                     if (road is null) { problems.Add(new(i, $"unknown road '{s.Road}' (roads: {string.Join(", ", map.Roads.Select(r => r.Id))})")); break; }
                     var pts = RoadRun(road, s.From, s.To, cur.Horizontal, i, problems);
                     if (pts.Count == 0) break;
-                    double h = Height(s.HeightM, 25, i), sp = Speed(s.SpeedMps, 6);
+                    double h = Height(s.HeightM, RoadHeightM, i), sp = Speed(s.SpeedMps, RoadSpeedMps);
                     string? tgt = Target(s.LookAt, i);
-                    foreach (var p in pts) Add(p, h, sp, i, tgt, Aim(s), 0, look, null);
+                    for (int k = 0; k < pts.Count; k++)
+                    {
+                        var (hk, sk) = Varied(s, h, sp, k, System.Math.Max(1, pts.Count - 1), i);
+                        Add(pts[k], hk, sk, i, tgt, Aim(s), 0, look, null);
+                    }
                     break;
                 }
                 case "follow":
@@ -483,7 +510,8 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                 case "hold":
                 {
                     double d = s.DurationS ?? s.HoldS ?? 10;
-                    if (route.Count > 0) route[^1] = route[^1] with { HoldS = route[^1].HoldS + d };
+                    // a look or zoom on the hover applies to it (a zoom then plays while hovering)
+                    if (route.Count > 0) route[^1] = route[^1] with { HoldS = route[^1].HoldS + d, CameraSetup = look is null ? route[^1].CameraSetup : CameraSetup.Chain(route[^1].CameraSetup, look) };
                     else
                     {
                         CloseRoute();
@@ -595,6 +623,41 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
             "4k" or "uhd" or "4kuhd" or "uhd4k" or "2160p" or "2160" => "3840x2160",
             "1080p" or "1080" or "fullhd" or "fhd" or "hd1080" => "1920x1080",
             _ => System.Text.RegularExpressions.Regex.IsMatch(t, @"^\d{3,4}x\d{3,4}$") ? t : r,
+        };
+    }
+
+    /// <summary>The step's zoom move; contradictions and impossible values come back as problems.</summary>
+    private static ZoomMove? ToZoom(IntentStep s, int step, List<IntentProblem> problems)
+    {
+        if (s.Zoom is not { } z) return null;
+        bool vertigo = z.Vertigo == true;
+        int kinds = (z.ToMm is not null ? 1 : 0) + (z.ToSize is not null ? 1 : 0) + (vertigo ? 1 : 0);
+        if (kinds == 0) { problems.Add(new(step, "zoom needs toMm (a focal length), toSize (the subject's height in the frame) or vertigo")); return null; }
+        if (kinds > 1) { problems.Add(new(step, "zoom: give only one of toMm, toSize or vertigo")); return null; }
+        if (vertigo && (s.Action ?? "").Trim().ToLowerInvariant() != "dolly")
+        {
+            problems.Add(new(step, "vertigo (the dolly zoom) needs a move towards or away from a subject: use it on a dolly step"));
+            return null;
+        }
+        double? Size(double? v, string what)
+        {
+            if (v is not double x) return null;
+            if (x > 1 && x <= 100) x /= 100;                    // "60" meant 60 %
+            if (x <= 0 || x > 1) { problems.Add(new(step, $"zoom {what} is a fraction of the frame height (0.5 = half)")); return null; }
+            return x;
+        }
+        double? Mm(double? v, string what)
+        {
+            if (v is not double x) return null;
+            if (x < 5 || x > 2000) { problems.Add(new(step, $"zoom {what} {x:0} mm is not a focal length")); return null; }
+            return x;
+        }
+        double? d = z.DurationS is double dd && dd > 0 ? dd : null;
+        return new ZoomMove
+        {
+            FromMm = Mm(z.FromMm, "fromMm"), ToMm = Mm(z.ToMm, "toMm"),
+            FromSubjectHeight = Size(z.FromSize, "fromSize"), ToSubjectHeight = Size(z.ToSize, "toSize"),
+            KeepSize = vertigo, StartS = System.Math.Max(0, z.StartS ?? 0), DurationS = d,
         };
     }
 
