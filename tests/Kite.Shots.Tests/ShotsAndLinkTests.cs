@@ -285,6 +285,94 @@ public class ExecutorTests
         Assert.Equal(180, ex.CameraBearingDeg!.Value, 1);
     }
 
+    // the default field's loop corners
+    private static readonly TriggerPoint[] Corners =
+    [
+        new() { Name = "loop north-west corner", North = 192, East = 28 },
+        new() { Name = "loop north-east corner", North = 192, East = 132 },
+        new() { Name = "loop south-west corner", North = 8, East = 28 },
+        new() { Name = "loop south-east corner", North = 8, East = 132 },
+    ];
+
+    private static ShotPlan FollowUntil(SegmentTrigger until) => new()
+    {
+        SubjectId = "red-car",
+        Segments =
+        [
+            new ShotSegment { Preset = ShotPreset.Follow, Until = until, TransitionS = 0 },
+            new ShotSegment { Preset = ShotPreset.Hold, DurationS = 30, TransitionS = 0 },
+        ],
+    };
+
+    private static SubjectTrack Car(double t, Vec2 p, Vec2 v) => new(t, "red-car", p.ToVec3(0), v.ToVec3(0), 1, true);
+
+    [Fact]
+    public void TheNextCorner_IsTheOneAheadOfTheSubject_NotTheNearest()
+    {
+        // on the west straight going north, the south-west corner is nearer but behind
+        Assert.Equal(0, ShotExecutor.NextPoint(Corners, new Vec2(60, 20), new Vec2(8, 0)));
+        // going south on the same spot: the south-west one
+        Assert.Equal(2, ShotExecutor.NextPoint(Corners, new Vec2(60, 20), new Vec2(-8, 0)));
+        // at a corner already, turning east: the next one along, not the one it is at
+        Assert.Equal(1, ShotExecutor.NextPoint(Corners, new Vec2(195, 35), new Vec2(0, 8)));
+    }
+
+    [Fact]
+    public void AFollowUntilTheNextCorner_EndsWhenTheCarGetsThere_NotBefore()
+    {
+        var ex = new ShotExecutor(FollowUntil(new SegmentTrigger { SubjectId = "red-car", Points = Corners, Next = true, MaxS = 120 }), OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        var drone = new Vec3(40, 5, -12);
+        double t = 0;
+        for (; t < 60; t += 0.1)
+        {
+            var car = new Vec2(50 + 8 * t, 20);                     // up the west straight at 8 m/s
+            ex.Update(t, At(drone), Car(t, car, new Vec2(8, 0)));
+            if (ex.SegmentIndex == 1) break;
+        }
+        Assert.Equal(1, ex.SegmentIndex);
+        Assert.True(ex.LastUntilFired);
+        // within its 15 m of the north-west corner (192, 28): about (177..192 - 50) / 8 s
+        Assert.InRange(t, (177 - 50) / 8.0 - 0.5, (192 - 50) / 8.0 + 0.5);
+    }
+
+    [Fact]
+    public void AnEventThatNeverComes_EndsTheStepAtItsMaximum()
+    {
+        var ex = new ShotExecutor(FollowUntil(new SegmentTrigger { SubjectId = "red-car", Points = Corners, Next = true, MaxS = 20 }), OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        var drone = new Vec3(40, 5, -12);
+        // the car drives a little, then parks on the straight
+        for (double t = 0; t < 25; t += 0.1)
+        {
+            double n = 50 + 8 * System.Math.Min(t, 3);
+            ex.Update(t, At(drone), Car(t, new Vec2(n, 20), t < 3 ? new Vec2(8, 0) : Vec2.Zero));
+        }
+        Assert.Equal(1, ex.SegmentIndex);
+        Assert.False(ex.LastUntilFired);
+        Assert.Equal(20, ex.LastUntilAt, 0.2);
+    }
+
+    [Fact]
+    public void LapsOfTheSubject_CountItsTurns_AndEndBackWhereItStarted()
+    {
+        var ex = new ShotExecutor(FollowUntil(new SegmentTrigger { SubjectId = "red-car", Laps = 2, MaxS = 600 }), OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        // round a circle of 60 m radius at 10 m/s: a lap is 37.7 s
+        const double r = 60, w = 10 / r;
+        double t = 0;
+        for (; t < 120; t += 0.1)
+        {
+            double a = w * t;
+            var p = new Vec2(100 + r * System.Math.Cos(a), 80 + r * System.Math.Sin(a));
+            var v = new Vec2(-r * w * System.Math.Sin(a), r * w * System.Math.Cos(a));
+            ex.Update(t, At(new Vec3(100, 80, -20)), Car(t, p, v));
+            if (ex.SegmentIndex == 1) break;
+        }
+        Assert.True(ex.LastUntilFired);
+        Assert.InRange(t, 2 * 2 * System.Math.PI / w - 4, 2 * 2 * System.Math.PI / w + 3);
+    }
+
     private static ShotPlan Square(double speed, double? turnRadius = null, double hold = 0) => new()
     {
         Name = "square",

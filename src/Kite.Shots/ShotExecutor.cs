@@ -78,6 +78,115 @@ public sealed class ShotExecutor
     public double RadarMaxRangeM { get; set; } = 200;
     public bool IsPaused => !double.IsNaN(_pausedAt);
 
+    // ---- segment end conditions ("until") --------------------------------------------------------------------
+    private int _trigPoint = -1;
+    private double _lapTurn, _lapPrevHeading = double.NaN;
+    private Vec2? _lapStart;
+    /// <summary>The current segment's end condition, in words, with how far it is (null without one).</summary>
+    public string? UntilStatus { get; private set; }
+    /// <summary>The point the current "until" is waiting for (the next corner, once chosen); null without one.</summary>
+    public TriggerPoint? UntilPoint => CurrentSegment?.Until is { Points: { } pts } && _trigPoint >= 0 && _trigPoint < pts.Length ? pts[_trigPoint] : null;
+    /// <summary>How the last segment with an end condition ended: true = the event, false = its maxS ran out; null = none yet.</summary>
+    public bool? LastUntilFired { get; private set; }
+    /// <summary>Plan time when the last end condition fired or timed out.</summary>
+    public double LastUntilAt { get; private set; } = double.NaN;
+    /// <summary>Subject estimate the condition used when it fired.</summary>
+    public Vec3? LastUntilSubject { get; private set; }
+
+    /// <summary>
+    /// The tracker's estimate of the subject for an end condition: the filtered position, dead-reckoned at most a few
+    /// seconds after the last detection (a prediction never fires a condition on a subject lost for longer).
+    /// </summary>
+    private (Vec2 Pos, Vec2 Vel)? TriggerEstimate(double time)
+    {
+        if (double.IsNaN(_fTime) || time - _lastSeen > SubjectLostAfterS + 3) return null;
+        double coast = MathUtil.Clamp(time - _fTime, 0, 3);
+        return ((_fPos + _fVel * coast).Horizontal, _fVel.Horizontal);
+    }
+
+    /// <summary>True when the segment's end condition happened; keeps <see cref="UntilStatus"/> up to date.</summary>
+    private bool UntilFired(double time, SegmentTrigger u)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var est = TriggerEstimate(time);
+        if (est is not var (pos, vel))
+        {
+            UntilStatus = $"{u.Describe()}: subject not seen";
+            return false;
+        }
+        if (u.Laps is double laps)
+        {
+            if (vel.Length > 1)
+            {
+                double h = System.Math.Atan2(vel.Y, vel.X);
+                if (!double.IsNaN(_lapPrevHeading)) _lapTurn += MathUtil.WrapPi(h - _lapPrevHeading);
+                _lapPrevHeading = h;
+                _lapStart ??= pos;
+            }
+            double done = System.Math.Abs(_lapTurn) / (2 * System.Math.PI);
+            double back = _lapStart is Vec2 s0 ? (pos - s0).Length : double.PositiveInfinity;
+            UntilStatus = $"{u.Describe()}: {done.ToString("0.0", inv)} laps";
+            // a full turn of the direction per lap (20 deg of slack), and back near where it started
+            return System.Math.Abs(_lapTurn) >= laps * 2 * System.Math.PI - 0.35 && back <= 25;
+        }
+        var pts = u.Points ?? [];
+        if (pts.Length == 0) return false;
+        if (u.Next && _trigPoint < 0)
+        {
+            if (vel.Length < 1) { UntilStatus = $"{u.Describe()}: waiting for the subject to move"; return false; }
+            _trigPoint = NextPoint(pts, pos, vel);
+        }
+        for (int k = 0; k < pts.Length; k++)
+        {
+            if (u.Next && k != _trigPoint) continue;
+            var c = new Vec2(pts[k].North, pts[k].East);
+            if ((pos - c).Length <= pts[k].RadiusM) { _trigPoint = k; return true; }
+        }
+        int show = _trigPoint >= 0 ? _trigPoint : Enumerable.Range(0, pts.Length).MinBy(k => (pos - new Vec2(pts[k].North, pts[k].East)).Length);
+        UntilStatus = $"{u.Describe()}: {(pos - new Vec2(pts[show].North, pts[show].East)).Length.ToString("0", inv)} m from {pts[show].Name}";
+        return false;
+    }
+
+    /// <summary>The event happened (true, recorded) or its maxS ran out (true, recorded as not fired).</summary>
+    private bool UntilEnds(double time, SegmentTrigger u)
+    {
+        if (UntilFired(time, u))
+        {
+            LastUntilFired = true;
+            LastUntilAt = time;
+            LastUntilSubject = TriggerEstimate(time) is var (p, _) ? p.ToVec3(0) : null;
+            return true;
+        }
+        if (time - _segStart < u.MaxS) return false;
+        LastUntilFired = false;
+        LastUntilAt = time;
+        return true;
+    }
+
+    /// <summary>
+    /// The first point ahead of a subject moving with <paramref name="vel"/>: of those in front (within 60 deg of its
+    /// direction), the nearest; else the nearest in front at all; the one it is at already does not count.
+    /// </summary>
+    public static int NextPoint(TriggerPoint[] pts, Vec2 pos, Vec2 vel)
+    {
+        var dir = vel / System.Math.Max(1e-6, vel.Length);
+        int best = -1, any = -1;
+        double bestD = double.PositiveInfinity, anyD = double.PositiveInfinity;
+        for (int k = 0; k < pts.Length; k++)
+        {
+            var d = new Vec2(pts[k].North, pts[k].East) - pos;
+            double dist = d.Length;
+            if (dist <= pts[k].RadiusM) continue;
+            double cos = (d.X * dir.X + d.Y * dir.Y) / dist;
+            if (cos <= 0) continue;
+            if (cos >= 0.5 && dist < bestD) { bestD = dist; best = k; }
+            if (dist < anyD) { anyD = dist; any = k; }
+        }
+        if (best >= 0) return best;
+        if (any >= 0) return any;
+        return Enumerable.Range(0, pts.Length).MinBy(k => (new Vec2(pts[k].North, pts[k].East) - pos).Length);
+    }
+
     /// <summary>Route segments: the path being flown (straight legs and curves), once the segment has started.</summary>
     public RoutePath? Path => _path;
     /// <summary>Route segments: how far along <see cref="Path"/> the objective is (m).</summary>
@@ -298,8 +407,17 @@ public sealed class ShotExecutor
         double segClockStart = seg.Preset is ShotPreset.Dolly or ShotPreset.Reveal
             ? (double.IsNaN(_moveStart) || !_segInitialised ? double.PositiveInfinity : _moveStart)
             : _segStart;
-        if ((seg.DurationS > 0 && time - segClockStart >= seg.DurationS) || _routeDone)
+        bool ends = seg.Until is { } until
+            ? UntilEnds(time, until)
+            : (seg.DurationS > 0 && time - segClockStart >= seg.DurationS);
+        if (ends || _routeDone)
         {
+            if (seg.Until is not null && !ends) { LastUntilFired = false; LastUntilAt = time; }   // a wait's hover ran out
+            _trigPoint = -1;
+            _lapTurn = 0;
+            _lapPrevHeading = double.NaN;
+            _lapStart = null;
+            UntilStatus = null;
             _routeDone = false;
             _wp = 0;
             _wpArrivedAt = double.NaN;

@@ -135,6 +135,7 @@ public sealed class LaptopStation
     public string ShotStatus => Shot is null ? "no shot"
         : StartPending ? (LastTelemetry?.Mode == FlightMode.Hold ? "starting the shot..." : $"waiting: the drone must be holding in flight (now {LastTelemetry?.Mode})")
         : ResumePending ? "resuming..."
+        : Shot.UntilStatus is string u ? $"{Shot.Status} · {u}"
         : Shot.Status;
 
     /// <summary>Subject the tracker is following (the plan's subject, or the current route target).</summary>

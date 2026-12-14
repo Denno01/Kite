@@ -210,7 +210,8 @@ public sealed class BriefPipeline(ILlmClient llm, PlanningContext ctx)
                 else notes.Add(msg);
             }
         }
-        foreach (var s in segments.Where(s => s.Preset != ShotPreset.Route)) duration += s.DurationS > 0 ? s.DurationS : 30;
+        // a segment that ends on an event counts its maximum: the battery must last if the event never comes
+        foreach (var s in segments.Where(s => s.Preset != ShotPreset.Route)) duration += s.Until?.MaxS ?? (s.DurationS > 0 ? s.DurationS : 30);
         plan = plan with { Segments = segments };
         if (duration > MaxPlanDurationS)
             forModel.Add($"the plan takes about {duration / 60:0} minutes; one battery allows {MaxPlanDurationS / 60:0}. Shorten it: fewer steps, faster speeds (5-8 m/s), smaller or partial orbits (degrees: 180), or drop what the request did not ask for");

@@ -246,6 +246,31 @@
             "minimum": 5,
             "maximum": 120,
             "description": "route segments starting from an unknown position (after a shot on a moving subject): climb straight up to this height first, then fly to the first waypoint"
+          },
+          "until": {
+            "type": "object",
+            "description": "the segment ends when this happens (watched by the laptop on the tracker's estimate of the subject), or after maxS; durationS is then not used",
+            "properties": {
+              "subjectId": { "type": "string", "description": "tracker id; default the plan's subjectId" },
+              "points": {
+                "type": "array",
+                "description": "the subject comes within radiusM of one of these points",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": { "type": "string" },
+                    "north": { "type": "number" },
+                    "east": { "type": "number" },
+                    "radiusM": { "type": "number", "exclusiveMinimum": 0, "maximum": 200 }
+                  },
+                  "required": ["north", "east"]
+                }
+              },
+              "next": { "type": "boolean", "description": "only the first of the points ahead of the subject counts (\"the next corner\"), chosen in flight" },
+              "laps": { "type": "number", "exclusiveMinimum": 0, "maximum": 20, "description": "the subject goes round this many times and is back near where it started" },
+              "maxS": { "type": "number", "exclusiveMinimum": 0, "maximum": 1800, "description": "the segment ends after this long even if the event did not happen" }
+            },
+            "required": ["maxS"]
           }
         }
       }

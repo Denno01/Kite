@@ -115,6 +115,10 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
     /// <summary>Distance kept from a building's footprint when the model only names the building.</summary>
     public const double BuildingStandoffM = 20;
 
+    /// <summary>"next-corner" and the ways a model writes it: the first road corner ahead of the subject, chosen in flight.</summary>
+    public static bool IsNextCorner(string key) =>
+        System.Text.RegularExpressions.Regex.IsMatch(key.Trim(), @"^(next|first|nearest)[- _]?(road[- _]?)?(corner|curve|bend|turn)$|^(prossima|prima)[- _]?curva$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
     private static string RoadNotPlace(string road) =>
         $"'{road}' is a road, not a place: to fly over it use {{\"action\":\"alongRoad\",\"road\":\"{road}\"}} (one alongRoad is the whole lap of a loop road); to film something on it, use lookAt with a place or subject";
 
@@ -135,11 +139,14 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
         double? transit = null;          // set on the route being built when it starts from an unknown position
         IntentStep[] allSteps = [];
 
+        SegmentTrigger? routeUntil = null;   // a wait: the route segment ends on this event
+
         void CloseRoute()
         {
             if (route.Count == 0) return;
             routes.Add(new CompiledRoute(segments.Count, routeStart, routeSteps.ToArray(), startKnown));
-            segments.Add(new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Description = Describe(routeSteps.Where(k => k < allSteps.Length).Select(k => allSteps[k])), Waypoints = route.ToArray(), TransitHeightM = transit });
+            segments.Add(new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Description = Describe(routeSteps.Where(k => k < allSteps.Length).Select(k => allSteps[k])), Waypoints = route.ToArray(), TransitHeightM = transit, Until = routeUntil });
+            routeUntil = null;
             route.Clear();
             routeSteps.Clear();
             startKnown = true;
@@ -309,6 +316,54 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
             cur = new Vec3(at.X, at.Y, -h);
         }
 
+        /// <summary>
+        /// The step's end event for the plan ("until the car reaches the next corner", "for two laps"), with a maximum time:
+        /// the one asked for, else a generous guess from the subject's speed on the map (the battery check counts it).
+        /// </summary>
+        SegmentTrigger? Until(IntentStep s, MapSubject subj, int i)
+        {
+            if (s.Until is not { } u) return null;
+            // the map's speed is the subject's when the brief was made (0 if it was standing): else a typical one
+            double speed = subj.SpeedMps > 0.5 ? subj.SpeedMps : subj.Kind switch { "car" => 10, "bike" or "bicycle" => 6, _ => 1.4 };
+            double? asked = u.MaxS ?? s.DurationS;
+            double Max(double guess) => System.Math.Round(System.Math.Clamp(asked ?? guess, 10, 1800));
+            if (u.SubjectReaches is string key && !string.IsNullOrWhiteSpace(key))
+            {
+                if (u.Laps is not null) notes.Add($"step {i + 1}: until has both a place and laps; the place is used");
+                if (IsNextCorner(key))
+                {
+                    var corners = map.Places.Where(p => p.Kind.Contains("corner", StringComparison.OrdinalIgnoreCase)).ToArray();
+                    if (corners.Length == 0) { problems.Add(new(i, "this map has no road corners: give until.subjectReaches the place the subject must reach")); return null; }
+                    double span = corners.SelectMany(a => corners.Select(b => (a.At - b.At).Length)).Max();
+                    return new SegmentTrigger
+                    {
+                        SubjectId = subj.Id, Next = true, MaxS = Max(span / speed * 1.5 + 20),
+                        Points = corners.Select(c => new TriggerPoint { Name = c.Name, North = c.At.X, East = c.At.Y, RadiusM = System.Math.Max(15, c.RadiusM) }).ToArray(),
+                    };
+                }
+                if (map.FindPlace(key) is { } place)
+                    return new SegmentTrigger
+                    {
+                        SubjectId = subj.Id, MaxS = Max((place.At - subj.Position).Length * 2 / speed + 30),
+                        Points = [new TriggerPoint { Name = place.Name, North = place.At.X, East = place.At.Y, RadiusM = System.Math.Max(15, place.RadiusM) }],
+                    };
+                problems.Add(new(i, map.FindRoad(key) is { } rd
+                    ? $"until.subjectReaches '{rd.Id}' is a road: give a place on it (a corner, a straight) or \"next-corner\""
+                    : $"unknown place '{key}' for until.subjectReaches (did you mean {string.Join(", ", map.Suggest(key))}, or \"next-corner\"?)"));
+                return null;
+            }
+            if (u.Laps is double laps)
+            {
+                if (!(laps > 0 && laps <= 20)) { problems.Add(new(i, "until.laps must be between 1 and 20")); return null; }
+                // a lap of the closed road nearest the subject, at its speed, with half again as margin
+                var loop = map.Roads.Where(r => r.Closed).MinBy(r => r.Points.Min(p => (p - subj.Position).Length));
+                double lap = loop is null ? 180 : loop.LengthM / speed;
+                return new SegmentTrigger { SubjectId = subj.Id, Laps = laps, MaxS = Max(laps * lap * 1.5 + 20) };
+            }
+            problems.Add(new(i, "until needs subjectReaches (a place or \"next-corner\") or laps"));
+            return null;
+        }
+
         bool UseSubject(MapSubject s, int i)
         {
             if (!s.Involved) { problems.Add(new(i, $"'{s.Id}' is not part of the shoot: never film them")); return false; }
@@ -367,6 +422,16 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
             if (ToZoom(s, i, problems) is { } zm) look = (look ?? new CameraSetup()) with { Zoom = zm };
             switch ((s.Action ?? "").Trim().ToLowerInvariant())
             {
+                case "goto" when s.Overhead == true && map.FindPlace(s.Place) is { } over:
+                {
+                    // "dall'alto": right above the place's centre, clear of what stands there, camera straight down on it
+                    double clear = over.HeightM + 15;
+                    double h = Height(s.HeightM ?? System.Math.Max(OrbitHeightM, clear), OrbitHeightM, i);
+                    if (h < clear) { notes.Add($"step {i + 1}: {h:0} m is too low over {over.Name} ({over.HeightM:0} m tall); raised to {clear:0} m"); h = Height(clear, clear, i); }
+                    notes.Add($"step {i + 1}: right above {over.Name} at {h:0} m, camera straight down");
+                    Add(InSight(over.At, i), h, Speed(s.SpeedMps, 6), i, Target(over.Id, i), null, s.HoldS ?? s.DurationS ?? 10, look, $"above {over.Name}");
+                    break;
+                }
                 case "goto":
                 {
                     var at = Where(s, i, out var place);
@@ -389,9 +454,10 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                         double r = System.Math.Max(8, s.RadiusM ?? 20), sp = Speed(s.SpeedMps, 4);
                         double degPerS = sp / r * MathUtil.Rad2Deg;
                         double deg = System.Math.Abs(s.Degrees ?? 360);
+                        var orbitUntil = Until(s, subj, i);
                         segments.Add(new ShotSegment
                         {
-                            Preset = ShotPreset.Orbit, DurationS = s.DurationS ?? deg / degPerS, CameraSetup = look,
+                            Preset = ShotPreset.Orbit, DurationS = orbitUntil is null ? s.DurationS ?? deg / degPerS : 0, CameraSetup = look, Until = orbitUntil,
                             Parameters = new ShotParameters { OrbitRadiusM = r, HeightM = Height(s.HeightM, 12, i), OrbitSpeedDegPerSec = degPerS, Clockwise = s.Clockwise ?? true },
                         });
                         AfterSubjectShot(subj, Height(s.HeightM, 12, i));
@@ -507,6 +573,10 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                             },
                         },
                     };
+                    if (s.Until is not null && action is "follow" && Until(s, subj, i) is { } trig)
+                        seg = seg with { Until = trig, DurationS = 0 };
+                    else if (s.Until is not null)
+                        notes.Add($"step {i + 1}: until works on follow, orbit of a subject and wait; this {action} keeps its own length");
                     segments.Add(seg with { CameraSetup = look });
                     AfterSubjectShot(subj, seg.Parameters.HeightM);
                     break;
@@ -541,6 +611,25 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                     }
                     break;
                 }
+                case "wait":
+                {
+                    // hover (where the drone is, or at a place) with the camera on the subject until the event: the next
+                    // step starts when it happens. The camera keeps the subject so the tracker can tell when it does.
+                    var subj = map.FindSubject(s.Subject ?? s.LookAt);
+                    if (subj is null) { problems.Add(new(i, $"wait needs the subject it waits for (subjects: {string.Join(", ", map.Subjects.Where(x => x.Involved).Select(x => x.Id))})")); break; }
+                    if (s.Until is null) { problems.Add(new(i, "wait needs until: {\"subjectReaches\": place or \"next-corner\"} or {\"laps\": n}")); break; }
+                    var trig = Until(s, subj, i);
+                    string? tgt = Target(subj.Id, i);
+                    if (trig is null || tgt is null) break;
+                    Vec2 at = cur.Horizontal;
+                    MapPlace? wplace = null;
+                    if (s.Place is not null || s.North is not null) { if (Where(s, i, out wplace) is Vec2 w) at = w; else break; }
+                    CloseRoute();
+                    Add(at, Height(s.HeightM, cur.Z < -1 ? -cur.Z : DefaultHeightM, i), Speed(s.SpeedMps, 6), i, tgt, null, trig.MaxS, look, wplace is null ? "wait" : $"wait at {wplace.Name}");
+                    routeUntil = trig;
+                    CloseRoute();
+                    break;
+                }
                 case "pan":
                 {
                     var aim = new CameraAim { BearingDeg = s.CameraBearingDeg ?? 0, PitchDeg = s.CameraPitchDeg ?? -10, SweepDeg = s.SweepDeg ?? 360 };
@@ -550,7 +639,7 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                     break;
                 }
                 default:
-                    problems.Add(new(i, $"unknown action '{s.Action}' (use goto, orbit, alongRoad, follow, reveal, dolly, hold, pan)"));
+                    problems.Add(new(i, $"unknown action '{s.Action}' (use goto, orbit, alongRoad, follow, reveal, dolly, hold, pan, wait)"));
                     break;
             }
         }

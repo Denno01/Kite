@@ -258,6 +258,60 @@ public static class ScenarioLibrary
     /// S60: the plan gemma-4 12B wrote for "fai un giro attorno alla torre generali, poi fai un pattern zig zag che copre
     /// tutto il parco ad ovest della torre, riprendendo il jogger nel frattempo" (logs of 2026-12-14), as compiled.
     /// </summary>
+    /// <summary>The default field's loop corners, as the brief compiler gives them to an "until the next corner".</summary>
+    private static readonly TriggerPoint[] LoopCorners =
+    [
+        new() { Name = "loop north-west corner", North = 192, East = 28 },
+        new() { Name = "loop north-east corner", North = 192, East = 132 },
+        new() { Name = "loop south-west corner", North = 8, East = 28 },
+        new() { Name = "loop south-east corner", North = 8, East = 132 },
+    ];
+
+    private static readonly RecordTarget CopseTarget = new() { Id = "copse", Name = "copse", North = 85, East = 82, HeightM = 6 };
+
+    /// <summary>
+    /// S62: "segui la macchina fino alla prima curva e poi inquadra il centro del boschetto dall'alto" (a tester,
+    /// 2026-12-14), as the brief compiler now makes it: a follow that ends when the car reaches the next corner, then a
+    /// point right above the copse with the camera straight down.
+    /// </summary>
+    private static ShotPlan FollowToCornerThenOverhead() => new()
+    {
+        Name = "follow to the next corner, then the copse from above",
+        SubjectId = "red-car",
+        IndependentCamera = true,
+        Targets = [CopseTarget, new RecordTarget { Id = "red-car", Name = "red car", SubjectId = "red-car", Briefed = true }],
+        EndAction = PlanEndAction.ReturnHome,
+        Segments =
+        [
+            new ShotSegment { Preset = ShotPreset.Follow, Until = new SegmentTrigger { SubjectId = "red-car", Points = LoopCorners, Next = true, MaxS = 60 }, Parameters = new ShotParameters { DistanceM = 15, HeightM = 12, AngleDeg = 180 } },
+            new ShotSegment
+            {
+                Preset = ShotPreset.Route, TransitionS = 0, TransitHeightM = 40,
+                Waypoints = [new Waypoint { North = 85, East = 82, HeightM = 40, SpeedMps = 6, HoldS = 12, LookAt = "copse", Name = "above copse" }],
+            },
+        ],
+    };
+
+    /// <summary>S63: wait above the copse until the car reaches the north-west corner, then follow it for one lap.</summary>
+    private static ShotPlan WaitThenFollowALap() => new()
+    {
+        Name = "wait for the car at the corner, then a lap behind it",
+        SubjectId = "red-car",
+        IndependentCamera = true,
+        Targets = [new RecordTarget { Id = "red-car", Name = "red car", SubjectId = "red-car", Briefed = true }],
+        EndAction = PlanEndAction.ReturnHome,
+        Segments =
+        [
+            new ShotSegment
+            {
+                Preset = ShotPreset.Route, TransitionS = 0,
+                Until = new SegmentTrigger { SubjectId = "red-car", Points = [LoopCorners[0]], MaxS = 150 },
+                Waypoints = [new Waypoint { North = 85, East = 82, HeightM = 30, SpeedMps = 6, HoldS = 150, LookAt = "red-car", Name = "wait" }],
+            },
+            new ShotSegment { Preset = ShotPreset.Follow, Until = new SegmentTrigger { SubjectId = "red-car", Laps = 1, MaxS = 150 }, Parameters = new ShotParameters { DistanceM = 15, HeightM = 15, AngleDeg = 180 } },
+        ],
+    };
+
     private static ShotPlan TowerThenJoggerPlan()
     {
         (double N, double E, double H)[] lap =
@@ -1562,6 +1616,106 @@ public static class ScenarioLibrary
                 LandedNearHome(3), NoCrash(),
             ],
             EndWhen = r => r.Host.Time > JoggerAfterTowerStartS + 60 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S62", Title = "Follow the car until the next corner, then the copse from above (end condition, overhead)", Category = "Nominal", Requirements = ["MIS-05"], DurationS = 170,
+            Description = "A tester's request: \"segui la macchina fino alla prima curva e poi inquadra il centro del boschetto dall'alto\". " +
+                          "The follow has no duration: it ends when the laptop's tracker estimate of the car comes within 15 m of the " +
+                          "first corner ahead of it (chosen in flight from the car's direction, not the nearest). The drone then " +
+                          "climbs, flies right above the copse and films it with the camera straight down.",
+            Script = s =>
+            {
+                s.Preflight(15);
+                s.Shot(15, FollowToCornerThenOverhead());
+                int ahead = -1;
+                bool ended = false;
+                int above = 0, aboveDown = 0;
+                s.Every(0.1, 15, 170, "until", h =>
+                {
+                    if (h.Laptop.Shot is not { } sh || h.Fbw.Mode != FlightMode.Shot) return;
+                    var car = h.World.Subjects.First(x => x.Id == "red-car");
+                    // the corner ahead of the car (truth) once it is being followed
+                    if (sh.SegmentIndex == 0 && ahead < 0 && h.Laptop.Tracker.Detecting && car.Velocity.HorizontalLength > 3)
+                        ahead = ShotExecutor.NextPoint(LoopCorners, car.Position.Horizontal, car.Velocity.Horizontal);
+                    if (sh.SegmentIndex == 1 && !ended)
+                    {
+                        ended = true;
+                        s.Metrics["follow ended on the event"] = sh.LastUntilFired == true ? 1 : 0;
+                        s.Metrics["follow ended at s"] = sh.LastUntilAt;
+                        double toAhead = ahead < 0 ? double.PositiveInfinity : (car.Position.Horizontal - new Vec2(LoopCorners[ahead].North, LoopCorners[ahead].East)).Length;
+                        s.Metrics["car from the corner ahead at the end m"] = toAhead;
+                    }
+                    if (sh.SegmentIndex == 1 && sh.HoldingAtWaypoint)
+                    {
+                        var d = h.World.Truth.Position.Horizontal - new Vec2(85, 82);
+                        var f = h.World.CameraAttitude.Rotate(Vec3.UnitX);
+                        double down = System.Math.Asin(MathUtil.Clamp(f.Z, -1, 1)) * MathUtil.Rad2Deg;
+                        above++;
+                        if (d.Length < 4 && down > 75) aboveDown++;
+                        s.Metrics["above the copse, camera down %"] = 100.0 * aboveDown / above;
+                    }
+                });
+            },
+            Checks =
+            [
+                MetricAbove("follow ended on the event", 0.5, ""),
+                MetricBelow("car from the corner ahead at the end m", 20, "m"),
+                MetricAbove("above the copse, camera down %", 80, "%"),
+                LandedNearHome(3), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 60 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S63", Title = "Wait for the car at a corner, then follow it for one lap (wait, laps)", Category = "Nominal", Requirements = ["MIS-06"], DurationS = 330,
+            Description = "The drone waits above the copse with the camera on the car until it reaches the loop's north-west corner, " +
+                          "then follows it until it has gone round once: its direction turned a full circle and it is back near " +
+                          "where the lap started. Both steps end on the laptop's tracker estimate, each with a maximum time.",
+            Script = s =>
+            {
+                s.Preflight(15);
+                s.Shot(15, WaitThenFollowALap());
+                bool waitEnded = false, lapEnded = false;
+                Vec2 lapStart = default;
+                double lapFrom = double.NaN;
+                ShotExecutor? kept = null;                       // the laptop lets go of the plan when it ends
+                s.Every(0.1, 15, 330, "wait-lap", h =>
+                {
+                    kept = h.Laptop.Shot ?? kept;
+                    if (kept is not { } sh) return;
+                    var car = h.World.Subjects.First(x => x.Id == "red-car");
+                    if (!waitEnded && sh.SegmentIndex == 1)
+                    {
+                        waitEnded = true;
+                        s.Metrics["wait ended on the event"] = sh.LastUntilFired == true ? 1 : 0;
+                        s.Metrics["car from the north-west corner at the end of the wait m"] = (car.Position.Horizontal - new Vec2(192, 28)).Length;
+                        lapStart = car.Position.Horizontal;
+                        lapFrom = h.Time;
+                    }
+                    if (waitEnded && !lapEnded && (sh.SegmentIndex >= 2 || sh.IsFinished))
+                    {
+                        lapEnded = true;
+                        s.Metrics["lap ended on the event"] = sh.LastUntilFired == true ? 1 : 0;
+                        s.Metrics["lap took s"] = h.Time - lapFrom;
+                        s.Metrics["car from the lap start at the end m"] = (car.Position.Horizontal - lapStart).Length;
+                    }
+                });
+            },
+            Checks =
+            [
+                MetricAbove("wait ended on the event", 0.5, ""),
+                MetricBelow("car from the north-west corner at the end of the wait m", 20, "m"),
+                MetricAbove("lap ended on the event", 0.5, ""),
+                // one lap of the 588 m loop at 6.5-11 m/s: 55-90 s
+                MetricAbove("lap took s", 50, "s"),
+                MetricBelow("lap took s", 100, "s"),
+                MetricBelow("car from the lap start at the end m", 30, "m"),
+                LandedNearHome(3), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > 60 && Settled(r),
         });
 
         // ===== pre-flight ============================================================================================

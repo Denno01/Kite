@@ -7,7 +7,7 @@ namespace Kite.Brief;
 /// <summary>The instructions the planning model reads: its role, the rules, the actions it can use, the camera, and the map.</summary>
 public static class Prompts
 {
-    public const string Version = "brief-prompt-4";
+    public const string Version = "brief-prompt-5";
 
     public static string System(MapKnowledge map, CameraSpec camera)
     {
@@ -44,6 +44,8 @@ public static class Prompts
             - goto: fly to a place (or north/east). Optional: bearingDeg + distanceM to stand off from the place
               (bearing is measured from the place, 0 = north, 90 = east), heightM, speedMps, holdS (hover), lookAt (place or
               subject id to keep in frame), or cameraBearingDeg/cameraPitchDeg for a fixed camera direction.
+              "overhead": true = right above the place, camera straight down ("dall'alto", "dall'alto in basso",
+              "zenitale", "from above", "top-down"): a goto with overhead, never an orbit.
             - orbit: circle a place (or north/east) or an involved subject. Optional: radiusM, heightM, degrees (360 = full turn),
               clockwise, speedMps. The camera looks at the centre. ONE orbit step is ONE lap: "un giro" / "one lap" is one
               orbit step with degrees 360, "due giri" / "two laps" is one orbit step with degrees 720. Never add a second
@@ -57,6 +59,13 @@ public static class Prompts
               spiral). "Altezze diverse" / "different heights" -> heightRangeM; "velocità diverse" / "varying speed" ->
               speedRangeMps; "salendo" / "spiralling up" -> toHeightM.
             - follow: follow an involved subject. side: behind, left, right or front; distanceM, heightM, durationS.
+            - wait: hover (where the drone is, or at "place") with the camera on "subject" until something happens, then
+              the next step starts ("aspetta che la macchina arrivi alla curva, poi seguila").
+            - "until" on follow, orbit of a subject or wait: the step ends when this happens, not after a time:
+              {"subjectReaches":"<place id>"} or {"subjectReaches":"next-corner"} ("fino alla prima/prossima curva",
+              "until the next bend": the software finds which corner is next in flight), or {"laps":2} ("per due giri",
+              "for two laps" of the subject round its road). Optional maxS. A condition on the subject ("fino a", "finché",
+              "until", "quando arriva") is ALWAYS an until on that step, never a goto of the drone to that place.
             - reveal: start close and low, then pull back and rise to reveal a place or subject: place or subject,
               distanceM (pull-back), heightM (final height), bearingDeg (side to pull back to).
             - dolly: fly towards an involved subject: distanceM (start), radiusM (end distance), speedMps, heightM.
@@ -93,6 +102,17 @@ public static class Prompts
              "look":{"resolution":"3840x2160"},
              "steps":[{"action":"orbit","place":"village-church","heightM":40,"degrees":360,"heightRangeM":[30,50]},
                       {"action":"follow","subject":"red-car","side":"right","durationS":30}],
+             "end":"returnHome"}
+
+            Request: "Segui il ciclista fino alla prossima curva, poi inquadra il campanile dall'alto."
+            {"summary":"Il drone segue il ciclista finché arriva alla curva successiva, poi si porta sopra il campanile e lo riprende dall'alto.",
+             "steps":[{"action":"follow","subject":"cyclist","until":{"subjectReaches":"next-corner"} },
+                      {"action":"goto","place":"bell-tower","overhead":true,"holdS":10}],
+             "end":"returnHome"}
+            Request: "Wait above the bridge until the cyclist gets to the mill, then follow him for two laps of the ring road."
+            {"summary":"The drone waits above the bridge until the cyclist reaches the mill, then follows him for two laps.",
+             "steps":[{"action":"wait","place":"bridge","subject":"cyclist","until":{"subjectReaches":"mill"} },
+                      {"action":"follow","subject":"cyclist","until":{"laps":2} }],
              "end":"returnHome"}
 
             Request: "Dolly in on the cyclist with the vertigo effect, then hover 12 seconds and zoom in slowly to 120 mm over 8 seconds."

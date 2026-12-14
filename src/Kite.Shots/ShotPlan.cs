@@ -290,6 +290,53 @@ public sealed record ShotSegment
     public double? TransitHeightM { get; init; }
     /// <summary>Camera settings and framing for this segment (over the plan's).</summary>
     public CameraSetup? CameraSetup { get; init; }
+    /// <summary>
+    /// The segment ends when this happens ("follow the car until it reaches the corner", "wait until it arrives"),
+    /// or after <see cref="SegmentTrigger.MaxS"/> at the latest; <see cref="DurationS"/> is then not used.
+    /// </summary>
+    public SegmentTrigger? Until { get; init; }
+}
+
+/// <summary>A point a subject can reach: a place on the map, with the distance that counts as there.</summary>
+public sealed record TriggerPoint
+{
+    public string Name { get; init; } = "";
+    public double North { get; init; }
+    public double East { get; init; }
+    public double RadiusM { get; init; } = 15;
+}
+
+/// <summary>
+/// An event that ends a segment, watched by the laptop on the tracker's estimate of a subject (never on the drone: the
+/// fly-by-wire only sees where the next segment sends it). Exactly one of <see cref="Points"/> and <see cref="Laps"/>.
+/// <see cref="MaxS"/> is mandatory: an event that never happens (the car stopped, the subject lost) cannot hold the
+/// plan, and the battery estimate counts it.
+/// </summary>
+public sealed record SegmentTrigger
+{
+    /// <summary>Tracker id of the subject; null = the plan's subject.</summary>
+    public string? SubjectId { get; init; }
+    /// <summary>The subject comes within a point's radius. With <see cref="Next"/>, only the first point ahead of it counts.</summary>
+    public TriggerPoint[]? Points { get; init; }
+    /// <summary>
+    /// "The next corner": of <see cref="Points"/>, the first ahead of the subject in its direction of travel, chosen once
+    /// when the segment first has a moving estimate of it (and not the one it is at already).
+    /// </summary>
+    public bool Next { get; init; }
+    /// <summary>The subject goes round this many times (its direction turns a full 360 deg per lap) and is back near where it was.</summary>
+    public double? Laps { get; init; }
+    /// <summary>The segment ends after this long even if the event did not happen (s).</summary>
+    public double MaxS { get; init; } = 120;
+
+    public string Describe(string? subjectName = null)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        string who = subjectName ?? SubjectId ?? "the subject";
+        string what = Laps is double l ? $"{who} has done {l.ToString("0.#", inv)} lap{(l == 1 ? "" : "s")}"
+            : Next ? $"{who} reaches the next {(Points is { Length: > 0 } p && p.All(x => x.Name.Contains("corner")) ? "corner" : "of " + string.Join(", ", (Points ?? []).Select(x => x.Name)))}"
+            : $"{who} reaches {string.Join(" or ", (Points ?? []).Select(x => x.Name))}";
+        return $"until {what} (max {MaxS.ToString("0", inv)} s)";
+    }
 }
 
 /// <summary>A complete shot, as produced by the server from a preset or a free-text prompt.</summary>
@@ -349,6 +396,17 @@ public static class ShotPlanJson
                 if (p is null) { errors.Add($"{at}: missing parameters"); continue; }
                 if (s.DurationS < 0 || !double.IsFinite(s.DurationS)) errors.Add($"{at}: duration must be >= 0");
                 if (s.TransitionS < 0 || !double.IsFinite(s.TransitionS)) errors.Add($"{at}: transition must be >= 0");
+                if (s.Until is { } u)
+                {
+                    if (!(u.MaxS > 0) || u.MaxS > 1800) errors.Add($"{at}: until needs maxS in (0, 1800] s");
+                    bool pts = u.Points is { Length: > 0 }, laps = u.Laps is not null;
+                    if (pts == laps) errors.Add($"{at}: until needs either points or laps");
+                    if (u.Laps is double l && !(l > 0 && l <= 20)) errors.Add($"{at}: until laps must be in (0, 20]");
+                    foreach (var tp in u.Points ?? [])
+                        if (tp is null || !double.IsFinite(tp.North) || !double.IsFinite(tp.East) || !(tp.RadiusM > 0) || tp.RadiusM > 200)
+                            errors.Add($"{at}: until point '{tp?.Name}' needs a position and a radius in (0, 200] m");
+                    if (u.SubjectId is null && plan.SubjectId is null) errors.Add($"{at}: until needs a subject (the segment's or the plan's)");
+                }
                 foreach (var (name, v) in new[] { ("distanceM", p.DistanceM), ("orbitRadiusM", p.OrbitRadiusM), ("dollyStartDistanceM", p.DollyStartDistanceM),
                              ("dollyEndDistanceM", p.DollyEndDistanceM), ("dollySpeedMps", p.DollySpeedMps), ("revealPullbackM", p.RevealPullbackM), ("maxSpeedMps", p.MaxSpeedMps), ("lostSearchS", p.LostSearchS) })
                     if (!(v >= 0) || !double.IsFinite(v)) errors.Add($"{at}: {name} must be a non-negative number");

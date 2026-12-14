@@ -85,6 +85,8 @@ public static class RequestCoverage
             }
         }
         steps = Tidy(request, steps, notes);
+        steps = FillUntil(request, steps, notes);
+        steps = FillOverhead(request, steps, notes);
         // one duration in the request and one timed step without any: that is where it goes (small models drop it)
         var durations = DurationWords.Matches(request).Where(m => !m.Groups["least"].Success).Select(Number).Where(n => n > 0).Distinct().ToList();
         if (durations.Count == 1 && steps is not null)
@@ -303,9 +305,17 @@ public static class RequestCoverage
     /// </summary>
     private static IntentStep[]? Tidy(string request, IntentStep[]? steps, List<string> notes)
     {
-        if (steps is null || steps.Length < 2) return steps;
+        if (steps is null || steps.Length == 0) return steps;
         bool hover = HoverWords.IsMatch(request);
-        var list = steps.ToList();
+        // a wait without an event is a hover (the 12B wrote "wait 30 s" for the follow's 30 s); a wait with one but no
+        // subject waits for the subject of the shot before it
+        var list = steps.Select((s, i) => s.Action.Trim().Equals("wait", StringComparison.OrdinalIgnoreCase) switch
+        {
+            true when s.Until is null => s with { Action = "hold", Subject = null },
+            true when s.Subject is null && s.LookAt is null && i > 0 && steps[i - 1].Subject is string prev => s with { Subject = prev },
+            _ => s,
+        }).ToList();
+        if (list.Count < 2) return list.ToArray();
         var did = new List<string>();
         for (int i = 0; i + 1 < list.Count; i++)
         {
@@ -326,8 +336,103 @@ public static class RequestCoverage
         // repeated hovers and pans only: repeated orbits are laps (MergeLaps counts them against the request)
         list = list.Where((s, i) => i == 0 || s.Action.Trim().ToLowerInvariant() is not ("hold" or "pan") || Key(s) != Key(list[i - 1])).ToList();
         if (!hover) list = list.Where((s, i) => !(BareHold(s) && (s.DurationS ?? s.HoldS ?? 0) <= 2 && list.Count > 1)).ToList();
+        // a hover that repeats the one before ("goto ... holdS 45" then "hold 45"), and hovers of lengths the request never
+        // says when it does give lengths ("resta fermo 45 secondi" then ten holds of 10 s)
+        var stated = DurationWords.Matches(request).Select(Number).ToList();
+        bool Stated(double d) => stated.Any(n => System.Math.Abs(n - d) <= System.Math.Max(1, 0.1 * n));
+        // the hover the request asked for is already there: on a goto's holdS, or a hold of a stated length
+        bool hoverGiven = list.Any(s => s.HoldS is double h && Stated(h) || BareHold(s) && (s.DurationS ?? s.HoldS) is double d && Stated(d));
+        list = list.Where((s, i) => !(BareHold(s) && list.Count > 1 && (s.DurationS ?? s.HoldS) is double d && (
+            i > 0 && (list[i - 1].HoldS ?? (BareHold(list[i - 1]) ? null : list[i - 1].DurationS)) is double prev && System.Math.Abs(prev - d) < 0.5
+            || hoverGiven && !Stated(d)))).ToList();
         if (list.Count < before) notes.Add($"{before - list.Count} repeated or empty hover step{(before - list.Count == 1 ? "" : "s")} removed");
         return list.ToArray();
+    }
+
+    private static readonly Regex UntilWords = new(
+        @"\b(fino\s+(a|al|alla|allo|all'|ai|alle)|finch[eé]|until|till|quando\s+(arriva|raggiunge|giunge)|when\s+(it|he|she|they)\s+(reach|get|arrive)\w*)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex NextCornerWords = new(
+        @"\b((prima|prossima|successiva)\s+(curva|svolta|angolo)|curva\s+successiva|(next|first)\s+(corner|bend|curve|turn))\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex CompassWords = new(@"\b(nord|sud|est|ovest|north|south|east|west)\w*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex OverheadWords = new(
+        @"(dall['’]\s*alto|dall['’]alto|zenital\w*|a\s+picco|in\s+verticale|from\s+above|top[- ]down|overhead|bird['’]?s[- ]eye|a\s+volo\s+d['’]uccello)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex OrbitWords = new(@"\b(gir[aoi]\w*|orbit\w*|attorno|intorno|around|circl\w*)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// "Segui la macchina fino alla prima curva": a condition on the subject, which the 12B wrote as a follow of 30 s
+    /// and then a goto of the drone to the corner. A follow or wait without an until, followed by a goto to a place,
+    /// when the request says "fino a / finché / until", ends on the subject reaching that place ("next-corner" when the
+    /// request says the first or next corner) and the goto goes. "Per due giri" with a follow and no orbit or road run
+    /// is the subject's laps.
+    /// </summary>
+    private static IntentStep[]? FillUntil(string request, IntentStep[]? steps, List<string> notes)
+    {
+        if (steps is null || steps.Length == 0) return steps;
+        var list = steps.ToList();
+        bool untilAsked = UntilWords.IsMatch(request), corner = NextCornerWords.IsMatch(request);
+        static bool Watches(IntentStep s) => s.Action.Trim().ToLowerInvariant() is "follow" or "wait";
+        // "la prima curva" names no corner: whichever one the model picked, the next one ahead of the subject is meant
+        // (the model cannot know which way the car is going). A request naming a side ("nord-ovest") keeps its corner.
+        if (corner && !CompassWords.IsMatch(request))
+            for (int i = 0; i < list.Count; i++)
+                if (Watches(list[i]) && list[i].Until is { SubjectReaches: string r } u && r.Contains("corner", StringComparison.OrdinalIgnoreCase) && !r.StartsWith("next", StringComparison.OrdinalIgnoreCase))
+                {
+                    list[i] = list[i] with { Until = u with { SubjectReaches = "next-corner" } };
+                    notes.Add($"step {i + 1}: \"{r}\" replaced by the next corner ahead of the subject (the request names no corner)");
+                }
+        if (untilAsked)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (!Watches(list[i]) || list[i].Until is not null) continue;
+                var next = i + 1 < list.Count ? list[i + 1] : null;
+                bool gotoThere = next is { Place: not null, Overhead: not true } && next.Action.Trim().Equals("goto", StringComparison.OrdinalIgnoreCase);
+                string? reach = corner ? "next-corner" : gotoThere ? next!.Place : null;
+                if (reach is null) continue;
+                // a duration the model made up goes; one the request states stays as the maximum
+                bool statedTime = DurationWords.IsMatch(request);
+                list[i] = list[i] with { Until = new IntentUntil { SubjectReaches = reach }, DurationS = statedTime ? list[i].DurationS : null };
+                if (gotoThere) list.RemoveAt(i + 1);
+                notes.Add($"step {i + 1} ({list[i].Action}): ends when the subject reaches {(reach == "next-corner" ? "the next corner" : reach)}{(gotoThere ? " (the drone's goto there was the subject's condition)" : "")}");
+            }
+        }
+        if (Laps(request) is int laps && !list.Any(s => s.Action.Trim().ToLowerInvariant() is "orbit" or "alongroad"))
+        {
+            var follows = Enumerable.Range(0, list.Count).Where(i => list[i].Action.Trim().Equals("follow", StringComparison.OrdinalIgnoreCase) && list[i].Until is null).ToList();
+            if (follows.Count == 1)
+            {
+                int k = follows[0];
+                list[k] = list[k] with { Until = new IntentUntil { Laps = laps }, DurationS = DurationWords.IsMatch(request) ? list[k].DurationS : null };
+                notes.Add($"step {k + 1} (follow): ends after {laps} lap{(laps == 1 ? "" : "s")} of the subject");
+            }
+        }
+        return list.ToArray();
+    }
+
+    /// <summary>
+    /// "Inquadra il boschetto dall'alto": right above it, camera down. The 12B wrote an orbit. With overhead words in the
+    /// request and one goto or orbit of a place, that step becomes a goto with overhead (an orbit only when the
+    /// request does not ask to go round).
+    /// </summary>
+    private static IntentStep[]? FillOverhead(string request, IntentStep[]? steps, List<string> notes)
+    {
+        if (steps is null || !OverheadWords.IsMatch(request) || steps.Any(s => s.Overhead == true)) return steps;
+        bool round = OrbitWords.IsMatch(request);
+        var at = Enumerable.Range(0, steps.Length).Where(i => steps[i].Place is not null && steps[i].BearingDeg is null && steps[i].Action.Trim().ToLowerInvariant() switch
+        {
+            "goto" => true,
+            "orbit" => !round,
+            _ => false,
+        }).ToList();
+        if (at.Count != 1) return steps;
+        var result = steps.ToArray();
+        var s = result[at[0]];
+        result[at[0]] = s with { Action = "goto", Overhead = true, Degrees = null, RadiusM = null, HoldS = s.HoldS ?? s.DurationS ?? 10, HeightRangeM = null, SpeedRangeMps = null, ToHeightM = null };
+        notes.Add($"step {at[0] + 1}: \"dall'alto\" / from above: right above {s.Place}, camera straight down{(s.Action.Trim().Equals("orbit", StringComparison.OrdinalIgnoreCase) ? " (instead of an orbit)" : "")}");
+        return result;
     }
 
     private static readonly Regex ClauseBreak = new(@"[,.;:]|\b(poi|quindi|then|after that|dopo)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);

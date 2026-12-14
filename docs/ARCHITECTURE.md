@@ -260,6 +260,27 @@ the tracker finds him 6 s after the turn. Later, trees hide him for 12 s while h
 radar sweep finds him 10.7 s after he is visible again. He is in frame for 82 % of the zigzag. Before the fix the camera
 looked where the jogger had been at the start of the plan, and he was in frame about 1 % of the time.
 
+**Segments that end on an event.** A segment can end on an event instead of a duration: "follow the car until it
+reaches the next corner", "wait until it gets there", "for two laps". The event is `ShotSegment.Until`
+(`SegmentTrigger`). The laptop's executor watches it on the tracker's estimate of the subject: the filtered position,
+dead-reckoned for at most 3 s after the last detection, so a lost subject never fires an event by prediction. The
+drone is never involved: the fly-by-wire only sees where the next segment sends it.
+* **Reaching a point:** the subject comes within the point's radius (15 m for a corner).
+* **"The next corner":** the executor picks, once, the first point ahead of the subject's direction of travel (the
+  nearest within 60°, never the one it is at). The nearest corner is not used, because it may be behind.
+* **Laps:** the subject's direction has turned a full circle per lap (20° of slack) and it is back within 25 m of
+  where the segment began.
+* **Maximum time:** every event has a mandatory `maxS`. When it runs out the plan moves on, so a car that stops cannot
+  hold the plan, and the battery estimate counts it.
+
+A `wait` is a route segment with one hovering waypoint that films the subject until the event. The laptop's status
+line shows how far the event is ("until red car reaches the next corner: 40 m from loop north-west corner"), and the
+map rings the point. S62 replays a tester's request, "segui la macchina fino alla prima curva e poi inquadra il centro
+del boschetto dall'alto": the follow ends with the car 13.6 m from the corner ahead of it, then the drone hovers right
+above the copse with the camera straight down for 100 % of the hover. S63 waits above the copse until the car
+reaches the north-west corner (it ends 14 m from it), then follows it for one lap (59.6 s, ending 23 m from where the
+lap began).
+
 **Hardware note.** The real camera has to expose these controls. Use MAVLink Camera Protocol v2 (a camera definition
 file with aperture, shutter, ISO, focus and zoom) or the vendor's SDK. Small fixed-lens gimbal cameras cannot set
 aperture or focus and often zoom only digitally: describe the camera with `CameraSpec` (see `CameraSpec.FixedLens`)

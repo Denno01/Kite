@@ -108,6 +108,12 @@ public sealed record EvalStep
     public bool? VariedHeights { get; init; }
     /// <summary>Speeds that change along the step (speedRangeMps).</summary>
     public bool? VariedSpeeds { get; init; }
+    /// <summary>The step ends when the subject reaches this place id, or "next-corner" ("|" for alternatives).</summary>
+    public string? UntilReaches { get; init; }
+    /// <summary>The step ends after this many laps of the subject.</summary>
+    public double? UntilLaps { get; init; }
+    /// <summary>A goto right above the place, camera down.</summary>
+    public bool? Overhead { get; init; }
 
     public override string ToString()
     {
@@ -217,7 +223,12 @@ public static class EvalScorer
         }
 
         if (e.MaxSteps is int max)
-            checks.Add(new($"at most {max} steps", steps.Length <= max, $"{steps.Length} steps"));
+        {
+            // trailing gotos to the home pad are the end action (the compiler drops them): not counted
+            int n = steps.Length;
+            while (n > 0 && steps[n - 1].Action.Equals("goto", StringComparison.OrdinalIgnoreCase) && Id(map, steps[n - 1].Place) == "home-pad") n--;
+            checks.Add(new($"at most {max} steps", n <= max, $"{n} steps"));
+        }
 
         if (e.Look is { } want) checks.AddRange(MatchLook(want, intent));
 
@@ -311,6 +322,13 @@ public static class EvalScorer
         Near("sweep", s.SweepDeg, want.SweepDeg, 0.15, 15, "°");
         if (want.Zoom is not null && !Is(ZoomKind(s.Zoom), want.Zoom)) why.Add($"zoom {ZoomKind(s.Zoom) ?? "none"}, expected {want.Zoom}");
         if (want.ZoomToMm is not null) Near("zoom to", s.Zoom?.ToMm, want.ZoomToMm, 0.10, 5, "mm");
+        if (want.UntilReaches is not null)
+        {
+            string? got = s.Until?.SubjectReaches is string r ? (IntentCompiler.IsNextCorner(r) ? "next-corner" : Id(map, r)) : null;
+            if (!Is(got, want.UntilReaches)) why.Add($"until {got ?? "none"}, expected the subject reaching {want.UntilReaches}");
+        }
+        if (want.UntilLaps is double wl && !(s.Until?.Laps is double gl && System.Math.Abs(gl - wl) < 0.01)) why.Add($"until laps {Num(s.Until?.Laps)}, expected {wl:0}");
+        if (want.Overhead is bool wo && wo != (s.Overhead == true)) why.Add(wo ? "not overhead, expected right above the place" : "overhead, not expected");
         return why.Count == 0 ? null : string.Join(", ", why);
 
         void Near(string what, double? got, double? expected, double rel, double abs, string unit)

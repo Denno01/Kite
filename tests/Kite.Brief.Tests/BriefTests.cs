@@ -1180,6 +1180,37 @@ public class TidyTests
     }
 
     [Fact]
+    public void AHoverRepeated_AndTenHoverOfLengthsNobodyAsked_Go()
+    {
+        var steps = new List<IntentStep>
+        {
+            new() { Action = "goto", Place = "north-meadow", HeightM = 80, HoldS = 45, LookAt = "farmhouse" },
+            new() { Action = "hold", DurationS = 45 },
+        };
+        steps.AddRange(Enumerable.Range(0, 10).Select(_ => new IntentStep { Action = "hold", DurationS = 10 }));
+        var s = Apply("Sali sopra il prato nord a 80 metri e resta fermo per 45 secondi a guardare la cascina, poi rientra.", steps.ToArray());
+        Assert.Equal("goto", Assert.Single(s).Action);
+    }
+
+    [Fact]
+    public void AWaitWithoutAnEvent_IsTheFollowsDuration()
+    {
+        var s = Apply("segui l'auto rossa da dietro per 30 secondi",
+            new IntentStep { Action = "follow", Subject = "red-car", Side = "behind" },
+            new IntentStep { Action = "wait", DurationS = 30 });
+        Assert.Equal(30, Assert.Single(s).DurationS);
+    }
+
+    [Fact]
+    public void AHoverAskedWithoutANumber_IsKept()
+    {
+        var s = Apply("segui l'auto rossa per 30 secondi, poi resta fermo",
+            new IntentStep { Action = "follow", Subject = "red-car", DurationS = 30 },
+            new IntentStep { Action = "hold", DurationS = 10 });
+        Assert.Equal(2, s.Length);
+    }
+
+    [Fact]
     public void AHoverTheRequestAsksFor_IsKept()
     {
         var s = Apply("Segui l'auto rossa per 20 secondi, poi resta fermo 10 secondi.",
@@ -1320,4 +1351,97 @@ public class BuiltInModelDownloadTests
         Assert.Null(BuiltInModel.Missing(new LlmConfig()));
         Directory.Delete(root, true);
     }
+}
+
+public class UntilAndOverheadTests
+{
+    private static readonly (WorldScene Scene, SiteConfig Site) Field = Fixture.Default();
+    private static CompiledPlan Compile(params IntentStep[] steps) =>
+        new IntentCompiler(Fixture.Map(Field), OperationalLimits.Default, Field.Site).Compile(Fixture.Intent(steps), new Vec3(0, 0, -30));
+
+    [Fact]
+    public async Task FollowToTheFirstCorner_ThenTheCopseFromAbove_AsTheTesterAsked()
+    {
+        // what gemma-4 12B wrote on the tester's PC: a 30 s follow, the drone sent to the corner, an orbit of the copse
+        const string request = "segui la macchina fino alla prima curva e poi inquadra il centro del boschetto dall'alto";
+        var intent = Fixture.Intent(
+            new IntentStep { Action = "follow", Subject = "red-car", DurationS = 30 },
+            new IntentStep { Action = "goto", Place = "loop-north-west-corner", HeightM = 40 },
+            new IntentStep { Action = "orbit", Place = "copse", HeightRangeM = [30, 40], SpeedRangeMps = [4, 8] });
+        var r = await new BriefPipeline(new ScriptedLlmClient(IntentJson.Serialize(intent)), Fixture.Context(Field, "red-car")).RunAsync(request);
+        Assert.True(r.Ok, string.Join("; ", r.Problems));
+        var plan = r.Plan!;
+        Assert.Equal(2, plan.Segments.Length);
+        var follow = plan.Segments[0];
+        Assert.Equal(ShotPreset.Follow, follow.Preset);
+        Assert.True(follow.Until is { Next: true, Points.Length: 4 });
+        Assert.Equal(0, follow.DurationS);
+        // the second step: one point right above the copse, clear of its 10 m trees, camera on it
+        var above = Assert.Single(plan.Segments[1].Waypoints!);
+        Assert.Equal(85, above.North, 1);
+        Assert.Equal(82, above.East, 1);
+        Assert.True(above.HeightM >= 25);
+        Assert.Equal("copse", above.LookAt);
+        Assert.True(above.HoldS >= 5);
+        Assert.Empty(ShotPlanJson.Validate(plan));
+    }
+
+    [Fact]
+    public void WaitAtAPlace_UntilTheCarReachesACorner_ThenFollowForTwoLaps()
+    {
+        var c = Compile(
+            new IntentStep { Action = "wait", Place = "copse", Subject = "red-car", HeightM = 30, Until = new IntentUntil { SubjectReaches = "loop-north-west-corner" } },
+            new IntentStep { Action = "follow", Subject = "red-car", Until = new IntentUntil { Laps = 2 } });
+        Assert.Empty(c.Problems);
+        var wait = c.Plan.Segments[0];
+        Assert.Equal(ShotPreset.Route, wait.Preset);
+        Assert.Equal("loop north-west corner", Assert.Single(wait.Until!.Points!).Name);
+        var wp = wait.Waypoints![^1];
+        Assert.Equal("red-car", wp.LookAt);
+        Assert.Equal(wait.Until.MaxS, wp.HoldS);
+        var follow = c.Plan.Segments[1];
+        Assert.Equal(2, follow.Until!.Laps);
+        // two laps of the 588 m loop at the car's speed, with margin
+        Assert.InRange(follow.Until.MaxS, 60, 1800);
+        Assert.Empty(ShotPlanJson.Validate(c.Plan));
+    }
+
+    [Fact]
+    public void UntilARoad_OrAnUnknownPlace_GoesBackToTheModel()
+    {
+        Assert.Contains(Compile(new IntentStep { Action = "follow", Subject = "red-car", Until = new IntentUntil { SubjectReaches = "road-loop" } }).Problems, p => p.Message.Contains("is a road"));
+        Assert.Contains(Compile(new IntentStep { Action = "follow", Subject = "red-car", Until = new IntentUntil { SubjectReaches = "the-mill" } }).Problems, p => p.Message.Contains("next-corner"));
+        Assert.Contains(Compile(new IntentStep { Action = "wait", Subject = "red-car" }).Problems, p => p.Message.Contains("wait needs until"));
+    }
+
+    [Fact]
+    public void FollowForALap_WithoutUntil_CountsTheCarsLaps()
+    {
+        var s = RequestCoverage.Apply("segui la macchina rossa per un giro", Fixture.Intent(new IntentStep { Action = "follow", Subject = "red-car", DurationS = 30 }), []).Steps!;
+        Assert.Equal(1, s[0].Until!.Laps);
+        Assert.Null(s[0].DurationS);
+    }
+
+    [Fact]
+    public void TheFirstCorner_IsTheNextOneAhead_UnlessTheRequestNamesOne()
+    {
+        var model = new IntentStep { Action = "follow", Subject = "red-car", Until = new IntentUntil { SubjectReaches = "loop-north-west-corner" } };
+        Assert.Equal("next-corner", RequestCoverage.Apply("segui la macchina fino alla prima curva", Fixture.Intent(model), []).Steps![0].Until!.SubjectReaches);
+        Assert.Equal("loop-north-west-corner", RequestCoverage.Apply("segui la macchina fino alla prima curva a nord-ovest", Fixture.Intent(model), []).Steps![0].Until!.SubjectReaches);
+    }
+
+    [Fact]
+    public void TwoLapsOfTheCar_FitABattery()
+    {
+        // the map's car speed is 0 when the brief is made: two laps were estimated at 30 minutes
+        var c = Compile(new IntentStep { Action = "follow", Subject = "red-car", Until = new IntentUntil { Laps = 2 } });
+        Assert.InRange(c.Plan.Segments[0].Until!.MaxS, 100, 400);
+    }
+
+    [Theory]
+    [InlineData("next-corner", true)]
+    [InlineData("first corner", true)]
+    [InlineData("prossima-curva", true)]
+    [InlineData("loop-north-west-corner", false)]
+    public void NextCorner_IsRecognised(string key, bool next) => Assert.Equal(next, IntentCompiler.IsNextCorner(key));
 }

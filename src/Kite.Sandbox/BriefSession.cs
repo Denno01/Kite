@@ -351,6 +351,7 @@ internal sealed class BriefSession
             ShotPreset.Hold => $"hold {s.DurationS.ToString("0", inv)} s",
             _ => $"{s.Preset.ToString().ToLowerInvariant()} {map.FindSubject(p.SubjectId)?.Name ?? p.SubjectId}" + (s.DurationS > 0 ? $", {s.DurationS.ToString("0", inv)} s" : ""),
         };
+        if (s.Until is { } u) what += ", " + u.Describe(map.FindSubject(u.SubjectId ?? p.SubjectId)?.Name);
         var zooms = new[] { s.CameraSetup?.Zoom }.Concat((s.Waypoints ?? []).Select(w => w.CameraSetup?.Zoom)).OfType<ZoomMove>().Distinct().ToList();
         if (zooms.Count > 0) what += ", " + string.Join(", ", zooms);
         return string.IsNullOrWhiteSpace(s.Description) ? what : $"{s.Description} · {what}";
@@ -490,6 +491,26 @@ internal static class PlanOverlay
             }
             else if (seg.Preset == ShotPreset.Hold && end is Vec3 e)
                 tags.Add((view.S(e.Horizontal) + new Vector2(12, 8), $"{i + 1} hold {seg.DurationS:F0} s", c));
+
+            // where the step's end event happens: a ring per point (the one chosen in flight drawn bold)
+            if (seg.Until is { Points: { Length: > 0 } ends } u)
+            {
+                var shot = host.Laptop.Shot;
+                var chosen = shot is not null && shot.SegmentIndex == i ? shot.UntilPoint : null;
+                foreach (var tp in ends)
+                {
+                    var q = view.S(new Vec2(tp.North, tp.East));
+                    float rr = System.Math.Max(8, view.L(tp.RadiusM));
+                    bool on = chosen == tp;
+                    if (chosen is not null && !on) continue;
+                    for (int k = 0; k < 24; k += 2)
+                        Raylib.DrawRingLines(q, rr, rr, k * 15, k * 15 + 15, 4, on ? Ui.Warn : c);
+                    if (on || !u.Next) Raylib.DrawCircleLines((int)q.X, (int)q.Y, rr + 2, on ? Ui.Warn : c);
+                }
+                var first = view.S(new Vec2(ends[0].North, ends[0].East));
+                if (chosen is not null) first = view.S(new Vec2(chosen.North, chosen.East));
+                tags.Add((first + new Vector2(14, 10), $"{i + 1} ends here{(u.Next && chosen is null ? " (next corner)" : "")}", chosen is not null ? Ui.Warn : c));
+            }
         }
         foreach (var t in plan.Targets ?? [])
         {

@@ -26,6 +26,21 @@ the software draws and checks, the operator approves.
    `heightRangeM` [low, high] and `speedRangeMps` [slow, fast] give each point its own value in the range (spread
    evenly, the same plan every time), and `toHeightM` climbs or descends steadily (a spiral). The model never writes
    raw waypoints for the whole flight.
+   **Events instead of times.** A `follow`, an orbit of a subject, or a `wait` can carry an `until`; the step then
+   ends when that happens:
+   * `{"subjectReaches": "<place>"}` ends it when the subject reaches that place;
+   * `{"subjectReaches": "next-corner"}` ends it at the first road corner ahead of the subject, "la prima / prossima
+     curva", worked out in flight;
+   * `{"laps": n}` ends it after the subject has gone round n times.
+
+   A `wait` step hovers where the drone is, or at a `place`, with the camera on the subject, until its `until`
+   happens; then the next step starts ("aspetta che la macchina arrivi alla curva, poi seguila"). `goto` with
+   `overhead` flies right above the place, clear of what stands there by 15 m, and films it with the camera straight
+   down ("dall'alto", "from above"). The compiler turns `until` into the plan's `ShotSegment.Until` (`SegmentTrigger`):
+   * the points: one place, or every road corner of the map with `next`;
+   * the subject;
+   * a mandatory `maxS`. It is the one asked for, otherwise a generous guess from the subject's speed on the map: the
+     distance to the place twice over, or a lap of its loop road half again. The battery check counts it.
 4. **Compiler.** `IntentCompiler` draws the steps on the map:
    * orbits become arcs of waypoints: the smallest radius that keeps the whole circle clear of zones, inside the area
      and within sight of the pilot, otherwise the longest reachable stretch (a tower against the area edge gets a
@@ -56,7 +71,18 @@ the software draws and checks, the operator approves.
    ten holds of 1 s, up to the step limit. A bare hold or a placeless goto right after a follow or dolly gives the
    shot its missing duration and height and is removed. Repeated holds and pans are removed, and so are hovers of 2 s
    or less that the request did not ask for ("fermo", "resta", "hover"... keep them). A height no step carries goes
-   to the step the sentence around it describes ("segui il jogger ... a 25 metri": the follow). When this changes
+   to the step the sentence around it describes ("segui il jogger ... a 25 metri": the follow).
+   A condition on the subject is not a move of the drone. On "segui la macchina fino alla prima curva e poi inquadra
+   il centro del boschetto dall'alto", the 12B wrote three steps: a 30 s follow, a goto of the drone to the corner,
+   and an orbit of the copse. With "fino a" / "finché" / "until" in the request, a follow or wait followed by a goto
+   to a place ends when the subject reaches that place, and the goto is removed. With "prima / prossima curva" or
+   "next corner" it ends at the next corner. A duration the request did not state is dropped. "Per un giro" / "for
+   two laps" on a follow, with no orbit or road run in the plan, becomes the subject's laps. With "dall'alto" /
+   "from above" and one goto or orbit of a place, that step becomes an overhead goto (an orbit only when the request
+   does not ask to go round). A `wait` without an event is a hover. A hover that repeats the one before goes; so do
+   hovers of lengths the request never says, once the hover it asked for is in the plan (the 12B followed "resta
+   fermo 45 secondi" with another 45 s and ten of 10 s). With events in the suite, gemma-4 12B on the built-in server
+   passes 24 of 24 cases: it-follow-to-next-corner, it-wait-then-laps and en-follow-until-place are new. When this changes
    the steps, the repair message carries the tidied plan, so its step numbers match. On the 12B these rules, the
    road-lap fix and a second try on a server's empty answer took the suite from 14 to 20 of 21 cases.
 6. **Checks.** Waypoints are raised over height-limited zones (a low roof's zone plus the drone's margin), corners
@@ -246,3 +272,5 @@ errors" in the totals) without stopping.
 ## Next
 
 * packaging: try the package (and the Download button) on a machine without LM Studio.
+* events: "until" on route steps ("orbit the copse until the car reaches the corner"), and conditions on the drone
+  rather than the subject.

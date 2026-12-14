@@ -25,7 +25,7 @@ public sealed record MissionIntent
 /// <summary>One step. Which fields count depends on <see cref="Action"/>; see the prompt's action reference.</summary>
 public sealed record IntentStep
 {
-    /// <summary>goto, orbit, alongRoad, follow, reveal, dolly, hold, pan.</summary>
+    /// <summary>goto, orbit, alongRoad, follow, reveal, dolly, hold, pan, wait.</summary>
     public string Action { get; init; } = "";
     public string? Place { get; init; }
     public string? Subject { get; init; }
@@ -61,6 +61,21 @@ public sealed record IntentStep
     public IntentLook? Look { get; init; }
     /// <summary>A zoom that changes during this step (a push-in, a pull-out, the vertigo dolly zoom).</summary>
     public IntentZoom? Zoom { get; init; }
+    /// <summary>goto: right above the place, camera straight down ("dall'alto", top-down).</summary>
+    public bool? Overhead { get; init; }
+    /// <summary>follow, orbit of a subject, dolly, wait: the step ends when this happens instead of after a time.</summary>
+    public IntentUntil? Until { get; init; }
+}
+
+/// <summary>
+/// An event that ends a step, in the model's words: the subject reaches a place (or "next-corner": the first road
+/// corner ahead of it, worked out in flight), or goes round a number of laps. <see cref="MaxS"/> caps it.
+/// </summary>
+public sealed record IntentUntil
+{
+    public string? SubjectReaches { get; init; }
+    public double? Laps { get; init; }
+    public double? MaxS { get; init; }
 }
 
 /// <summary>
@@ -267,7 +282,7 @@ public static class IntentJson
               "items": {
                 "type": "object",
                 "properties": {
-                  "action": { "type": "string", "enum": ["goto", "orbit", "alongRoad", "follow", "reveal", "dolly", "hold", "pan"] },
+                  "action": { "type": "string", "enum": ["goto", "orbit", "alongRoad", "follow", "reveal", "dolly", "hold", "pan", "wait"] },
                   "place": { "type": "string" },
                   "subject": { "type": "string" },
                   "road": { "type": "string" },
@@ -292,6 +307,16 @@ public static class IntentJson
                   "cameraBearingDeg": { "type": "number" },
                   "cameraPitchDeg": { "type": "number" },
                   "sweepDeg": { "type": "number" },
+                  "overhead": { "type": "boolean" },
+                  "until": {
+                    "type": "object",
+                    "properties": {
+                      "subjectReaches": { "type": "string" },
+                      "laps": { "type": "number" },
+                      "maxS": { "type": "number" }
+                    },
+                    "additionalProperties": false
+                  },
                   "look": LOOK,
                   "zoom": {
                     "type": "object",

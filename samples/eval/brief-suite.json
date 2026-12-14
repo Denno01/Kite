@@ -47,7 +47,7 @@
         "ready": true,
         "steps": [
           { "action": "goto|hold", "place": "north-meadow", "heightM": 80 },
-          { "action": "hold|pan", "durationS": 45, "lookAt": "farmhouse" }
+          { "action": "goto|hold|pan", "durationS": 45, "lookAt": "farmhouse" }
         ],
         "end": "returnHome"
       }
@@ -265,6 +265,49 @@
       "expect": {
         "ready": true,
         "steps": [ { "action": "alongRoad|orbit", "road": "road-loop", "lookAt": "red-car" } ],
+        "maxSteps": 1
+      }
+    },
+    {
+      "id": "it-follow-to-next-corner",
+      "env": "default",
+      "category": "specific",
+      "note": "a tester's request: a condition on the car (not a goto of the drone to the corner), then the copse from above",
+      "request": "segui la macchina fino alla prima curva e poi inquadra il centro del boschetto dall'alto",
+      "expect": {
+        "ready": true,
+        "steps": [
+          { "action": "follow", "subject": "red-car", "untilReaches": "next-corner" },
+          { "action": "goto", "place": "copse", "overhead": true }
+        ],
+        "maxSteps": 2
+      }
+    },
+    {
+      "id": "it-wait-then-laps",
+      "env": "default",
+      "category": "specific",
+      "note": "a start condition (wait) and laps of the subject",
+      "request": "Aspetta sopra il boschetto che l'auto rossa arrivi all'angolo nord-ovest del circuito, poi seguila da dietro per due giri.",
+      "expect": {
+        "ready": true,
+        "steps": [
+          { "action": "wait", "subject": "red-car", "untilReaches": "loop-north-west-corner" },
+          { "action": "follow", "subject": "red-car", "side": "behind", "untilLaps": 2 }
+        ],
+        "maxSteps": 2
+      }
+    },
+    {
+      "id": "en-follow-until-place",
+      "env": "default",
+      "category": "specific",
+      "note": "until a named place, in English",
+      "request": "Follow the red car from the left until it gets to the north-east corner of the loop, then come back home.",
+      "expect": {
+        "ready": true,
+        "steps": [ { "action": "follow", "subject": "red-car", "side": "left", "untilReaches": "loop-north-east-corner" } ],
+        "end": "returnHome",
         "maxSteps": 1
       }
     }
