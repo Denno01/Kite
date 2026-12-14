@@ -77,6 +77,26 @@ public static class CameraPlanning
         }
         if (setup.Framing?.SubjectHeight is not null && cam.MaxZoom <= 1.0001)
             yield return (W, "the camera cannot zoom: the subject's size in the frame depends on the distance only");
+        if (setup.Zoom is { } z)
+        {
+            if (cam.MaxZoom <= 1.0001) yield return (E, $"{z}: this camera has no zoom");
+            else
+            {
+                double opticalTele = cam.WideFocal35Mm * cam.OpticalZoomMax;
+                foreach (var fm in new[] { z.FromMm, z.ToMm }.OfType<double>())
+                {
+                    if (fm > cam.TeleFocal35Mm + 0.5) yield return (E, $"{z}: {fm:0} mm is beyond the zoom ({cam.WideFocal35Mm:0}-{cam.TeleFocal35Mm:0} mm)");
+                    else if (fm < cam.WideFocal35Mm - 0.5) yield return (E, $"{z}: {fm:0} mm is wider than the lens ({cam.WideFocal35Mm:0} mm)");
+                    else if (fm > opticalTele + 0.5) yield return (W, $"{z}: {fm:0} mm needs digital zoom beyond {opticalTele:0} mm: less detail");
+                }
+                // a zoom faster than the motor is played at the motor's speed
+                if (z.ToMm is double to && z.DurationS is double d)
+                {
+                    double from = z.FromMm ?? cam.WideFocal35Mm, need = System.Math.Abs(System.Math.Log(to / from)) / System.Math.Log(System.Math.Max(1.0001, cam.MaxZoom)) * cam.ZoomTravelS;
+                    if (need > d * 1.5 + 0.5) yield return (W, $"{z}: the zoom motor needs about {need:0.#} s for that");
+                }
+            }
+        }
 
         if (!cam.Autofocus && (s.Focus is not null || s.FocusDistanceM is not null))
             yield return (E, "the lens has fixed focus: focus cannot be set");

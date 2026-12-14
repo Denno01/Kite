@@ -57,6 +57,56 @@ public sealed class LaptopStation
     public CameraOperator? CameraOp { get; private set; }
     /// <summary>Last camera settings sent.</summary>
     public Kite.Core.Camera.CameraSettings? LastCameraSent { get; private set; }
+
+    // ---- the operator's zoom ----------------------------------------------------------------------------------------
+    private int _opZoomDir;
+    private double _opZoom = double.NaN, _opZoomNextSend, _lastTick = double.NaN;
+    /// <summary>Operator zoom speed while a zoom key is held: the zoom doubles (or halves) every second.</summary>
+    public const double OperatorZoomRate = 0.693;
+    /// <summary>The drone reports that the operator holds the zoom (the AI's zoom requests are ignored).</summary>
+    public bool OperatorHoldsZoom => LastTelemetry?.OperatorZoom == true;
+    /// <summary>Direction of the operator's zoom key now: +1 in, -1 out, 0 none.</summary>
+    public int OperatorZoomDirection => _opZoomDir;
+
+    /// <summary>
+    /// The operator's zoom key: +1 zooming in, -1 zooming out, 0 released (the zoom stops where it is). Any operator zoom
+    /// takes the zoom from the AI until <see cref="ReleaseZoom"/> (or the next <see cref="StartShot"/>).
+    /// </summary>
+    public void OperatorZoom(int direction)
+    {
+        direction = System.Math.Sign(direction);
+        if (direction == _opZoomDir) return;
+        var cam = _host.FlightControlConfig.Camera;
+        if (direction == 0 && !double.IsNaN(_opZoom))
+            SendCamera(new Kite.Core.Camera.CameraSettings { FocalLengthMm = cam.WideFocal35Mm * _opZoom, ZoomTimeS = 0.2, OperatorZoom = true }, MessageSource.Operator);
+        if (direction != 0 && double.IsNaN(_opZoom)) _opZoom = LastTelemetry?.Camera?.ZoomRatio ?? 1;
+        if (direction == 0) _opZoom = double.NaN;
+        _opZoomDir = direction;
+        _opZoomNextSend = _host.Time;
+    }
+
+    /// <summary>Gives the zoom back to the AI (the director's plan and the camera operator).</summary>
+    public void ReleaseZoom()
+    {
+        _opZoomDir = 0;
+        _opZoom = double.NaN;
+        SendCamera(new Kite.Core.Camera.CameraSettings { OperatorZoom = false }, MessageSource.Operator);
+    }
+
+    private void TickOperatorZoom(double time)
+    {
+        double dt = double.IsNaN(_lastTick) ? 0 : System.Math.Clamp(time - _lastTick, 0, 0.1);
+        _lastTick = time;
+        if (_opZoomDir == 0 || double.IsNaN(_opZoom)) return;
+        var cam = _host.FlightControlConfig.Camera;
+        double max = System.Math.Max(1, cam.MaxZoom);
+        _opZoom = System.Math.Clamp(_opZoom * System.Math.Exp(_opZoomDir * OperatorZoomRate * dt), 1, max);
+        if (time < _opZoomNextSend) return;
+        // ten times a second: where the zoom will be in 0.2 s, reached in 0.2 s (a continuous zoom, stops promptly)
+        _opZoomNextSend = time + 0.1;
+        double ahead = System.Math.Clamp(_opZoom * System.Math.Exp(_opZoomDir * OperatorZoomRate * 0.2), 1, max);
+        SendCamera(new Kite.Core.Camera.CameraSettings { FocalLengthMm = cam.WideFocal35Mm * ahead, ZoomTimeS = 0.2, OperatorZoom = true }, MessageSource.Operator);
+    }
     public ShotPlan? ActivePlan { get; private set; }
 
     /// <summary>Raised for every message the laptop receives from the drone (used by the UDP bridge).</summary>
@@ -127,6 +177,8 @@ public sealed class LaptopStation
     public void StartShot(ShotPlan plan, bool sendStartCommand = true)
     {
         ActivePlan = plan;
+        // a new plan: its director has the zoom again
+        if (OperatorHoldsZoom || _opZoomDir != 0) ReleaseZoom();
         Shot = new ShotExecutor(plan, _host.FlightControlConfig.Limits, _host.FlightControlConfig.Camera);
         CameraOp = new CameraOperator(_host.FlightControlConfig.Camera);
         Shot.Start(_host.Time);
@@ -188,6 +240,8 @@ public sealed class LaptopStation
             }
             DownlinkReceived?.Invoke(m);
         }
+
+        TickOperatorZoom(time);
 
         if (ExternalAi) return;
 
@@ -265,7 +319,7 @@ public sealed class LaptopStation
         if (CameraOp is not null && !Shot.IsFinished)
         {
             var gimbal = objective?.Gimbal;
-            var cam = CameraOp.Update(time, Shot.CurrentCameraSetup, LastTelemetry, track, Shot.RecordingNow, ref gimbal);
+            var cam = CameraOp.Update(time, Shot.CurrentCameraSetup, LastTelemetry, track, Shot.RecordingNow, ref gimbal, CameraClock.Of(Shot));
             if (objective is not null && !ReferenceEquals(gimbal, objective.Gimbal)) objective = objective with { Gimbal = gimbal };
             if (cam is not null) SendCamera(cam);
         }

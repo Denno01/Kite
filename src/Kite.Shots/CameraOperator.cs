@@ -13,12 +13,21 @@ namespace Kite.Shots;
 /// <item>sends the director's camera settings when a segment or leg starts, and starts and stops recording;</item>
 /// <item>keeps the subject at the requested place in the frame: the gimbal's frame offset, corrected by what the
 /// detector actually sees (an integral of the image error), with optional lead room;</item>
-/// <item>zooms so the subject has the requested height in the frame;</item>
+/// <item>zooms so the subject has the requested height in the frame, plays the director's zoom moves (focal-length
+/// moves, size moves, the dolly zoom) on the segment's clock, and holds a fixed focal length (back to it after the
+/// subject was lost);</item>
+/// <item>leaves the zoom alone while the operator holds it (<see cref="Telemetry.OperatorZoom"/>);</item>
 /// <item>in "subject" focus, keeps sending the subject's distance so it stays sharp.</item>
 /// </list>
 /// It only uses what a real vision pipeline has: the detections (<see cref="SubjectTrack"/> with its image box) and
 /// the drone's telemetry. Messages are rate-limited to 5 per second.
 /// </summary>
+/// <summary>The shot's clock for the camera setup in force (from <see cref="ShotExecutor"/>); see its CameraClock members.</summary>
+public readonly record struct CameraClock(int Id, double Start, double WindowS, double Progress)
+{
+    public static CameraClock Of(ShotExecutor shot) => new(shot.CameraClockId, shot.CameraClockStart, shot.CameraWindowS, shot.CameraProgress);
+}
+
 public sealed class CameraOperator
 {
     private const double MinSendIntervalS = 0.2;
@@ -29,6 +38,14 @@ public sealed class CameraOperator
     private double _intX, _intY, _lead;
     private double _zoom = double.NaN, _zoomSent = double.NaN, _focusSent = double.NaN;
     private double _lastT = double.NaN, _lastTrackT = double.NaN, _lastSend = double.NegativeInfinity, _lostSince = double.NaN;
+    // zoom moves: the move being played, its clock, and the values captured when it started
+    private ZoomMove? _move;
+    private int _clockId = int.MinValue;
+    private double _moveFromZoom = double.NaN, _moveFromSize = double.NaN;
+    // the subject's size at zoom 1 and 1 m (frame heights x metres): changes slowly, so the zoom for a size follows the distance at once
+    private double _scale = double.NaN, _scaleT = double.NaN;
+    /// <summary>Time ahead of the zoom curve that each zoom target is sent, and the time the camera is given to reach it (s).</summary>
+    public const double ZoomLeadS = 0.4;
     /// <summary>Largest correction the operator adds to the geometric aim (deg): converted to frame units at the current zoom.</summary>
     public const double MaxCorrectionDeg = 8;
     /// <summary>After the subject has been lost this long, the operator zooms out to find it again (s).</summary>
@@ -45,6 +62,165 @@ public sealed class CameraOperator
     public double ZoomCommand => _zoom;
     /// <summary>The setup the operator is working to.</summary>
     public CameraSetup? Setup => _setup;
+    /// <summary>What drives the zoom now, for the operator's display ("move 24-120 mm 40 %", "size 30 %", "held by the operator"...).</summary>
+    public string? ZoomState { get; private set; }
+
+    /// <summary>
+    /// Fraction (0..1) of <paramref name="m"/> done at <paramref name="t"/> plus <paramref name="lead"/> seconds: NaN
+    /// before it starts. Timed moves count seconds from the clock's start plus <see cref="ZoomMove.StartS"/>; untimed
+    /// ones follow the segment's or leg's progress (projected ahead at the window's average pace).
+    /// </summary>
+    public static double MoveFraction(ZoomMove m, CameraClock c, double t, double lead = 0)
+    {
+        if (double.IsNaN(c.Start) || t < c.Start + m.StartS) return double.NaN;
+        double te = t + lead - c.Start - m.StartS;
+        if (m.DurationS is double d) return System.Math.Clamp(te / d, 0, 1);
+        if (!double.IsNaN(c.Progress) && double.IsFinite(c.WindowS) && c.WindowS > 0)
+        {
+            double s0 = System.Math.Clamp(m.StartS / c.WindowS, 0, 0.95);
+            double p = c.Progress + lead / c.WindowS;
+            return System.Math.Clamp((p - s0) / (1 - s0), 0, 1);
+        }
+        return System.Math.Clamp(te / ZoomMove.DefaultDurationS, 0, 1);
+    }
+
+    /// <summary>Distance from the drone to the subject's centre (m), or NaN.</summary>
+    private static double SubjectDistance(SubjectTrack? track, Telemetry telemetry)
+    {
+        if (track is not SubjectTrack tr || !tr.Position.IsFinite) return double.NaN;
+        return System.Math.Max(1, (tr.Position + new Vec3(0, 0, -0.9) - telemetry.Position).Length);
+    }
+
+    private static double LogLerp(double a, double b, double e) => System.Math.Exp(System.Math.Log(a) + e * (System.Math.Log(b) - System.Math.Log(a)));
+
+    /// <summary>
+    /// The zoom: decides what drives it (the operator's hold, a lost subject, a move, a size, a fixed focal length),
+    /// updates the command and adds it to <paramref name="msg"/> when it should be sent.
+    /// </summary>
+    private CameraSettings? Zoom(double t, double dt, CameraSetup? setup, Framing? framing, Telemetry telemetry, SubjectTrack? track,
+                                 bool fresh, bool lost, double zoomNow, double tanV, CameraClock clock, bool canSend, CameraSettings? msg)
+    {
+        double wide = _cam.WideFocal35Mm, maxZ = System.Math.Max(1, _cam.MaxZoom);
+        double Ratio(double mm) => System.Math.Clamp(mm / wide, 1, maxZ);
+        var move = setup?.Zoom;
+        if (clock.Id != _clockId || !Equals(move, _move))
+        {
+            _clockId = clock.Id;
+            _move = move;
+            _moveFromZoom = _moveFromSize = double.NaN;
+        }
+        DesiredHeight = framing?.SubjectHeight;
+
+        // the subject's scale, from what the detector measures: size x distance / zoom
+        double dist = SubjectDistance(track, telemetry);
+        if (fresh && track!.Value.ImageHeight is double m && m > 0.004 && !double.IsNaN(dist))
+        {
+            double sNew = m * dist / System.Math.Max(1, zoomNow);
+            double a = double.IsNaN(_scale) ? 1 : System.Math.Min(1, (t - _scaleT) / 1.0);
+            _scale = double.IsNaN(_scale) ? sNew : LogLerp(_scale, sNew, a);
+            _scaleT = t;
+        }
+        double sizeNow = fresh && track!.Value.ImageHeight is double mh ? mh : double.NaN;
+
+        // the operator holds the zoom: follow what the camera does, send nothing
+        if (telemetry.OperatorZoom)
+        {
+            _zoom = zoomNow;
+            _zoomSent = double.NaN;
+            ZoomState = "held by the operator";
+            return msg;
+        }
+        if (lost)
+        {
+            // the subject is gone: widen (halving the zoom every half second) so the detector can find it again
+            if (dt > 0) _zoom = System.Math.Max(1, _zoom * System.Math.Pow(0.5, dt / 0.5));
+            ZoomState = "subject lost: widening";
+            return Send(zoomNow, canSend, msg, null);
+        }
+
+        // what the director asked for now: a focal length (a zoom ratio), or a subject size
+        double focal = double.NaN, focalAhead = double.NaN, size = double.NaN;
+        if (move is not null)
+        {
+            double u = MoveFraction(move, clock, t), uA = MoveFraction(move, clock, t, ZoomLeadS);
+            string pct = double.IsNaN(u) ? "waiting" : $"{u * 100:0} %";
+            if (move.IsFocal)
+            {
+                double z1 = Ratio(move.ToMm!.Value);
+                if (double.IsNaN(u))
+                {
+                    // before the move: stand at its first focal length if it has one
+                    if (move.FromMm is double f0) focal = focalAhead = Ratio(f0);
+                }
+                else
+                {
+                    if (double.IsNaN(_moveFromZoom)) _moveFromZoom = move.FromMm is double f0 ? Ratio(f0) : zoomNow;
+                    focal = LogLerp(_moveFromZoom, z1, move.Shape(u));
+                    focalAhead = LogLerp(_moveFromZoom, z1, move.Shape(uA));
+                }
+                ZoomState = double.IsNaN(_moveFromZoom) ? $"move to {z1 * wide:0} mm {pct}" : $"move {_moveFromZoom * wide:0}-{z1 * wide:0} mm {pct}";
+            }
+            else if (move.KeepSize)
+            {
+                if (!double.IsNaN(u) && double.IsNaN(_moveFromSize) && !double.IsNaN(sizeNow)) _moveFromSize = sizeNow;
+                size = double.IsNaN(u) ? framing?.SubjectHeight ?? double.NaN : _moveFromSize;
+                ZoomState = double.IsNaN(_moveFromSize) ? $"dolly zoom {pct}" : $"dolly zoom: subject {_moveFromSize * 100:0} % {pct}";
+            }
+            else if (move.ToSubjectHeight is double h1)
+            {
+                if (double.IsNaN(u)) size = move.FromSubjectHeight ?? framing?.SubjectHeight ?? double.NaN;
+                else
+                {
+                    if (double.IsNaN(_moveFromSize)) _moveFromSize = move.FromSubjectHeight ?? (double.IsNaN(sizeNow) ? framing?.SubjectHeight ?? double.NaN : sizeNow);
+                    size = double.IsNaN(_moveFromSize) ? h1 : LogLerp(_moveFromSize, h1, move.Shape(u));
+                }
+                ZoomState = $"size move to {h1 * 100:0} % {pct}";
+            }
+        }
+        if (double.IsNaN(focal) && double.IsNaN(size))
+        {
+            if (framing?.SubjectHeight is double h) { size = h; ZoomState = $"size {h * 100:0} %"; }
+            else if (setup?.Settings?.FocalLengthMm is double fl) { focal = focalAhead = Ratio(fl); ZoomState = $"{Ratio(fl) * wide:0} mm"; }
+            else { ZoomState = null; return msg; }
+        }
+        if (!double.IsNaN(focal))
+        {
+            _zoom = focal;
+            return Send(zoomNow, canSend, msg, focalAhead);
+        }
+        if (double.IsNaN(size) || double.IsNaN(_scale) || double.IsNaN(dist)) return msg;
+
+        // a size: zoom = size x distance / scale (the distance changes at once, the scale slowly)
+        double target = System.Math.Clamp(size * dist / _scale, 1, maxZ);
+        if (track is SubjectTrack tr)
+        {
+            // a subject sweeping across the view (passing close, crossing fast) cannot be held on a long lens: limit the zoom
+            // so that what the gimbal cannot anticipate (about a quarter of a second of motion) stays inside the frame
+            target = System.Math.Min(target, ZoomLimitForMotion(tr, telemetry, tanV));
+            // close to the edge of the frame: widen before it escapes
+            if (fresh && tr.ImageX is double ex && tr.ImageY is double ey && System.Math.Max(System.Math.Abs(ex), System.Math.Abs(ey)) > 0.75)
+                target = System.Math.Min(target, zoomNow * 0.7);
+        }
+        if (double.IsNaN(_zoom)) _zoom = zoomNow;
+        // in gently (noise in the measured size), out quickly (the subject must not escape)
+        if (dt > 0) _zoom = LogLerp(_zoom, target, System.Math.Min(1, dt / (target > _zoom ? 0.8 : 0.3)));
+        return Send(zoomNow, canSend, msg, null);
+    }
+
+    /// <summary>Adds the zoom command to <paramref name="msg"/> when it moved enough since the last one sent.</summary>
+    private CameraSettings? Send(double zoomNow, bool canSend, CameraSettings? msg, double? ahead)
+    {
+        if (!canSend || double.IsNaN(_zoom)) return msg;
+        double z = ahead is double a && !double.IsNaN(a) ? a : _zoom;
+        // nothing sent yet: compare with where the camera is
+        double last = double.IsNaN(_zoomSent) ? zoomNow : _zoomSent;
+        if (System.Math.Abs(System.Math.Log(z / last)) < 0.005) return msg;
+        // a big jump (a new fixed focal length, back from a lost subject) is made in a second and a half; a stream of
+        // small steps each gets the time to the next one, so the zoom moves continuously
+        double time = System.Math.Abs(System.Math.Log(z / last)) > 0.3 ? 1.5 : ZoomLeadS;
+        _zoomSent = z;
+        return (msg ?? new CameraSettings()) with { FocalLengthMm = _cam.WideFocal35Mm * z, ZoomTimeS = time };
+    }
 
     /// <summary>Highest zoom at which a quarter of a second of the subject's angular motion stays within half of the half-frame.</summary>
     private double ZoomLimitForMotion(SubjectTrack track, Telemetry telemetry, double tanV)
@@ -62,7 +238,7 @@ public sealed class CameraOperator
     /// One tick. Adjusts <paramref name="gimbal"/> (the objective's gimbal target) for the framing and returns the camera
     /// settings to send now, or null.
     /// </summary>
-    public CameraSettings? Update(double t, CameraSetup? setup, Telemetry telemetry, SubjectTrack? track, bool recording, ref GimbalTarget? gimbal)
+    public CameraSettings? Update(double t, CameraSetup? setup, Telemetry telemetry, SubjectTrack? track, bool recording, ref GimbalTarget? gimbal, CameraClock clock = default)
     {
         double dt = double.IsNaN(_lastT) ? 0 : System.Math.Clamp(t - _lastT, 0, 0.5);
         _lastT = t;
@@ -80,9 +256,9 @@ public sealed class CameraOperator
             _setupSent = true;
             if (setup?.Settings is { } s0)
             {
-                // when the framing drives the zoom, the operator sets the focal length itself
-                msg = setup.Framing?.SubjectHeight is not null ? s0 with { FocalLengthMm = null } : s0;
-                if (s0.FocalLengthMm is double fl) _zoom = System.Math.Clamp(fl / _cam.WideFocal35Mm, 1, _cam.MaxZoom);
+                // the zoom is the operator's job (below): fixed focal lengths, moves and sizes alike
+                msg = s0 with { FocalLengthMm = null, ZoomTimeS = null };
+                if (msg == new CameraSettings()) msg = null;
             }
         }
         if (_recordSent != recording)
@@ -97,7 +273,8 @@ public sealed class CameraOperator
         bool fresh = track is { Visible: true } tr && tr.Time != _lastTrackT;
         if (fresh) _lastTrackT = track!.Value.Time;
         bool visible = track is { Visible: true };
-        if (visible) _lostSince = double.NaN;
+        // lost: a designated subject the detector does not see (no subject designated: nothing to look for)
+        if (visible || track is null) _lostSince = double.NaN;
         else if (double.IsNaN(_lostSince)) _lostSince = t;
         bool lost = !double.IsNaN(_lostSince) && t - _lostSince > LostZoomOutAfterS;
         // the correction limit is an angle: in frame units it grows with the zoom
@@ -144,31 +321,9 @@ public sealed class CameraOperator
             DesiredY = gimbal?.FrameOffsetY ?? 0;
         }
 
-        // ---- framing: how big (zoom) ----
-        DesiredHeight = framing?.SubjectHeight;
-        if (lost && dt > 0)
-        {
-            // the subject is gone: widen (halving the zoom every half second) so the detector can find it again
-            _zoom = System.Math.Max(1, _zoom * System.Math.Pow(0.5, dt / 0.5));
-        }
-        else if (framing?.SubjectHeight is double h && fresh && track!.Value.ImageHeight is double m && m > 0.004 && dt > 0)
-        {
-            double target = System.Math.Clamp(zoomNow * h / m, 1, System.Math.Max(1, _cam.MaxZoom));
-            // a subject sweeping across the view (passing close, crossing fast) cannot be held on a long lens: limit the zoom
-            // so that what the gimbal cannot anticipate (about a quarter of a second of motion) stays inside the frame
-            target = System.Math.Min(target, ZoomLimitForMotion(track.Value, telemetry, tanV));
-            // close to the edge of the frame: widen before it escapes
-            if (track.Value.ImageX is double ex && track.Value.ImageY is double ey && System.Math.Max(System.Math.Abs(ex), System.Math.Abs(ey)) > 0.75)
-                target = System.Math.Min(target, zoomNow * 0.7);
-            double a = System.Math.Min(1, dt / 1.0);
-            _zoom = System.Math.Exp(System.Math.Log(_zoom) + a * (System.Math.Log(target) - System.Math.Log(_zoom)));
-        }
+        // ---- the zoom ----
         bool canSend = t - _lastSend >= MinSendIntervalS;
-        if (canSend && (framing?.SubjectHeight is not null || lost) && (double.IsNaN(_zoomSent) || System.Math.Abs(System.Math.Log(_zoom / _zoomSent)) > 0.02))
-        {
-            msg = (msg ?? new CameraSettings()) with { FocalLengthMm = _cam.WideFocal35Mm * _zoom };
-            _zoomSent = _zoom;
-        }
+        msg = Zoom(t, dt, setup, framing, telemetry, track, fresh, lost, zoomNow, tanV, clock, canSend, msg);
 
         // ---- focus on the subject ----
         if (canSend && setup?.Settings?.Focus == FocusMode.Subject && track is SubjectTrack ft)

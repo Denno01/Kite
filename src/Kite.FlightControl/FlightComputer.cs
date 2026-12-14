@@ -107,6 +107,7 @@ public sealed class FlightComputer : IFlightComputer
     private bool _lowSpeed;
     private readonly Dictionary<MessageSource, uint> _lastCommandSeq = new();
     private readonly Dictionary<MessageSource, uint> _lastCameraSeq = new();
+    private bool _operatorZoom;
     private readonly Payload.CameraController _camera;
 
     // telemetry and events
@@ -936,7 +937,20 @@ public sealed class FlightComputer : IFlightComputer
         _lastLaptopMsg = receivedAt;
         if (src == MessageSource.Ai && (_mode != FlightMode.Shot || !_rcOk || _rc.ModeSwitch != RcModeSwitch.Shot))
             return Reject(src, seq, RejectReason.NotAuthorized, "the AI sets the camera only with AI authority (Shot mode)", receivedAt);
-        var notes = _camera.Apply(message.Settings, Airborne);
+        // the zoom: the operator can take it from the AI and give it back (operator > AI)
+        var settings = message.Settings;
+        var held = new List<string>();
+        if (src == MessageSource.Operator)
+        {
+            if (settings.OperatorZoom is bool oz) _operatorZoom = oz;
+            else if (settings.FocalLengthMm is not null) _operatorZoom = true;
+        }
+        else if (_operatorZoom && settings.FocalLengthMm is not null)
+        {
+            settings = settings with { FocalLengthMm = null, ZoomTimeS = null };
+            held.Add("zoom held by the operator");
+        }
+        var notes = held.Concat(_camera.Apply(settings, Airborne)).ToList();
         var v = notes.Count == 0
             ? new ObjectiveVerdict(receivedAt, src, seq, VerdictKind.Accepted, ConstraintFlags.None, RejectReason.None, "camera")
             : new ObjectiveVerdict(receivedAt, src, seq, VerdictKind.Modified, ConstraintFlags.CameraLimit, RejectReason.None, "camera: " + string.Join("; ", notes));
@@ -1154,6 +1168,7 @@ public sealed class FlightComputer : IFlightComputer
             DistanceFromPilot = (_s.Position - _cfg.Site.PilotPosition).HorizontalLength,
             Gimbal = _gimbalState,
             Camera = _camera.Status,
+            OperatorZoom = _operatorZoom,
             BatteryVoltage = _battery.Voltage,
             BatteryRemaining = _battery.RemainingFraction,
             ForcedLandingInS = ForcedLandingInS,

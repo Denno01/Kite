@@ -123,12 +123,19 @@ Camera settings: every field is optional and only the fields present change.
 | `exposureCompensationEv`, `whiteBalanceK` | +/- EV; colour temperature (omit for auto) |
 | `focus`, `focusDistanceM` | `auto` (frame centre), `subject` (the vision model keeps sending the subject's distance), `manual`, `infinity` |
 | `focalLengthMm` | zoom, 35 mm-equivalent |
+| `zoomTimeS` | time to reach `focalLengthMm` at an even speed (never faster than the motor); omit = as fast as the motor goes. A stream of targets, each with the time to the next, gives a continuous zoom |
+| `operatorZoom` | operator only: `true` takes the zoom from the AI, `false` gives it back. An operator message with a `focalLengthMm` also takes it |
 | `record` | start / stop recording |
 
 The operator may set the camera at any time. The AI may only set it while it has authority (Shot mode, pilot's
 switch in SHOT). The drone clips every request to what the camera can do and answers with a verdict: `accepted`,
 or `modified` with constraint `cameraLimit` and a `detail` saying what changed (e.g. `camera: fixed aperture f/2.0;
 fixed-focus lens: focus cannot be set`). The camera is a payload: nothing here can change how the drone flies.
+
+**Who has the zoom.** Operator over AI, as for everything else. Once the operator has taken the zoom, the drone drops
+`focalLengthMm` and `zoomTimeS` from the AI's camera messages (verdict `modified`, detail `zoom held by the
+operator`; the rest of the message still applies) until the operator sends `operatorZoom: false`. Telemetry carries
+`operatorZoom: true` meanwhile, so the AI can stop asking.
 
 ## 5. Drone to laptop
 
@@ -172,6 +179,22 @@ and `framing`.
 * `subjectHeight` is the height of the subject's box as a fraction of the frame height. The zoom keeps it there.
 * `leadRoom` keeps the subject on the side opposite to its motion.
 
+and a `zoom` move: a zoom that changes during the segment or route leg. Exactly one of:
+
+* `toMm` (with optional `fromMm`): a focal-length move, a slow push-in on a detail or a pull-out that opens the view;
+* `toSubjectHeight` (with optional `fromSubjectHeight`): the subject grows or shrinks in the frame;
+* `keepSize: true`: the dolly zoom ("vertigo"). The subject keeps the size it has when the move starts while the drone
+  flies towards or away from it; the zoom does the opposite of the distance.
+
+`startS` delays it, `durationS` sets its length (omit: the whole segment or leg; 8 s when the segment has no end),
+`ease` is `smooth` (default) or `linear`. The clock is the segment's (Dolly and Reveal: from the start of their move);
+on a route, the leg's, or the hover's when the waypoint hovers (like a pan), and consecutive legs with the same
+`cameraSetup` count as one leg. Example:
+
+```json
+"cameraSetup": { "zoom": { "toMm": 100, "startS": 3, "durationS": 12 } }
+```
+
 Inner levels refine outer ones field by field. Example:
 [samples/plans/directors-look.json](../samples/plans/directors-look.json).
 
@@ -181,12 +204,16 @@ small vision model (`Kite.Shots.CameraOperator`). It:
 * sends the settings when a segment or leg starts, and records only while it should;
 * places the subject with the gimbal's frame offset, corrected by what the detector sees;
 * zooms to the requested size, but widens when the subject sweeps across the view or nears the edge, and zooms out to
-  find it again when it is lost;
+  find it again when it is lost (then goes back to the director's zoom). The zoom for a size follows the distance at
+  once (subject scale x distance), so the size holds while the drone moves;
+* plays the `zoom` moves, sending each target 0.4 s ahead of the curve with `zoomTimeS`, so the lens moves evenly;
+* leaves the zoom alone while the operator holds it;
 * in `subject` focus, keeps sending the subject's distance.
 
 Before take-off, `Kite.Shots.CameraPlanning.Check` compares every setup with the camera and the expected light. It
-refuses an aperture the lens lacks, a shutter longer than a frame, focus on a fixed-focus lens, or more light than any
-ND filter can take (and says which ND to fit). It warns about digital zoom and shutters far from 180 degrees.
+refuses an aperture the lens lacks, a shutter longer than a frame, focus on a fixed-focus lens, more light than any
+ND filter can take (and says which ND to fit), or a zoom move beyond the lens or on a camera without zoom. It warns
+about digital zoom, zoom moves faster than the motor, and shutters far from 180 degrees.
 
 ### 7.1 Routes and record targets
 

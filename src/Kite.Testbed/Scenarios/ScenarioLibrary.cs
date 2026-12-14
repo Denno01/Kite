@@ -214,6 +214,36 @@ public static class ScenarioLibrary
         return scene;
     }
 
+    /// <summary>
+    /// S59: on the hiker, a dolly zoom (40 m to 12 m, size kept), a hover with a smooth push-in to 100 mm, then a follow
+    /// framed at 25 % of the frame height.
+    /// </summary>
+    public static ShotPlan ZoomMovesPlan() => new()
+    {
+        Name = "Zoom moves on the hiker",
+        SubjectId = "hiker",
+        Segments =
+        [
+            new ShotSegment
+            {
+                Preset = ShotPreset.Dolly, DurationS = 16, Description = "dolly zoom: the hiker keeps its size while the background grows",
+                Parameters = new ShotParameters { DollyStartDistanceM = 40, DollyEndDistanceM = 12, DollySpeedMps = 2, HeightM = 6, MaxSpeedMps = 8 },
+                CameraSetup = new CameraSetup { Framing = new Framing { SubjectHeight = 0.18 }, Zoom = new ZoomMove { KeepSize = true } },
+            },
+            new ShotSegment
+            {
+                Preset = ShotPreset.Hold, DurationS = 20, TransitionS = 0, Description = "slow push-in to 100 mm",
+                CameraSetup = new CameraSetup { Zoom = new ZoomMove { ToMm = 100, StartS = 3, DurationS = 12 } },
+            },
+            new ShotSegment
+            {
+                Preset = ShotPreset.Follow, DurationS = 40, Description = "follow at 25 % of the frame height",
+                Parameters = new ShotParameters { DistanceM = 15, HeightM = 8, AngleDeg = 180 },
+                CameraSetup = new CameraSetup { Framing = new Framing { SubjectHeight = 0.25 } },
+            },
+        ],
+    };
+
     /// <summary>The S50 tour, as the map planner would produce it (positions from the CityLife reference image).</summary>
     public static ShotPlan CityLifeTour() => CityLifeTourPlan() with
     {
@@ -1241,6 +1271,92 @@ public static class ScenarioLibrary
                 MetricAbove("shutter 1/x", 95, ""), MetricBelow("shutter 1/x", 105, ""),
                 MetricAbove("zoom x", 1.5, "x"),
                 MetricAbove("recording 4K50 log", 0.5, ""),
+                NoCrash(),
+            ],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S59", Title = "Zoom moves: a dolly zoom, a timed push-in, and the operator taking the zoom", Category = "Nominal", Requirements = ["CAM-03", "AUT-05"], DurationS = 150,
+            Description = "On the hiker: a dolly from 40 m to 12 m that keeps the hiker the size it has when the move starts (the zoom " +
+                          "opens as the drone closes in: the 'vertigo' shot); a hover with a smooth 12-second push-in to 100 mm; then a " +
+                          "follow framed at 25 % of the frame height during which the operator zooms in by hand, the AI's zoom stays " +
+                          "out of it, and the operator hands the zoom back.",
+            Script = s =>
+            {
+                s.Preflight(10).Shot(12, ZoomMovesPlan());
+                // ---- the dolly zoom: the hiker's size in the frame (simulator truth) against its size when the move began
+                double size0 = double.NaN, zoomStart = double.NaN, zoomEnd = double.NaN;
+                int inBand = 0, all = 0;
+                s.Every(0.1, 12, 150, "dolly zoom", h =>
+                {
+                    if (h.Laptop.Shot is not { SegmentIndex: 0 } sh || double.IsNaN(sh.CameraClockStart) || double.IsNaN(h.Compliance.SubjectHeight)) return;
+                    double hs = h.Compliance.SubjectHeight, t = h.Time - sh.CameraClockStart;
+                    if (t < 1.0) return;                         // the size is captured at the start of the move
+                    if (double.IsNaN(size0)) { size0 = hs; zoomStart = h.World.Camera.ZoomRatio; }
+                    zoomEnd = h.World.Camera.ZoomRatio;
+                    all++;
+                    if (System.Math.Abs(hs / size0 - 1) <= 0.2) inBand++;
+                    s.Metrics["dolly zoom: size within 20 % %"] = 100.0 * inBand / all;
+                    s.Metrics["dolly zoom: zoom opened x"] = zoomStart / zoomEnd;
+                });
+                // ---- the push-in: the camera's zoom against the move's curve
+                double z0 = double.NaN, sumE2 = 0;
+                int n = 0;
+                s.Every(0.1, 12, 150, "push-in", h =>
+                {
+                    if (h.Laptop.Shot is not { SegmentIndex: 1 } sh || sh.CurrentCameraSetup?.Zoom is not { } move) return;
+                    double u = CameraOperator.MoveFraction(move, CameraClock.Of(sh), h.Time);
+                    if (double.IsNaN(u)) return;
+                    double z = h.World.Camera.ZoomRatio;
+                    if (double.IsNaN(z0)) z0 = z;
+                    double z1 = move.ToMm!.Value / h.World.Config.Camera.WideFocal35Mm;
+                    double want = System.Math.Exp(System.Math.Log(z0) + move.Shape(u) * (System.Math.Log(z1) - System.Math.Log(z0)));
+                    double e = System.Math.Log(z / want);
+                    sumE2 += e * e; n++;
+                    s.Metrics["push-in: zoom error RMS %"] = 100 * System.Math.Sqrt(sumE2 / n);
+                    s.Metrics["push-in: final focal mm"] = z * h.World.Config.Camera.WideFocal35Mm;
+                });
+                // ---- the operator's zoom during the follow
+                double followAt = double.NaN, zHeld = double.NaN, zBefore = double.NaN;
+                s.When("follow", h => h.Laptop.Shot is { SegmentIndex: 2 }, h => followAt = h.Time);
+                s.When("operator zooms in", h => h.Time > followAt + 12, h => { zBefore = h.World.Camera.ZoomRatio; h.Laptop.OperatorZoom(+1); });
+                s.When("operator stops", h => h.Time > followAt + 12.8, h => h.Laptop.OperatorZoom(0));
+                s.When("held 1", h => h.Time > followAt + 15, h =>
+                {
+                    zHeld = h.World.Camera.ZoomRatio;
+                    s.Metrics["operator zoomed in x"] = zHeld / zBefore;
+                    s.Metrics["drone reports the operator holds the zoom"] = h.Laptop.OperatorHoldsZoom ? 1 : 0;
+                });
+                s.When("held 2", h => h.Time > followAt + 21, h =>
+                {
+                    s.Metrics["operator zoom kept %"] = 100 * System.Math.Abs(h.World.Camera.ZoomRatio / zHeld - 1);
+                    s.Metrics["AI zoom requests refused"] = h.Laptop.Verdicts.Count(v => v.Detail?.Contains("zoom held by the operator") == true);
+                    h.Laptop.ReleaseZoom();
+                });
+                int back = 0, backAll = 0;
+                s.Every(0.1, 12, 150, "size after release", h =>
+                {
+                    if (double.IsNaN(followAt) || h.Time < followAt + 25 || h.Time > followAt + 32 || double.IsNaN(h.Compliance.SubjectHeight)) return;
+                    double hs = h.Compliance.SubjectHeight;
+                    backAll++;
+                    if (System.Math.Abs(hs / 0.25 - 1) <= ShotCompliance.SizeTolerance) back++;
+                    s.Metrics["size back to 25 % after release %"] = 100.0 * back / backAll;
+                });
+            },
+            Checks =
+            [
+                // the vertigo shot: the hiker stays the same size while the zoom opens by about 3x (40 m to 12 m)
+                MetricAbove("dolly zoom: size within 20 % %", 85, "%"),
+                MetricAbove("dolly zoom: zoom opened x", 2.5, "x"),
+                // the push-in follows its smooth curve (no stop-and-go) and ends at 100 mm
+                MetricBelow("push-in: zoom error RMS %", 6, "%"),
+                MetricAbove("push-in: final focal mm", 95, "mm"), MetricBelow("push-in: final focal mm", 105, "mm"),
+                // the operator's 0.8 s of zoom-in (about 1.7x) is kept: the AI does not take the zoom back
+                MetricAbove("operator zoomed in x", 1.4, "x"),
+                MetricAbove("drone reports the operator holds the zoom", 0.5, ""),
+                MetricBelow("operator zoom kept %", 3, "%"),
+                MetricAbove("size back to 25 % after release %", 80, "%"),
                 NoCrash(),
             ],
         });

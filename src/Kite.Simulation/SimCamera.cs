@@ -21,6 +21,7 @@ public sealed class SimCamera
     private FocusMode _focusMode;
     private double _focusTarget = 10;
     private double _zoomTarget = 1;
+    private double _zoomRate = double.PositiveInfinity; // log-zoom per second asked for the current move (motor limit applies)
     private PictureProfile _profile = PictureProfile.Standard;
     private bool _recording;
     // state
@@ -60,7 +61,14 @@ public sealed class SimCamera
         if (s.WhiteBalanceK is double wb) _wb = wb;
         if (s.Focus is FocusMode fm && _c.Autofocus) _focusMode = fm;
         if (s.FocusDistanceM is double fd && _c.Autofocus) _focusTarget = fd;
-        if (s.FocalLengthMm is double fl) _zoomTarget = System.Math.Clamp(fl / _c.WideFocal35Mm, 1, _c.MaxZoom);
+        if (s.FocalLengthMm is double fl)
+        {
+            _zoomTarget = System.Math.Clamp(fl / _c.WideFocal35Mm, 1, _c.MaxZoom);
+            // a timed move: an even speed that arrives in ZoomTimeS
+            _zoomRate = s.ZoomTimeS is double zt && zt > 0
+                ? System.Math.Abs(System.Math.Log(_zoomTarget) - System.Math.Log(_zoom)) / zt
+                : double.PositiveInfinity;
+        }
         if (s.Profile is PictureProfile p) _profile = p;
         if (s.Record is bool rec) _recording = rec;
     }
@@ -72,7 +80,7 @@ public sealed class SimCamera
         if (!(dt > 0)) return;
         // zoom motor: constant speed in log space, wide to full tele in ZoomTravelS
         double maxZ = System.Math.Max(1, _c.MaxZoom);
-        double rate = maxZ > 1 ? System.Math.Log(maxZ) / System.Math.Max(0.1, _c.ZoomTravelS) : 0;
+        double rate = maxZ > 1 ? System.Math.Min(System.Math.Log(maxZ) / System.Math.Max(0.1, _c.ZoomTravelS), _zoomRate) : 0;
         double dz = System.Math.Log(_zoomTarget) - System.Math.Log(_zoom);
         _zoom = System.Math.Exp(System.Math.Log(_zoom) + System.Math.Clamp(dz, -rate * dt, rate * dt));
 

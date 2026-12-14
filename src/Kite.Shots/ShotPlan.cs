@@ -28,6 +28,73 @@ public sealed record Framing
     };
 }
 
+/// <summary>Speed profile of a <see cref="ZoomMove"/>.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ZoomEase>))]
+public enum ZoomEase
+{
+    /// <summary>Starts and ends gently (the default: what a camera operator does by hand).</summary>
+    Smooth,
+    /// <summary>Even speed from start to end.</summary>
+    Linear,
+}
+
+/// <summary>
+/// A zoom that changes during a segment or a route leg, played by the camera operator. Either a focal-length move
+/// (<see cref="FromMm"/> to <see cref="ToMm"/>: a slow push-in on a detail, a pull-out that opens the view) or a size
+/// move (<see cref="FromSubjectHeight"/> to <see cref="ToSubjectHeight"/>: the subject grows or shrinks in the frame
+/// while the zoom keeps it there), or <see cref="KeepSize"/>: the subject keeps the size it has when the move starts
+/// while the drone flies towards or away from it (the dolly zoom, "vertigo"). Zoom speed is even in perceived terms
+/// (logarithmic). The move ends at its final value and stays there.
+/// </summary>
+public sealed record ZoomMove
+{
+    /// <summary>Focal length (35 mm-equivalent) at the start; null = where the zoom is when the move starts.</summary>
+    public double? FromMm { get; init; }
+    /// <summary>Focal length at the end.</summary>
+    public double? ToMm { get; init; }
+    /// <summary>Subject height (fraction of the frame) at the start; null = its size when the move starts.</summary>
+    public double? FromSubjectHeight { get; init; }
+    /// <summary>Subject height at the end.</summary>
+    public double? ToSubjectHeight { get; init; }
+    /// <summary>Keep the subject the size it has when the move starts (dolly zoom).</summary>
+    public bool KeepSize { get; init; }
+    /// <summary>
+    /// Seconds after the segment starts (Dolly and Reveal: after their move starts; routes: after the leg starts, or
+    /// after arriving when the waypoint has a hover). On a route, consecutive legs with the same camera setup (the legs
+    /// of one step, or a route whose zoom is set on the segment) count as one: the move spans them.
+    /// </summary>
+    public double StartS { get; init; }
+    /// <summary>
+    /// Length of the move (s). Null = the whole segment or leg (route legs: along the leg, or over the hover like a
+    /// pan); a segment without a duration then gets <see cref="DefaultDurationS"/>.
+    /// </summary>
+    public double? DurationS { get; init; }
+    public ZoomEase Ease { get; init; } = ZoomEase.Smooth;
+
+    public const double DefaultDurationS = 8;
+
+    /// <summary>True for a move on the focal length (the zoom is set directly, not driven by the subject's size).</summary>
+    [JsonIgnore] public bool IsFocal => ToMm is not null && !KeepSize && ToSubjectHeight is null;
+
+    /// <summary>The move in a few words for the operator ("zoom to 100 mm in 12 s", "dolly zoom").</summary>
+    public override string ToString()
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        string when = (StartS > 0 ? $" after {StartS.ToString("0", inv)} s" : "") + (DurationS is double d ? $" in {d.ToString("0", inv)} s" : "");
+        if (KeepSize) return "dolly zoom (subject keeps its size)" + when;
+        if (ToSubjectHeight is double h) return $"zoom to the subject at {(h * 100).ToString("0", inv)} % of the frame" + when;
+        if (ToMm is double mm) return (FromMm is double f ? $"zoom {f.ToString("0", inv)}-" : "zoom to ") + $"{mm.ToString("0", inv)} mm" + when;
+        return "zoom";
+    }
+
+    /// <summary>The eased fraction (0..1) of a move <paramref name="u"/> of the way through (u clamped to 0..1).</summary>
+    public double Shape(double u)
+    {
+        u = System.Math.Clamp(double.IsFinite(u) ? u : 0, 0, 1);
+        return Ease == ZoomEase.Linear ? u : u * u * (3 - 2 * u);
+    }
+}
+
 /// <summary>
 /// The director's "look" for a plan, a segment or a route leg: camera settings (format, exposure, focus, zoom,
 /// profile) and framing. Set on the plan as the default and refined on segments and waypoints: fields left out keep
@@ -37,11 +104,14 @@ public sealed record CameraSetup
 {
     public CameraSettings? Settings { get; init; }
     public Framing? Framing { get; init; }
+    /// <summary>A zoom move for this segment or leg (an inner one replaces an outer one).</summary>
+    public ZoomMove? Zoom { get; init; }
 
     public CameraSetup Merge(CameraSetup? over) => over is null ? this : new()
     {
         Settings = Settings is null ? over.Settings : Settings.Merge(over.Settings),
         Framing = Framing is null ? over.Framing : Framing.Merge(over.Framing),
+        Zoom = over.Zoom ?? Zoom,
     };
 
     /// <summary>Merges a chain of setups, outermost first (nulls skipped); null when all are null.</summary>
@@ -364,6 +434,18 @@ public static class ShotPlanJson
             if (fr.SubjectX is double x && (!double.IsFinite(x) || System.Math.Abs(x) > 1)) errors.Add($"{at} framing: subjectX must be within [-1, 1]");
             if (fr.SubjectY is double y && (!double.IsFinite(y) || System.Math.Abs(y) > 1)) errors.Add($"{at} framing: subjectY must be within [-1, 1]");
             if (fr.SubjectHeight is double h && (!double.IsFinite(h) || h <= 0 || h > 1)) errors.Add($"{at} framing: subjectHeight must be in (0, 1]");
+        }
+        if (c.Zoom is { } z)
+        {
+            bool Bad(double? v, double lo, double hi) => v is double x && (!double.IsFinite(x) || x < lo || x > hi);
+            if (Bad(z.FromMm, 5, 2000) || Bad(z.ToMm, 5, 2000)) errors.Add($"{at} zoom: focal lengths out of range");
+            if (Bad(z.FromSubjectHeight, 0.01, 1) || Bad(z.ToSubjectHeight, 0.01, 1)) errors.Add($"{at} zoom: subject heights must be in (0, 1]");
+            if (!double.IsFinite(z.StartS) || z.StartS < 0) errors.Add($"{at} zoom: startS must be >= 0");
+            if (z.DurationS is double d && (!double.IsFinite(d) || d <= 0 || d > 3600)) errors.Add($"{at} zoom: durationS must be in (0, 3600] s");
+            int kinds = (z.ToMm is not null ? 1 : 0) + (z.ToSubjectHeight is not null ? 1 : 0) + (z.KeepSize ? 1 : 0);
+            if (kinds != 1) errors.Add($"{at} zoom: give exactly one of toMm, toSubjectHeight or keepSize");
+            if (z.FromMm is not null && z.ToMm is null) errors.Add($"{at} zoom: fromMm needs toMm");
+            if (z.FromSubjectHeight is not null && z.ToSubjectHeight is null) errors.Add($"{at} zoom: fromSubjectHeight needs toSubjectHeight");
         }
     }
 }

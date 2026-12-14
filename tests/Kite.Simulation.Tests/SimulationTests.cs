@@ -358,3 +358,18 @@ public class SimCameraTests
         Assert.Equal(spec.TeleFocal35Mm, cam.Status.FocalLengthMm, 6);
     }
 }
+
+public class SimCameraZoomTimeTests
+{
+    [Fact]
+    public void ZoomTime_GivesAnEvenSlowerMove()
+    {
+        var spec = CameraSpec.Default;
+        var cam = new SimCamera(spec);
+        cam.Apply(new Kite.Core.Camera.CameraSettings { FocalLengthMm = spec.TeleFocal35Mm, ZoomTimeS = 6 });
+        for (int i = 0; i < 150; i++) cam.Step(0.02, 14, 30);                   // 3 s of 6
+        Assert.Equal(System.Math.Sqrt(spec.MaxZoom), cam.ZoomRatio, 2);         // half-way in log
+        for (int i = 0; i < 160; i++) cam.Step(0.02, 14, 30);
+        Assert.Equal(spec.MaxZoom, cam.ZoomRatio, 6);
+    }
+}

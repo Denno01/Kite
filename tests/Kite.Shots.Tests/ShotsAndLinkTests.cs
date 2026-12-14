@@ -823,3 +823,130 @@ public class HeightBandTests
 
     private const double h0 = 40;
 }
+
+public class ZoomMoveTests
+{
+    private static readonly CameraSpec Cam = CameraSpec.Default;
+
+    private static Telemetry Tel(double zoom, Vec3? at = null, bool operatorZoom = false) => new()
+    {
+        Position = at ?? new Vec3(0, 0, -10), Mode = FlightMode.Shot, OperatorZoom = operatorZoom,
+        Camera = new Kite.Core.Camera.CameraStatus { ZoomRatio = zoom, FocalLengthMm = Cam.WideFocal35Mm * zoom },
+    };
+
+    private static SubjectTrack Seen(double t, Vec3 subject, double? imageHeight) =>
+        new(t, "hiker", subject, Vec3.Zero, 1, true, 0, 0, imageHeight);
+
+    [Fact]
+    public void MoveFraction_Timed_Progress_AndDefault()
+    {
+        var timed = new ZoomMove { ToMm = 100, StartS = 2, DurationS = 10 };
+        var clock = new CameraClock(1, 10, 20, 0.5);
+        Assert.True(double.IsNaN(CameraOperator.MoveFraction(timed, clock, 11)));   // not started yet
+        Assert.Equal(0.5, CameraOperator.MoveFraction(timed, clock, 17), 9);
+        Assert.Equal(1, CameraOperator.MoveFraction(timed, clock, 40), 9);
+        // untimed: the segment's progress, after the start delay (2 s of a 20 s window = 10 %)
+        var untimed = new ZoomMove { ToMm = 100, StartS = 2 };
+        Assert.Equal((0.5 - 0.1) / 0.9, CameraOperator.MoveFraction(untimed, clock, 20), 9);
+        // no window known: the default duration
+        Assert.Equal(4.0 / ZoomMove.DefaultDurationS, CameraOperator.MoveFraction(untimed, new CameraClock(1, 10, double.NaN, double.NaN), 16), 9);
+        Assert.Equal(0.5, new ZoomMove { ToMm = 50 }.Shape(0.5), 9);
+        Assert.Equal(0.25, new ZoomMove { ToMm = 50, Ease = ZoomEase.Linear }.Shape(0.25), 9);
+    }
+
+    [Fact]
+    public void FocalMove_IsSentAheadOfItsCurve_AsAContinuousStream()
+    {
+        var op = new CameraOperator(Cam);
+        var setup = new CameraSetup { Zoom = new ZoomMove { ToMm = Cam.WideFocal35Mm * 4, DurationS = 10, Ease = ZoomEase.Linear } };
+        var clock = new CameraClock(1, 0, 20, double.NaN);
+        GimbalTarget? g = null;
+        var sent = new List<(double T, Kite.Core.Camera.CameraSettings S)>();
+        double zoom = 1;
+        for (double t = 0; t <= 12; t += 0.05)
+        {
+            var m = op.Update(t, setup, Tel(zoom), null, false, ref g, clock);
+            if (m?.FocalLengthMm is double fl) { sent.Add((t, m)); zoom = fl / Cam.WideFocal35Mm; }
+        }
+        // mid-move: the target is the curve 0.4 s ahead (linear in log: 4^(u))
+        var mid = sent.First(x => x.T >= 5);
+        Assert.Equal(System.Math.Pow(4, (mid.T + CameraOperator.ZoomLeadS) / 10), mid.S.FocalLengthMm!.Value / Cam.WideFocal35Mm, 3);
+        Assert.Equal(CameraOperator.ZoomLeadS, mid.S.ZoomTimeS);
+        // a stream, at most five a second, never a gap of more than half a second while moving
+        var during = sent.Where(x => x.T > 0.5 && x.T < 9.5).Select(x => x.T).ToList();
+        Assert.True(during.Zip(during.Skip(1), (a, b) => b - a).All(d => d >= 0.199 && d <= 0.5));
+        Assert.Equal(4, sent[^1].S.FocalLengthMm!.Value / Cam.WideFocal35Mm, 3);
+    }
+
+    [Fact]
+    public void OperatorHoldingTheZoom_GetsNoZoomFromTheAi()
+    {
+        var op = new CameraOperator(Cam);
+        var setup = new CameraSetup { Settings = new Kite.Core.Camera.CameraSettings { FocalLengthMm = 70 }, Zoom = new ZoomMove { ToMm = 100, DurationS = 5 } };
+        GimbalTarget? g = null;
+        for (double t = 0; t <= 6; t += 0.1)
+            Assert.Null(op.Update(t, setup, Tel(2, operatorZoom: true), null, false, ref g, new CameraClock(1, 0, 10, double.NaN))?.FocalLengthMm);
+        Assert.Equal("held by the operator", op.ZoomState);
+    }
+
+    [Fact]
+    public void FixedFocalLength_IsSetByTheOperator_AndRestoredAfterTheSubjectWasLost()
+    {
+        var op = new CameraOperator(Cam);
+        var setup = new CameraSetup { Settings = new Kite.Core.Camera.CameraSettings { FocalLengthMm = 60, Aperture = 4 } };
+        GimbalTarget? g = null;
+        var subject = new Vec3(30, 0, 0);
+        var first = op.Update(0, setup, Tel(1), Seen(0, subject, 0.1), false, ref g);
+        Assert.Equal(4, first!.Aperture);
+        Assert.Equal(60, first.FocalLengthMm!.Value, 6);
+        Assert.Equal(1.5, first.ZoomTimeS);                     // a big jump, made smoothly
+        double zoom = 60 / Cam.WideFocal35Mm;
+        double last = double.NaN;
+        // hidden for two seconds: widen to find it
+        for (double t = 0.1; t < 2.1; t += 0.1)
+            if (op.Update(t, setup, Tel(zoom), new SubjectTrack(t, "hiker", subject, Vec3.Zero, 0, false), false, ref g)?.FocalLengthMm is double f) { last = f; zoom = f / Cam.WideFocal35Mm; }
+        Assert.True(last < 40, $"widened to {last:0} mm");
+        // seen again: back to the director's 60 mm
+        for (double t = 2.1; t < 3; t += 0.1)
+            if (op.Update(t, setup, Tel(zoom), Seen(t, subject, 0.05), false, ref g)?.FocalLengthMm is double f) last = f;
+        Assert.Equal(60, last, 3);
+    }
+
+    [Fact]
+    public void KeepSize_HoldsTheSizeAtTheStart_ZoomFollowsTheDistance()
+    {
+        var op = new CameraOperator(Cam);
+        var setup = new CameraSetup { Zoom = new ZoomMove { KeepSize = true } };
+        GimbalTarget? g = null;
+        var subject = new Vec3(0, 0, 0);
+        double zoom = 4, k = 1.78;                              // image height = k * zoom / distance
+        double D(double north) => (subject + new Vec3(0, 0, -0.9) - new Vec3(north, 0, -0.9)).Length;
+        double commanded = double.NaN;
+        for (double t = 0; t <= 17; t += 0.05)
+        {
+            double north = t < 1 ? 40 : System.Math.Max(12, 40 - 2 * (t - 1));     // the dolly: 40 m to 12 m at 2 m/s
+            var at = new Vec3(north, 0, -0.9);
+            var m = op.Update(t, setup, Tel(zoom, at), Seen(t, subject, k * zoom / D(north)), false, ref g, new CameraClock(1, 0.5, 15, double.NaN));
+            if (m?.FocalLengthMm is double f) commanded = f / Cam.WideFocal35Mm;
+            if (!double.IsNaN(commanded)) zoom = commanded;     // an ideal camera
+        }
+        // the size captured at the start (k * 4 / 40 = 0.178) is kept: at 12 m that takes 0.178 * 12 / k = 1.2x
+        Assert.Equal(1.2, zoom, 1);
+    }
+
+    [Fact]
+    public void ZoomMoves_AreValidated()
+    {
+        ShotPlan Plan(ZoomMove z) => ShotLibrary.Follow("hiker") with { CameraSetup = new CameraSetup { Zoom = z } };
+        Assert.Empty(ShotPlanJson.Validate(Plan(new ZoomMove { ToMm = 80, DurationS = 6 })));
+        Assert.Contains(ShotPlanJson.Validate(Plan(new ZoomMove { ToMm = 80, KeepSize = true })), e => e.Contains("exactly one"));
+        Assert.Contains(ShotPlanJson.Validate(Plan(new ZoomMove())), e => e.Contains("exactly one"));
+        Assert.Contains(ShotPlanJson.Validate(Plan(new ZoomMove { ToSubjectHeight = 1.5 })), e => e.Contains("subject heights"));
+        Assert.Contains(ShotPlanJson.Validate(Plan(new ZoomMove { ToMm = 80, DurationS = 0 })), e => e.Contains("durationS"));
+        // JSON round trip
+        var json = ShotPlanJson.Serialize(Plan(new ZoomMove { FromMm = 24, ToMm = 80, StartS = 2, DurationS = 6, Ease = ZoomEase.Linear }));
+        var back = ShotPlanJson.Deserialize(json).CameraSetup!.Zoom!;
+        Assert.Equal(80, back.ToMm);
+        Assert.Equal(ZoomEase.Linear, back.Ease);
+    }
+}

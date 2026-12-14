@@ -93,7 +93,7 @@ internal static class Hud
         {
             var pip = app.PipTexture.Texture;
             var tex = (Width: 480, Height: 270); // logical size; the texture itself is rendered at the physical size
-            Raylib.DrawRectangle(rx - 4, ry - 4, tex.Width + 8, tex.Height + 80, Panel);
+            Raylib.DrawRectangle(rx - 4, ry - 4, tex.Width + 8, tex.Height + 98, Panel);
             Raylib.DrawTexturePro(pip, new Rectangle(0, 0, pip.Width, -pip.Height), new Rectangle(rx, ry, tex.Width, tex.Height), Vector2.Zero, 0, Color.White);
             if (app.RecordingTarget is string rec)
             {
@@ -112,7 +112,7 @@ internal static class Hud
             var cs = host.World.Camera.Status;
             string res = cs.Resolution.StartsWith("3840") ? "4K" : cs.Resolution.StartsWith("1920") ? "HD" : cs.Resolution;
             string focus = cs.FocusDistanceM > 999 ? "inf" : $"{cs.FocusDistanceM:0.0} m";
-            T($"CAM {res}{cs.FrameRate:0}p {cs.Profile.ToString().ToLowerInvariant()}  f/{cs.Aperture:0.0}  1/{1 / cs.ShutterS:0}  ISO {cs.Iso:0}  ND{cs.Nd:0}  {cs.FocalLengthMm:0} mm  focus {focus}  {cs.ExposureErrorEv:+0.0;-0.0} EV{(cs.Recording ? "  REC" : "")}",
+            T($"CAM {res}{cs.FrameRate:0}p {cs.Profile.ToString().ToLowerInvariant()}  f/{cs.Aperture:0.0}  1/{1 / cs.ShutterS:0}  ISO {cs.Iso:0}  ND{cs.Nd:0}  {cs.FocalLengthMm:0} mm {cs.ZoomRatio:0.0}x  focus {focus}  {cs.ExposureErrorEv:+0.0;-0.0} EV{(cs.Recording ? "  REC" : "")}",
                 rx, ry + tex.Height + 40, 14, System.Math.Abs(cs.ExposureErrorEv) > 0.7 ? Warn : cs.Recording ? Text : Dim);
             var cmp = host.Compliance;
             string director = laptop0.CameraOp?.Setup is null ? "director: no camera setup in this plan (F4: director's look)"
@@ -121,7 +121,11 @@ internal static class Hud
                   (laptop0.CameraOp.DesiredHeight is double dh ? $"/{dh * 100:0}%" : "") +
                   $"  focus blur {cmp.BlurPx:0.0} px  smear {cmp.MotionBlurPx:0.0} px";
             T(director, rx, ry + tex.Height + 58, 14, laptop0.CameraOp?.Setup is null ? Dim : cmp.FramingError < 0.15 && cmp.BlurPx <= 2 ? Good : Warn);
-            ry += tex.Height + 86;
+            // who has the zoom: the operator (Z/X), or the AI and what it is doing with it
+            string zoom = laptop0.OperatorHoldsZoom ? "zoom: OPERATOR  (Z/X in/out, Shift+Z gives it back to the AI)"
+                : laptop0.CameraOp?.ZoomState is string zs ? $"zoom: AI, {zs}  (Z/X to take it)" : "zoom: free  (Z/X to zoom)";
+            T(zoom, rx, ry + tex.Height + 76, 14, laptop0.OperatorHoldsZoom ? Warn : Dim);
+            ry += tex.Height + 104;
         }
         Raylib.DrawRectangle(rx - 4, ry, 488, 184, Panel);
         T("LAPTOP / AI", rx + 6, ry + 8, 18, Dim);
@@ -237,6 +241,7 @@ internal static class Hud
             "  F3 WRITTEN BRIEF: the map opens with a request box; describe the shots in words, a local model draws the route",
             "  F4 director's look (camera suite)   F5 follow car   F6 orbit hiker   F7 dolly   F8 reveal   F9 brief example   F10 stop shot",
             "  F11 (or the button) clear warnings and resume the paused shot",
+            "  Z / X (hold) zoom in / out: the operator takes the zoom from the AI     Shift+Z gives the zoom back to the AI",
             "MAP PLANNER     Tab or M: full-screen map, waypoints and targets to record, FLY MISSION.  Esc: boot menu",
             "FAULTS (Ctrl+)  1 laptop link  2 RC link  3 GNSS  4 gust  5 battery 20%  6 motor damage",
             "                7 AI asks 200 m  8 AI target outside fence  9 mag disturbance  B hide subject  0 clear all",

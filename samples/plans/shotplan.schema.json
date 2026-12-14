@@ -410,6 +410,11 @@
               "minimum": 5,
               "maximum": 2000
             },
+            "zoomTimeS": {
+              "type": "number",
+              "description": "time to reach focalLengthMm at an even speed (a smooth zoom); omit = as fast as the motor goes",
+              "minimum": 0
+            },
             "profile": {
               "enum": [
                 "standard",
@@ -449,6 +454,21 @@
               "type": "boolean",
               "description": "keep the subject on the side opposite to its motion"
             }
+          }
+        },
+        "zoom": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "a zoom that changes during the segment or leg (consecutive legs with the same cameraSetup count as one), played by the vision model: exactly one of toMm (focal-length move), toSubjectHeight (size move) or keepSize (dolly zoom: the subject keeps the size it has when the move starts)",
+          "properties": {
+            "fromMm": { "type": "number", "minimum": 5, "maximum": 2000, "description": "start focal length; omit = the zoom when the move starts" },
+            "toMm": { "type": "number", "minimum": 5, "maximum": 2000 },
+            "fromSubjectHeight": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "start size; omit = the subject's size when the move starts" },
+            "toSubjectHeight": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+            "keepSize": { "type": "boolean" },
+            "startS": { "type": "number", "minimum": 0, "description": "seconds after the segment (Dolly/Reveal: their move; routes: the leg, or the arrival when the waypoint hovers) starts" },
+            "durationS": { "type": "number", "exclusiveMinimum": 0, "description": "omit = the whole segment or leg (8 s when the segment has no end)" },
+            "ease": { "enum": ["smooth", "linear"], "description": "smooth (default) starts and ends gently" }
           }
         }
       }

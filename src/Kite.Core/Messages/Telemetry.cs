@@ -129,6 +129,8 @@ public sealed record Telemetry
 {
     /// <summary>What the camera is doing (settings actually in use, zoom, focus, recording); null without a camera.</summary>
     public Kite.Core.Camera.CameraStatus? Camera { get; init; }
+    /// <summary>The operator holds the zoom: the AI's zoom requests are ignored until the operator gives it back.</summary>
+    public bool OperatorZoom { get; init; }
 
     public double Time { get; init; }
     public FlightMode Mode { get; init; }

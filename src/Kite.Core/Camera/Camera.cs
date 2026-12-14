@@ -62,6 +62,17 @@ public sealed record CameraSettings
     public double? FocusDistanceM { get; init; }
     /// <summary>35 mm-equivalent focal length (zoom).</summary>
     public double? FocalLengthMm { get; init; }
+    /// <summary>
+    /// Time to reach <see cref="FocalLengthMm"/> (s): the zoom moves there at an even speed, a smooth move for the
+    /// footage (never faster than the motor). Null or 0 = as fast as the motor goes. A stream of targets, each with the
+    /// time to the next, gives a continuous zoom.
+    /// </summary>
+    public double? ZoomTimeS { get; init; }
+    /// <summary>
+    /// Operator only: true takes the zoom from the AI (its zoom requests are then ignored), false gives it back. An
+    /// operator message with a focal length takes the zoom too. Pilot &gt; failsafes &gt; operator &gt; AI.
+    /// </summary>
+    public bool? OperatorZoom { get; init; }
     public PictureProfile? Profile { get; init; }
     /// <summary>Start (true) or stop (false) recording.</summary>
     public bool? Record { get; init; }
@@ -88,13 +99,15 @@ public sealed record CameraSettings
         Focus = over.Focus ?? Focus,
         FocusDistanceM = over.FocusDistanceM ?? FocusDistanceM,
         FocalLengthMm = over.FocalLengthMm ?? FocalLengthMm,
+        ZoomTimeS = over.FocalLengthMm is not null ? over.ZoomTimeS : over.ZoomTimeS ?? ZoomTimeS,
+        OperatorZoom = over.OperatorZoom ?? OperatorZoom,
         Profile = over.Profile ?? Profile,
         Record = over.Record ?? Record,
     };
 
     /// <summary>True when every number is finite (link validation).</summary>
     public bool IsFinite =>
-        new[] { FrameRate, ShutterS, ShutterAngleDeg, Aperture, Iso, IsoMax, Nd, ExposureCompensationEv, WhiteBalanceK, FocusDistanceM, FocalLengthMm }
+        new[] { FrameRate, ShutterS, ShutterAngleDeg, Aperture, Iso, IsoMax, Nd, ExposureCompensationEv, WhiteBalanceK, FocusDistanceM, FocalLengthMm, ZoomTimeS }
             .All(v => v is null || double.IsFinite(v.Value));
 }
 

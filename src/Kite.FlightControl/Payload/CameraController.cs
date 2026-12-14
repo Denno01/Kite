@@ -114,6 +114,8 @@ public sealed class CameraController
             focal = c;
         }
 
+        double? zoomTime = r.ZoomTimeS is double zt ? System.Math.Clamp(zt, 0, 600) : null;
+
         PictureProfile? profile = r.Profile;
         if (profile == PictureProfile.Log && !_cam.LogProfile)
         {
@@ -125,7 +127,7 @@ public sealed class CameraController
         {
             Resolution = res, FrameRate = fps, Exposure = r.Exposure, ShutterS = shutter, Aperture = aperture, Iso = iso, IsoMax = isoMax,
             Nd = nd, ExposureCompensationEv = comp, WhiteBalanceK = wb, Focus = focus, FocusDistanceM = focusDist,
-            FocalLengthMm = focal, Profile = profile, Record = r.Record,
+            FocalLengthMm = focal, ZoomTimeS = focal is null ? null : zoomTime, Profile = profile, Record = r.Record,
         };
     }
 

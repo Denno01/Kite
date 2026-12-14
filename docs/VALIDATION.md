@@ -54,6 +54,7 @@ unexpected violation of these invariants.
 | FBW-04 | Hold position in steady wind up to 15 m/s with tilt margin; estimate the wind on board | S18 |
 | SHOT-02 | Subject lost by the tracker: keep following its last known direction, aim the camera there, reacquire it | S19, Monte Carlo |
 | CAM-02 | Director's look on a moving car (4K 50p log, 180-degree shutter, ND16, subject focus, right third, 30 % of the frame): framing RMS < 0.08, size within 25 % for > 80 % of the time, subject sharp > 95 %, exposure within 0.7 EV > 95 %, smear median < 10 px at 4K, shutter 1/100 | S58 |
+| CAM-03 | Zoom moves played on the shot's clock: a dolly zoom keeps the subject within 20 % of its starting size for > 85 % of the move while the zoom opens > 2.5x; a timed push-in follows its smooth curve within 6 % RMS and ends within 5 % of its focal length; after the operator gives the zoom back the subject returns to its requested size (within 25 % for > 80 % of the time) | S59 |
 | CAM-01 | Stabilised footage: camera shake < 0.2 deg RMS from the gimbal, < 0.15 deg after EIS, level horizon, in 8 m/s gusty wind | S09, Monte Carlo |
 | ENV-01 | Never above 120 m AGL whatever the AI asks (EASA UAS.OPEN.010) | S10 |
 | ENV-02 | Stay inside the operating area | S11 |
@@ -65,6 +66,7 @@ unexpected violation of these invariants.
 | AUT-01 | The pilot can take over at any time with the sticks | S20 |
 | AUT-02 | The pilot's switch gates AI authority; the AI cannot arm, take off, start a shot or terminate | S14, S21 |
 | AUT-04 | The operator can abort a landing they asked for before touchdown (holds; climbs back to 3 m when lower); a failsafe landing cannot be aborted by the operator (abort, hold) or the AI | S54 |
+| AUT-05 | The operator can take the zoom from the AI at any time and give it back: while the operator holds it the drone ignores the AI's zoom requests (verdict "zoom held by the operator") and reports the hold in the telemetry; the operator's zoom is kept within 3 % | S59 |
 | AUT-03 | The kill switch stops the motors immediately | S22 |
 | FS-01 | Laptop link loss: hold, then return home after 10 s | S30 |
 | FS-02 | RC link loss: return home (or land in place without position) | S31, S34 |

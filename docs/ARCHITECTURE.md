@@ -210,10 +210,12 @@ Four roles, each with one job:
    `cameraSetup` (settings and framing) for the plan, its segments and its legs.
 2. **The camera operator (laptop, live) is the vision model.** It keeps the picture as the director asked: the gimbal's
    frame offsets for the position, the zoom for the size, the subject's distance for the focus, and recording on and
-   off. It uses only detections and telemetry.
+   off. It also plays the director's zoom moves (push-ins, pull-outs, the dolly zoom) on the shot's clock
+   (`ShotExecutor.CameraClock*`). It uses only detections and telemetry.
 3. **The drone's camera controller** (`Kite.FlightControl.Payload.CameraController`, in the FBW):
    * accepts camera messages from the operator at any time, and from the AI only with AI authority;
    * clips them to the camera's capabilities (`CameraSpec`) and reports each change in the verdict;
+   * lets the operator take the zoom from the AI and give it back (operator > AI), and reports who holds it;
    * gives the gimbal controller the current zoom, so frame offsets stay right at any focal length.
 4. **The camera** does autofocus, auto exposure and drives its zoom and focus motors, and reports a `CameraStatus`.
    In the simulator this is `SimCamera`.
@@ -225,6 +227,12 @@ measures the result against the request:
 * focus blur, from focal length, aperture and focus distance;
 * exposure error;
 * smear of the subject during the exposure.
+
+The operator can zoom by hand at any time (in the sandbox: hold Z or X; Shift+Z gives the zoom back to the AI).
+
+Scenario S59 plays a dolly zoom (the hiker within 20 % of its size while the zoom opens about 4x), a 12-second push-in
+to 100 mm (0.5 % RMS off its curve) and an operator zoom during a follow (kept exactly; the size is back after the
+operator lets go).
 
 Scenario S58 holds a car on the right third at 4K 50p, shutter 180 degrees:
 * framing RMS about 0.04 of the half-frame;

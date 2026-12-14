@@ -654,6 +654,8 @@ internal sealed class SandboxApp : IDisposable
             if (P(KeyboardKey.F8)) StartPlan(ShotLibrary.Reveal("hiker", 25));
             if (P(KeyboardKey.F9)) StartPlan(ShotLibrary.ExampleFromBrief());
             if (P(KeyboardKey.F10)) { laptop.StopShot(); Banner("Operator: stop shot"); }
+            if (P(KeyboardKey.Z) && shift) { laptop.ReleaseZoom(); Banner("Operator: zoom given back to the AI (director and camera operator)"); }
+            else if ((P(KeyboardKey.Z) || P(KeyboardKey.X)) && !laptop.OperatorHoldsZoom) Banner("Operator: zoom taken from the AI (Shift+Z gives it back)");
             if (P(KeyboardKey.F11)) ClearWarningsAndResume();
         }
         else
@@ -672,6 +674,10 @@ internal sealed class SandboxApp : IDisposable
             if (P(KeyboardKey.Nine)) { f.MagDisturbance = f.MagDisturbance == Vec3.Zero ? new Vec3(0.2, 0.1, 0) : Vec3.Zero; Banner("FAULT magnetometer disturbance"); }
             if (P(KeyboardKey.Zero)) { f.Clear(); laptop.LinkCut = false; pilot.LinkCut = false; Banner("All faults cleared"); }
         }
+
+        // ---- operator zoom: hold Z (in) or X (out); released (or Ctrl/Shift held) = stop where it is ------------------
+        int zoomDir = ctrl || shift ? 0 : Raylib.IsKeyDown(KeyboardKey.Z) ? 1 : Raylib.IsKeyDown(KeyboardKey.X) ? -1 : 0;
+        if (zoomDir != _host.Laptop.OperatorZoomDirection) _host.Laptop.OperatorZoom(zoomDir);
 
         // ---- sticks (Mode 2): keyboard with spring return, gamepad when connected --------------------------------
         double rate = 2.5 * dt;

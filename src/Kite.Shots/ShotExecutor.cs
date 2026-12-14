@@ -40,6 +40,8 @@ public sealed class ShotExecutor
     /// <summary>Route waypoints given up because the drone could not reach them (stopped short, held by its envelope).</summary>
     public int UnreachableWaypoints { get; private set; }
     private double _pathS, _pathV, _pathT = double.NaN;
+    private double _legStart = double.NaN;
+    private int _legWp = -1, _legSeg = -1, _runFirst, _runLast;
 
     public ShotExecutor(ShotPlan plan, OperationalLimits limits, CameraSpec camera)
     {
@@ -98,6 +100,21 @@ public sealed class ShotExecutor
         }
     }
 
+    /// <summary>
+    /// The clock of the camera setup in force, for zoom moves: when the segment began (Dolly and Reveal: when their move
+    /// began; route legs: when the leg began, or when the drone arrived if the waypoint has a hover). NaN before it began.
+    /// </summary>
+    public double CameraClockStart { get; private set; } = double.NaN;
+    /// <summary>Expected length of that clock's window (s): the segment's duration or the leg's estimate; NaN if unknown.</summary>
+    public double CameraWindowS { get; private set; } = double.NaN;
+    /// <summary>
+    /// How far through the segment or leg the shot is (0..1); route legs count distance flown (or the hover, like a
+    /// pan). NaN when unknown (a segment without an end).
+    /// </summary>
+    public double CameraProgress { get; private set; } = double.NaN;
+    /// <summary>Changes every time the camera clock restarts (new segment, new route leg): moves start again.</summary>
+    public int CameraClockId { get; private set; }
+
     /// <summary>Route segments: compass direction (deg, 0..360) the camera is asked to point, if any.</summary>
     public double? CameraBearingDeg { get; private set; }
     /// <summary>Route segments: true while hovering at the current waypoint.</summary>
@@ -130,6 +147,8 @@ public sealed class ShotExecutor
         double paused = System.Math.Max(0, time - _pausedAt);
         _segStart += paused;
         if (!double.IsNaN(_moveStart)) _moveStart += paused;
+        if (!double.IsNaN(_legStart)) _legStart += paused;
+        if (!double.IsNaN(_wpArrivedAt)) _wpArrivedAt += paused;
         _pausedAt = double.NaN;
         _lostHold = null;
         Status = "resumed";
@@ -177,6 +196,65 @@ public sealed class ShotExecutor
         }
         position = _fPos;
         return _fVel;
+    }
+
+    private void UpdateCameraClock(double time, ShotSegment seg)
+    {
+        var p = seg.Parameters;
+        if (seg.Preset == ShotPreset.Route && seg.Waypoints is { Length: > 0 } wps && _path is { } path && _wp < wps.Length)
+        {
+            // consecutive legs with the same camera setup (the legs of one "along the road" step, a route whose zoom is
+            // set on the segment) share one clock: a move spans them all. A hover ends the run.
+            bool Shares(int a, int b)
+            {
+                for (int k = a; k < b; k++)
+                    if (wps[k].HoldS > 0 || !Equals(wps[k].CameraSetup, wps[k + 1].CameraSetup)) return false;
+                return true;
+            }
+            if (_legSeg != SegmentIndex || _legWp != _wp)
+            {
+                bool continues = _legSeg == SegmentIndex && _legWp >= 0 && _wp > _legWp && Shares(_legWp, _wp);
+                if (!continues)
+                {
+                    _legStart = time;
+                    _runFirst = _wp;
+                    CameraClockId++;
+                }
+                _legSeg = SegmentIndex;
+                _legWp = _wp;
+                _runLast = _wp;
+                while (_runLast + 1 < wps.Length && Shares(_runLast, _runLast + 1)) _runLast++;
+            }
+            var w = wps[_wp];
+            if (_runFirst == _runLast && w.HoldS > 0)
+            {
+                // a single waypoint with a hover: the move plays during the hover, like a pan
+                CameraClockStart = _wpArrivedAt;
+                CameraWindowS = w.HoldS;
+                CameraProgress = double.IsNaN(_wpArrivedAt) ? 0 : MathUtil.Clamp01((time - _wpArrivedAt) / w.HoldS);
+            }
+            else
+            {
+                double from = _runFirst == 0 ? 0 : path.LegEnd[_runFirst - 1], to = path.LegEnd[_runLast], window = 0;
+                for (int k = _runFirst; k <= _runLast; k++)
+                    window += (path.LegEnd[k] - (k == 0 ? 0 : path.LegEnd[k - 1])) / System.Math.Max(0.5, wps[k].SpeedMps);
+                CameraClockStart = _legStart;
+                CameraWindowS = window;
+                CameraProgress = to - from < 1 ? 1 : MathUtil.Clamp01((_pathS - from) / (to - from));
+            }
+            return;
+        }
+        if (_legSeg != SegmentIndex)
+        {
+            _legSeg = SegmentIndex;
+            _legWp = -1;
+            CameraClockId++;
+        }
+        CameraClockStart = seg.Preset is ShotPreset.Dolly or ShotPreset.Reveal ? _moveStart : _segStart;
+        CameraWindowS = seg.DurationS > 0 ? seg.DurationS
+            : seg.Preset == ShotPreset.Dolly ? System.Math.Abs(p.DollyEndDistanceM - p.DollyStartDistanceM) / System.Math.Max(0.1, p.DollySpeedMps)
+            : seg.Preset == ShotPreset.Reveal ? 25 : double.NaN;
+        CameraProgress = double.IsNaN(CameraClockStart) ? 0 : double.IsNaN(CameraWindowS) ? double.NaN : MathUtil.Clamp01((time - CameraClockStart) / CameraWindowS);
     }
 
     private void StartMoveWhenInPosition(double time, double tSeg, Vec3 drone, Vec3 start)
@@ -472,6 +550,8 @@ public sealed class ShotExecutor
                 Status = "holding";
                 break;
         }
+
+        UpdateCameraClock(time, seg);
 
         if (seg.TransitionS > 0 && tSeg < seg.TransitionS && SegmentIndex > 0 && seg.Preset is not (ShotPreset.Dolly or ShotPreset.Reveal or ShotPreset.Route))
         {
