@@ -107,7 +107,7 @@ PC (LM Studio or Ollama, or a bundled llama.cpp server) draws the route step by 
 you like, confirm what only the operator can decide, and fly. `kite-brief` does the same from the command line, and can fly the plan headless:
 
 ```powershell
-dotnet run --project src/Kite.BriefCli -- plan --env default --model google/gemma-4-e4b --assume-briefed --fly `
+dotnet run --project src/Kite.BriefCli -- plan --env default --model google/gemma-4-26b-a4b-qat --assume-briefed --fly `
     --text "Gira attorno al boschetto a 40 metri, poi segui l'auto rossa da destra per 30 secondi"
 ```
 
