@@ -68,6 +68,7 @@ unexpected violation of these invariants.
 | AUT-04 | The operator can abort a landing they asked for before touchdown (holds; climbs back to 3 m when lower); a failsafe landing cannot be aborted by the operator (abort, hold) or the AI | S54 |
 | AUT-05 | The operator can take the zoom from the AI at any time and give it back: while the operator holds it the drone ignores the AI's zoom requests (verdict "zoom held by the operator") and reports the hold in the telemetry; the operator's zoom is kept within 3 % | S59 |
 | AUT-03 | The kill switch stops the motors immediately | S22 |
+| AUT-06 | The operator's emergency kill (dashboard, over the radio link) stops the motors within 0.15 s (thrust < 3 N after 0.2 s); a termination from the AI is refused and the motors keep running | S61 |
 | FS-01 | Laptop link loss: hold, then return home after 10 s | S30 |
 | FS-02 | RC link loss: return home (or land in place without position) | S31, S34 |
 | FS-03 | Battery low: return home; critical: land in place | S32 |
@@ -78,6 +79,7 @@ unexpected violation of these invariants.
 | FBW-05 | Vertical air and shear: altitude within 1.5 m in a 3 m/s updraft and downdraft, within 2.5 m through 4 m/s thermal cores; position within 5 m climbing through a shear layer (+8 m/s, 120 deg turn); landing through a 3 m/s updraft | S52 |
 | MIS-01 | Fly a waypoint route planned on the map, keep each leg's record target in frame (> 85 %), stay clear of the no-fly zones in the drone's memory, then return home | S50 |
 | MIS-03 | Fly-by waypoints: corners are flown on curves without stopping (> 6.5 m/s through a 90° turn at 9 m/s in a 5 m/s gusty wind), within 3 m of the planned path; a curve that would pass a mast is tightened and keeps > 3 m from it | S53 |
+| MIS-04 | A route leg that films a moving subject finds it: the operator designates it when the route turns to it, and the camera sweeps like a radar when the tracker does not see it. With the subject beyond the tracker's range at the turn, it is found within 20 s; hidden for 12 s, it is found again by the sweep within 16 s; in frame > 75 % of the legs | S60 |
 | MIS-02 | Independent camera: the nose follows the route (< 12°) while the gimbal holds a compass direction (< 10°); a 360° pan while hovering is tracked (RMS < 12°) | S51 |
 | FS-08 | Land in wind beyond the drone's capability (20 m/s, 5 m/s gusts) at a controlled sink rate (< 2.4 m/s), never stalling; operator forced landing that only the pilot can cancel | S38, S39 |
 | FS-09 | Return home climbs only as the cone above home requires: no climb 5 m from the pad at 8 m, a climb to 30 m from 150 m away | S55 |

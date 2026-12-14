@@ -11,8 +11,9 @@
   "maxTokens": 2500,
   "timeoutS": 180,
   "stream": true,
+  "reasoningEffort": "none",   // thinking models (gemma-4 12B): none = answer straight away; low/medium/high, or "" for the server default
   "schemaMode": "jsonSchema"   // jsonSchema (answer constrained to the intent schema), jsonObject, or none
 
   // Self-contained install: the program starts a bundled llama.cpp server itself (paths relative to the program).
-  // "server": { "executable": "llama/llama-server.exe", "modelPath": "models/model.gguf", "gpuLayers": 99, "contextSize": 8192 }
+  // "server": { "executable": "llama/llama-server.exe", "modelPath": "models/model.gguf", "gpuLayers": -1, "contextSize": 8192 }
 }

@@ -13,6 +13,12 @@ namespace Kite.Shots;
 public sealed class ShotExecutor
 {
     private const double SubjectLostAfterS = 2.0;
+    /// <summary>Route legs filming a subject: seconds the camera keeps looking where the lost subject should be before
+    /// it starts the radar sweep.</summary>
+    public const double RadarAfterS = 3.0;
+    /// <summary>Radar sweep: pan rate (deg/s) and the two tilts it alternates between, one per turn (far, then near).</summary>
+    public const double RadarRateDegS = 25, RadarFarPitchDeg = -15, RadarNearPitchDeg = -35;
+    private double _radarStart = double.NaN, _radarBearing0, _radarDir = 1;
 
     private readonly ShotPlan _plan;
     private readonly OperationalLimits _limits;
@@ -63,6 +69,13 @@ public sealed class ShotExecutor
     public bool Searching { get; private set; }
     /// <summary>True after the search time ran out: holding and waiting for the subject to be detected again.</summary>
     public bool WaitingForSubject { get; private set; }
+    /// <summary>Route legs: true while the camera sweeps round like a radar looking for the subject to film.</summary>
+    public bool RadarSearch { get; private set; }
+    /// <summary>
+    /// The radar sweeps only when the subject should be closer than this (m): farther away the tracker could not see it
+    /// anyway, so the camera keeps looking where it should be. The laptop sets it from its tracker's range.
+    /// </summary>
+    public double RadarMaxRangeM { get; set; } = 200;
     public bool IsPaused => !double.IsNaN(_pausedAt);
 
     /// <summary>Route segments: the path being flown (straight legs and curves), once the segment has started.</summary>
@@ -128,6 +141,7 @@ public sealed class ShotExecutor
         _fTime = double.NaN;
         _subject = _subjectVel = null;
         _lastSeen = double.NegativeInfinity;
+        _radarStart = double.NaN;
     }
 
     /// <summary>
@@ -499,7 +513,39 @@ public sealed class ShotExecutor
                 var look = ActiveTarget;
                 Vec3? aim = null;
                 double camBearing = course, camPitch = -15 * MathUtil.Deg2Rad;
-                if (look is { SubjectId: not null } && _subject is Vec3 sp) { aim = sp + new Vec3(0, 0, -1); subjectForEnvelope = sp; }
+                bool radar = false;
+                if (look is { SubjectId: not null })
+                {
+                    if (_subject is Vec3 sp && (time - _lastSeen <= SubjectLostAfterS + RadarAfterS || (sp - drone).Length > RadarMaxRangeM))
+                    {
+                        aim = sp + new Vec3(0, 0, -1);
+                        subjectForEnvelope = sp;
+                    }
+                    else
+                    {
+                        // Not seen for a while (or never): sweep the camera round like a radar until the tracker finds
+                        // it. Start where it should be, turn the way it was going, one turn far, the next one near.
+                        radar = true;
+                        if (double.IsNaN(_radarStart))
+                        {
+                            _radarStart = time;
+                            _radarBearing0 = _subject is Vec3 est && (est - drone).HorizontalLength > 2
+                                ? System.Math.Atan2(est.Y - drone.Y, est.X - drone.X)
+                                : (CameraBearingDeg ?? course * MathUtil.Rad2Deg) * MathUtil.Deg2Rad;
+                            _radarDir = 1;
+                            if (_subject is Vec3 e2 && _subjectVel is Vec3 v && v.HorizontalLength > 0.3)
+                            {
+                                var rel = e2 - drone;
+                                double cross = rel.X * v.Y - rel.Y * v.X;     // > 0: moving clockwise as seen from the drone
+                                if (System.Math.Abs(cross) > 1e-3) _radarDir = System.Math.Sign(cross);
+                            }
+                        }
+                        double swept = RadarRateDegS * (time - _radarStart);
+                        double b = _radarBearing0 + _radarDir * swept * MathUtil.Deg2Rad;
+                        double pitch = ((int)(swept / 360) % 2 == 0 ? RadarFarPitchDeg : RadarNearPitchDeg) * MathUtil.Deg2Rad;
+                        aim = drone + new Vec3(System.Math.Cos(pitch) * System.Math.Cos(b), System.Math.Cos(pitch) * System.Math.Sin(b), -System.Math.Sin(pitch)) * 400;
+                    }
+                }
                 else if (look is { SubjectId: null }) aim = new Vec3(look.North, look.East, -look.HeightM);
                 else if (w.Camera is CameraAim cam)
                 {
@@ -536,8 +582,11 @@ public sealed class ShotExecutor
                 }
                 NoseBearingDeg = MathUtil.Wrap2Pi(nose) * MathUtil.Rad2Deg;
 
+                if (!radar) _radarStart = double.NaN;
+                RadarSearch = radar;
                 bool holding = !double.IsNaN(_wpArrivedAt);
-                string what = look is not null ? $", filming {look.Name ?? look.Id}"
+                string what = radar ? $", looking for {look!.Name ?? look.Id} (radar sweep)"
+                    : look is not null ? $", filming {look.Name ?? look.Id}"
                     : w.Camera is not null ? $", camera {CameraBearingDeg:000}" + (w.Camera.SweepDeg != 0 ? $" (pan {w.Camera.SweepDeg:+0;-0})" : "") : "";
                 Status = _routeDone ? "route complete"
                     : holding ? $"WP {_wp + 1}/{wps.Length} reached, holding {System.Math.Max(0, w.HoldS - (time - _wpArrivedAt)):F0} s{what}"
@@ -551,6 +600,7 @@ public sealed class ShotExecutor
                 break;
         }
 
+        if (seg.Preset != ShotPreset.Route) RadarSearch = false;
         UpdateCameraClock(time, seg);
 
         if (seg.TransitionS > 0 && tSeg < seg.TransitionS && SegmentIndex > 0 && seg.Preset is not (ShotPreset.Dolly or ShotPreset.Reveal or ShotPreset.Route))

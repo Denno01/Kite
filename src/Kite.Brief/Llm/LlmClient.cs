@@ -51,8 +51,17 @@ public sealed record LlmConfig
     public double TimeoutS { get; init; } = 180;
     public bool Stream { get; init; } = true;
     public SchemaMode SchemaMode { get; init; } = SchemaMode.JsonSchema;
+    /// <summary>
+    /// How much a reasoning model may think before answering (OpenAI <c>reasoning_effort</c>: none, low, medium, high;
+    /// empty = the server's default). "none" by default: the software checks the plan, and a thinking model (gemma-4
+    /// 12B) can spend the whole token budget reasoning and send no answer. Servers that do not know it ignore it; one
+    /// that refuses it is asked again without it.
+    /// </summary>
+    public string? ReasoningEffort { get; init; } = "none";
     /// <summary>When set, the app starts this llama.cpp server itself and talks to it (a self-contained install).</summary>
     public LlamaServerConfig? Server { get; init; }
+    /// <summary>Folder of the settings file: the server's relative paths start there (not read from the file).</summary>
+    [JsonIgnore] public string? Directory { get; init; }
 
     public static readonly JsonSerializerOptions Json = new()
     {
@@ -68,7 +77,8 @@ public sealed record LlmConfig
     public static LlmConfig Load(string? path)
     {
         if (string.IsNullOrEmpty(path) || !File.Exists(path)) return new LlmConfig();
-        return JsonSerializer.Deserialize<LlmConfig>(File.ReadAllText(path), Json) ?? new LlmConfig();
+        var cfg = JsonSerializer.Deserialize<LlmConfig>(File.ReadAllText(path), Json) ?? new LlmConfig();
+        return cfg with { Directory = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path)) };
     }
 }
 
@@ -108,6 +118,7 @@ public sealed class OpenAiCompatibleClient : ILlmClient, IDisposable
             ["stream"] = stream,
         };
         if (!string.IsNullOrEmpty(_cfg.Model)) body["model"] = _cfg.Model;
+        if (!string.IsNullOrWhiteSpace(_cfg.ReasoningEffort) && !_noReasoningField) body["reasoning_effort"] = _cfg.ReasoningEffort.Trim().ToLowerInvariant();
         if (jsonSchema is not null)
         {
             if (_cfg.SchemaMode == SchemaMode.JsonSchema)
@@ -122,28 +133,56 @@ public sealed class OpenAiCompatibleClient : ILlmClient, IDisposable
         return body;
     }
 
+    /// <summary>Set once the server refused <c>reasoning_effort</c>: it is not sent again.</summary>
+    private bool _noReasoningField;
+
     public async Task<LlmReply> CompleteAsync(IReadOnlyList<ChatMessage> messages, JsonNode? jsonSchema, Action<int>? onProgress = null, CancellationToken cancel = default)
     {
+        try { return await CompleteOnceAsync(messages, jsonSchema, onProgress, cancel); }
+        // the bundled llama.cpp server now and then sent nothing at all (3 of 21 cases in one run, none on the rerun):
+        // asked once more before it counts as the model's answer
+        catch (LlmException e) when (e.Message == EmptyServerAnswer && !cancel.IsCancellationRequested)
+        {
+            return await CompleteOnceAsync(messages, jsonSchema, onProgress, cancel);
+        }
+    }
+
+    private const string EmptyServerAnswer = "the model server sent an empty answer";
+
+    private async Task<LlmReply> CompleteOnceAsync(IReadOnlyList<ChatMessage> messages, JsonNode? jsonSchema, Action<int>? onProgress, CancellationToken cancel)
+    {
         bool stream = _cfg.Stream && onProgress is not null;
-        var body = BuildRequest(messages, jsonSchema, stream);
         var sw = Stopwatch.StartNew();
-        using var req = new HttpRequestMessage(HttpMethod.Post, "v1/chat/completions")
+        HttpResponseMessage resp;
+        while (true)
         {
-            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
-        };
-        using var resp = await _http.SendAsync(req, stream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, cancel);
-        if (!resp.IsSuccessStatusCode)
-        {
+            var body = BuildRequest(messages, jsonSchema, stream);
+            using var req = new HttpRequestMessage(HttpMethod.Post, "v1/chat/completions")
+            {
+                Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
+            };
+            resp = await _http.SendAsync(req, stream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, cancel);
+            if (resp.IsSuccessStatusCode) break;
             string err = await resp.Content.ReadAsStringAsync(cancel);
+            resp.Dispose();
+            if ((int)resp.StatusCode == 400 && body.ContainsKey("reasoning_effort") && err.Contains("reason", StringComparison.OrdinalIgnoreCase))
+            {
+                _noReasoningField = true;   // a server that does not take it: ask again without
+                continue;
+            }
             throw new LlmException($"the model server answered {(int)resp.StatusCode}: {Trim(err, 400)}");
         }
+        using var _ = resp;
 
         if (!stream)
         {
             var doc = JsonNode.Parse(await resp.Content.ReadAsStringAsync(cancel));
-            string content = doc?["choices"]?[0]?["message"]?["content"]?.GetValue<string>() ?? throw new LlmException("the model server sent no answer");
+            var msg = doc?["choices"]?[0]?["message"];
+            string? content = Str(msg?["content"]);
             var usage = doc?["usage"];
             bool cut = Str(doc?["choices"]?[0]?["finish_reason"]) == "length";
+            int thoughtChars = (Str(msg?["reasoning_content"]) ?? Str(msg?["reasoning"]) ?? "").Length;
+            if (string.IsNullOrEmpty(content)) throw new LlmException(EmptyAnswer(thoughtChars, cut));
             return new LlmReply(content, sw.Elapsed, doc?["model"]?.GetValue<string>(), Int(usage?["prompt_tokens"]), Int(usage?["completion_tokens"]), cut);
         }
 
@@ -152,6 +191,7 @@ public sealed class OpenAiCompatibleClient : ILlmClient, IDisposable
         string? model = null;
         int? promptTokens = null, completionTokens = null;
         bool truncated = false;
+        int thought = 0;
         await using var s = await resp.Content.ReadAsStreamAsync(cancel);
         using var reader = new StreamReader(s, Encoding.UTF8);
         while (await reader.ReadLineAsync(cancel) is string line)
@@ -168,6 +208,7 @@ public sealed class OpenAiCompatibleClient : ILlmClient, IDisposable
                 onProgress?.Invoke(sb.Length);
                 OnContent?.Invoke(sb.ToString());
             }
+            if ((Str(chunk?["choices"]?[0]?["delta"]?["reasoning_content"]) ?? Str(chunk?["choices"]?[0]?["delta"]?["reasoning"])) is string r) thought += r.Length;
             if (Str(chunk?["choices"]?[0]?["finish_reason"]) == "length") truncated = true;
             if (chunk?["usage"] is JsonNode u && u.GetValueKind() == JsonValueKind.Object)
             {
@@ -175,7 +216,7 @@ public sealed class OpenAiCompatibleClient : ILlmClient, IDisposable
                 completionTokens = Int(u["completion_tokens"]) ?? completionTokens;
             }
         }
-        if (sb.Length == 0) throw new LlmException("the model server sent an empty answer");
+        if (sb.Length == 0) throw new LlmException(EmptyAnswer(thought, truncated));
         return new LlmReply(sb.ToString(), sw.Elapsed, model, promptTokens, completionTokens, truncated);
     }
 
@@ -207,6 +248,11 @@ public sealed class OpenAiCompatibleClient : ILlmClient, IDisposable
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException) { return null; }
     }
+
+    private string EmptyAnswer(int thought, bool cut) =>
+        thought > 0 && cut
+            ? $"the model spent its whole budget ({_cfg.MaxTokens} tokens) thinking and wrote no answer: set \"reasoningEffort\": \"none\" in kite-llm.json, or raise maxTokens"
+            : thought > 0 ? "the model only thought and wrote no answer" : EmptyServerAnswer;
 
     private static int? Int(JsonNode? n) => n is not null && n.GetValueKind() == JsonValueKind.Number ? n.GetValue<int>() : null;
     private static string? Str(JsonNode? n) => n is not null && n.GetValueKind() == JsonValueKind.String ? n.GetValue<string>() : null;

@@ -417,6 +417,14 @@ internal sealed class SandboxApp : IDisposable
 
     internal void ForceLandPublic() => ForceLand();
 
+    /// <summary>Operator emergency kill (dashboard button held 1 s): motors off, the drone falls.</summary>
+    internal void Kill()
+    {
+        _launchPlan = null; _launchTakeoffOnly = false;
+        _host.Laptop.Kill();
+        Banner("Operator: EMERGENCY KILL - motors stopped");
+    }
+
     private void RunScreenshot()
     {
         _cam = Enum.TryParse<CamMode>(_opt.ScreenshotCamera, true, out var c) ? c : CamMode.Chase;

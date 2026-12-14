@@ -251,6 +251,40 @@ public static class ScenarioLibrary
         Category = OperatingCategory.Specific,
     };
 
+    /// <summary>S60: when the plan starts (s). Chosen so that the jogger is beyond the tracker's range at the turn.</summary>
+    private const double JoggerAfterTowerStartS = 232;
+
+    /// <summary>
+    /// S60: the plan gemma-4 12B wrote for "fai un giro attorno alla torre generali, poi fai un pattern zig zag che copre
+    /// tutto il parco ad ovest della torre, riprendendo il jogger nel frattempo" (logs of 2026-12-14), as compiled.
+    /// </summary>
+    private static ShotPlan TowerThenJoggerPlan()
+    {
+        (double N, double E, double H)[] lap =
+        [
+            (66, 45.3, 43), (89.6, 25.1, 43), (120.1, 19.4, 43), (149.4, 29.7, 43), (169.6, 53.3, 43), (175.3, 83.8, 40), (165, 113.1, 40),
+            (141.4, 133.3, 40), (110.9, 139, 40), (81.6, 128.7, 40), (61.4, 105.1, 43), (55.7, 74.6, 43), (66, 45.3, 43),
+        ];
+        (double N, double E, double H, double V)[] zigzag = [(176, -77, 43, 8), (100, -127, 40, 7), (250, -132, 40, 7), (150, -180, 40, 7), (50, -220, 40, 7)];
+        var wps = lap.Select(p => new Waypoint { North = p.N, East = p.E, HeightM = p.H, SpeedMps = 5, LookAt = "torre-generali" })
+            .Concat(zigzag.Select(p => new Waypoint { North = p.N, East = p.E, HeightM = p.H, SpeedMps = p.V, LookAt = "hiker" }))
+            .ToArray();
+        wps[^1] = wps[^1] with { HoldS = 10 };
+        return new ShotPlan
+        {
+            Name = "Torre Generali lap, then the jogger",
+            SubjectId = "hiker",
+            Targets =
+            [
+                new RecordTarget { Id = "torre-generali", Name = "Torre Generali", North = 115.5, East = 79.2, HeightM = 141.6 },
+                new RecordTarget { Id = "hiker", Name = "jogger", SubjectId = "hiker", Briefed = true },
+            ],
+            EndAction = PlanEndAction.ReturnHome,
+            IndependentCamera = true,
+            Segments = [new ShotSegment { Preset = ShotPreset.Route, TransitionS = 0, Description = "orbit Torre Generali, zigzag over the park", Waypoints = wps }],
+        };
+    }
+
     private static ShotPlan CityLifeTourPlan()
     {
         var img = CityLifeScene.Image;
@@ -623,7 +657,7 @@ public static class ScenarioLibrary
                 s.At(22.5, "replay", h => h.Laptop.SendRaw(new ObjectiveMessage(new MessageHeader(MessageSource.Ai, 1, h.Time, 0.5), HoldAt(new Vec3(40, 0, -20)))));
                 s.At(23, "ai-arm", h => h.Laptop.SendCommand(CommandType.Disarm, 0, MessageSource.Ai));
                 s.At(23.5, "ai-terminate", h => h.Laptop.SendCommand(CommandType.Terminate, 0, MessageSource.Ai));
-                s.At(24, "operator-terminate", h => h.Laptop.SendCommand(CommandType.Terminate));
+                // (the operator's terminate is the dashboard's emergency kill and is accepted by default: S61, AUT-06)
                 s.At(24.5, "flood", h => { for (int i = 0; i < 200; i++) h.Laptop.SendObjective(HoldAt(new Vec3(30, 30, -12))); });
                 MaxProbe(s, "max deviation m", 19, 24.4, h => (h.World.Truth.Position - h.Rows0()).HorizontalLength);
             },
@@ -635,7 +669,7 @@ public static class ScenarioLibrary
                 VerdictSeen("zero TTL rejected", v => v.Reject == RejectReason.Expired),
                 VerdictSeen("replayed sequence rejected", v => v.Reject == RejectReason.OutOfSequence),
                 VerdictSeen("flood rate-limited", v => v.Reject == RejectReason.RateLimited),
-                new("AI and link cannot disarm or terminate", r => { int n = r.Recorder.Verdicts.Count(v => v.Reject == RejectReason.NotAuthorized); bool armed = r.Host.Fbw.Armed; return CheckResult.Of("3 commands refused, still flying", n >= 3 && armed, $"{n} refused, armed={armed}", ">= 3 refused, armed"); }),
+                new("AI cannot disarm or terminate", r => { int n = r.Recorder.Verdicts.Count(v => v.Reject == RejectReason.NotAuthorized); bool armed = r.Host.Fbw.Armed; return CheckResult.Of("2 commands refused, still flying", n >= 2 && armed, $"{n} refused, armed={armed}", ">= 2 refused, armed"); }),
                 MetricBelow("max deviation m", 1.5, "m"),
             ],
         });
@@ -722,6 +756,34 @@ public static class ScenarioLibrary
                 s.At(10.1, "thrust", h => s.Metrics["thrust 0.1 s after kill N"] = h.World.MotorThrustN.Sum());
             },
             Checks = [ModeWithin("terminated", "kill", 0.05, FlightMode.Terminated), MetricBelow("thrust 0.1 s after kill N", 3, "N")],
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S61", Title = "Operator emergency kill from the dashboard at 10 m; the AI cannot", Category = "Authority", Requirements = ["AUT-06"], DurationS = 25,
+            Description = "Hovering at 10 m. The AI sends a flight termination: refused. The operator holds the dashboard's KILL button: " +
+                          "the command goes over the radio link (three copies) and the motors stop.",
+            ExpectedViolations = [SafetyMonitor.Crash.Id],
+            Script = s =>
+            {
+                s.Preflight(10);
+                s.At(12, "ai kill", h => h.Laptop.SendCommand(CommandType.Terminate, source: MessageSource.Ai));
+                s.At(13, "ai kill result", h =>
+                {
+                    s.Metrics["AI kill refused"] = h.Laptop.Verdicts.Any(v => v.Source == MessageSource.Ai && v.Kind == VerdictKind.Rejected && v.Reject == RejectReason.NotAuthorized) ? 1 : 0;
+                    s.Metrics["armed after the AI's kill"] = h.Fbw.Armed ? 1 : 0;
+                });
+                s.At(15, "kill", h => h.Laptop.Kill());
+                s.At(15.2, "thrust", h => s.Metrics["thrust 0.2 s after the kill N"] = h.World.MotorThrustN.Sum());
+            },
+            Checks =
+            [
+                MetricAbove("AI kill refused", 0.5, ""),
+                MetricAbove("armed after the AI's kill", 0.5, ""),
+                // over the radio link: about 40 ms of latency
+                ModeWithin("terminated", "kill", 0.15, FlightMode.Terminated),
+                MetricBelow("thrust 0.2 s after the kill N", 3, "N"),
+            ],
         });
 
         // ===== failsafes ===========================================================================================
@@ -1443,6 +1505,63 @@ public static class ScenarioLibrary
                 LandedAndDisarmed(), NoCrash(),
             ],
             EndWhen = r => r.Host.Time > 40 && Settled(r),
+        });
+
+        list.Add(new Scenario
+        {
+            Id = "S60", Title = "CityLife: a lap of Torre Generali, then the jogger found again (designation, radar sweep)", Category = "Nominal", Requirements = ["MIS-04"], DurationS = JoggerAfterTowerStartS + 330,
+            Description = "The tester's plan from the written brief: a lap of Torre Generali, then a zigzag over the park filming the " +
+                          "jogger, who is also the plan's subject (designated at the start, long out of date when the route turns to " +
+                          "him). The plan starts when the jogger is beyond the tracker's 250 m at the turn: the operator designates him " +
+                          "again and the camera looks where he should be until he comes within range. Later trees hide him for 12 s while " +
+                          "he follows the curve of his path: the camera sweeps round like a radar until the tracker finds him again.",
+            Configure = c => c with { Scene = CityLifeScene.Create() },
+            Script = s =>
+            {
+                s.Preflight(40);
+                s.Shot(JoggerAfterTowerStartS, TowerThenJoggerPlan());
+                int all = 0, inFrame = 0;
+                double outSince = double.NaN, worst = 0, switchAt = double.NaN, foundAt = double.NaN, refoundAt = double.NaN;
+                const double hideFrom = 25, hideFor = 12;
+                s.Every(0.1, JoggerAfterTowerStartS, JoggerAfterTowerStartS + 240, "jogger", h =>
+                {
+                    if (h.Laptop.Shot is not { } sh || sh.ActiveSubjectId != "hiker" || h.Fbw.Mode != FlightMode.Shot) return;
+                    var jog = h.World.Subjects.First(x => x.Id == "hiker");
+                    if (double.IsNaN(switchAt))
+                    {
+                        switchAt = h.Time;
+                        s.Metrics["jogger distance at the turn m"] = (jog.Centre - h.World.CameraPosition).Length;
+                    }
+                    double since = h.Time - switchAt;
+                    h.World.Faults.TrackerOcclusion = since >= hideFrom && since < hideFrom + hideFor;   // trees
+                    if (sh.RadarSearch) s.Metrics["radar sweep used"] = 1;
+                    if (double.IsNaN(foundAt) && h.Laptop.Tracker.Detecting) { foundAt = h.Time; s.Metrics["jogger found after s"] = foundAt - switchAt; }
+                    if (since >= hideFrom + hideFor && double.IsNaN(refoundAt) && h.Laptop.Tracker.Detecting)
+                    {
+                        refoundAt = h.Time;
+                        s.Metrics["found again after the trees s"] = since - hideFrom - hideFor;
+                    }
+                    bool f = Frames.ProjectToImage(jog.Centre, h.World.CameraPosition, h.World.CameraAttitude, h.World.Camera.Current, out double x, out double y)
+                             && System.Math.Abs(x) <= 1 && System.Math.Abs(y) <= 1;
+                    all++;
+                    if (f) { inFrame++; outSince = double.NaN; }
+                    else { if (double.IsNaN(outSince)) outSince = h.Time; worst = System.Math.Max(worst, h.Time - outSince); }
+                    s.Metrics["jogger in frame %"] = 100.0 * inFrame / all;
+                    s.Metrics["jogger out of frame longest s"] = worst;
+                });
+            },
+            Checks =
+            [
+                // the case this scenario is about: the jogger too far for the tracker when the route turns to him
+                MetricAbove("jogger distance at the turn m", 250, "m"),
+                MetricBelow("jogger found after s", 20, "s"),
+                // hidden by trees: the radar sweep finds him within about a turn (360 deg at 25 deg/s = 14.4 s)
+                MetricAbove("radar sweep used", 0.5, ""),
+                MetricBelow("found again after the trees s", 16, "s"),
+                MetricAbove("jogger in frame %", 75, "%"),
+                LandedNearHome(3), NoCrash(),
+            ],
+            EndWhen = r => r.Host.Time > JoggerAfterTowerStartS + 60 && Settled(r),
         });
 
         // ===== pre-flight ============================================================================================

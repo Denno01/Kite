@@ -12,7 +12,8 @@ It complements the original design brief ("Drone per riprese cinematografiche as
 2. **Strict authority order: pilot > failsafes > operator > AI.** The pilot's RC link is a separate radio. A stick
    movement during any automatic mode hands control to the pilot. A 3-position switch on the transmitter
    (Manual / Hold / Shot) is the hardware enable for AI authority: outside "Shot" no AI objective is executed.
-   The kill switch is the only way to stop the motors in flight.
+   Only the pilot's kill switch and the operator's emergency kill on the dashboard (held 1 s, can be turned off with
+   `AllowOperatorTerminate`) stop the motors in flight. The AI never can.
 3. **Never trust the sender.** Objectives carry a sequence number and a short time-to-live. Stale, replayed,
    malformed, too-frequent or out-of-mode objectives are rejected. An objective that is not refreshed expires and the
    drone brakes to a hover.
@@ -120,6 +121,7 @@ stateDiagram-v2
   EmergencyLand --> Idle: landed (auto-disarm)
   Manual --> Terminated: kill switch
   Shot --> Terminated: kill switch
+  Shot --> Terminated: operator emergency kill
 ```
 
 ## 6. Failsafe matrix
@@ -144,6 +146,7 @@ stateDiagram-v2
 | Uninvolved person | `bystanders` in objectives | target and velocity kept max(30 m, height, 2 s x vmax) away | - |
 | Pilot low-speed switch | RC switch | ground speed capped (3 m/s default) in every mode | - |
 | Pilot kill switch | RC switch | motors off immediately | - |
+| Operator emergency kill | dashboard KILL held 1 s (`terminate`, sent 3 times) | motors off immediately; refused from the AI and when `AllowOperatorTerminate` is off | - |
 
 **Leaving and resuming a shot.** Whenever the drone leaves Shot mode on its own (failsafe, pilot, operator hold) the
 laptop pauses the plan: it stops streaming objectives and keeps tracking. The operator's `resumeShot` command
@@ -243,6 +246,20 @@ Scenario S58 holds a car on the right third at 4K 50p, shutter 180 degrees:
 The gimbal shapes its pan in world yaw, so the picture doesn't swing when the drone turns, and feeds forward the
 target's rate, so it holds a turning line of sight without lag.
 
+**Finding the subject on a route.** When a route turns to a moving subject, the operator designates it again, even one
+designated earlier: an old track points where the subject was minutes ago. The camera looks where the subject should be.
+If the tracker has not seen it for 5 s (2 s to call it lost, then 3 s of looking at the prediction), the camera sweeps
+round like a radar at 25°/s until the tracker finds it. The sweep starts at the predicted bearing, turns the way the
+subject was moving, and alternates its tilt each turn (-15° far, -35° near). The laptop shows "looking for ... (radar
+sweep)". The sweep runs only when the subject should be within 80 % of the tracker's range (200 m). Farther away the
+tracker could not see it anyway, so the camera keeps looking where it should be.
+
+Scenario S60 replays a tester's plan: a lap of Torre Generali, then a zigzag over the park filming the jogger. The plan
+starts when the jogger is 298 m away at the turn, beyond the tracker's 250 m. The camera looks where he should be and
+the tracker finds him 6 s after the turn. Later, trees hide him for 12 s while he follows the curve of his path. The
+radar sweep finds him 10.7 s after he is visible again. He is in frame for 82 % of the zigzag. Before the fix the camera
+looked where the jogger had been at the start of the plan, and he was in frame about 1 % of the time.
+
 **Hardware note.** The real camera has to expose these controls. Use MAVLink Camera Protocol v2 (a camera definition
 file with aperture, shutter, ISO, focus and zoom) or the vendor's SDK. Small fixed-lens gimbal cameras cannot set
 aperture or focus and often zoom only digitally: describe the camera with `CameraSpec` (see `CameraSpec.FixedLens`)
@@ -285,4 +302,5 @@ loop needs bounded jitter. Two options:
   jitter histograms in hardware-in-the-loop for hours before flying. Use workstation GC, not server GC, and consider
   NativeAOT.
 * **Flight termination** must not depend on the .NET process. Use a separate receiver channel to an independent
-  motor cut-off (and a parachute for Specific-category work).
+  motor cut-off (and a parachute for Specific-category work). The operator's emergency kill travels on the data link
+  and goes through the FBW: it is an extra way to stop, not the independent termination system.

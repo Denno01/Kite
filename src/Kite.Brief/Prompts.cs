@@ -7,7 +7,7 @@ namespace Kite.Brief;
 /// <summary>The instructions the planning model reads: its role, the rules, the actions it can use, the camera, and the map.</summary>
 public static class Prompts
 {
-    public const string Version = "brief-prompt-3";
+    public const string Version = "brief-prompt-4";
 
     public static string System(MapKnowledge map, CameraSpec camera)
     {
@@ -49,7 +49,8 @@ public static class Prompts
               orbit step with degrees 360, "due giri" / "two laps" is one orbit step with degrees 720. Never add a second
               orbit of the same place to change height or speed: use the fields below on the one step.
             - alongRoad: fly along a road or path ("road" id), optionally "from" and "to" places on it; heightM, speedMps,
-              lookAt.
+              lookAt. "Un giro del loop / sopra la strada" is ONE alongRoad of that road (a loop road ends where it
+              starts), never an orbit: orbit takes places and subjects, not roads. lookAt never takes a road id.
             - Heights and speeds that change along an orbit of a place or an alongRoad (each point of the lap or the run
               different): heightRangeM [low, high] (each point at a different height in that range), speedRangeMps
               [slow, fast] (likewise for speed), or toHeightM (climb or descend steadily from heightM to toHeightM, a
@@ -105,8 +106,9 @@ public static class Prompts
     }
 
     /// <summary>The message that sends problems back to the model for a corrected plan.</summary>
-    public static string Repair(IEnumerable<string> problems) =>
-        "The software found problems in your plan. Fix them and answer with the complete corrected JSON object (all steps, same format):\n"
+    public static string Repair(IEnumerable<string> problems, string? tidied = null) =>
+        (tidied is null ? "" : "The software already tidied your plan (repeated or empty steps removed, a shot's numbers moved into it); the step numbers below count this version:\n" + tidied + "\n\n")
+        + "The software found problems in your plan. Fix them and answer with the complete corrected JSON object (all steps, same format):\n"
         + string.Join("\n", problems.Select(p => "- " + p));
 
     public static string Unreadable(string error) =>

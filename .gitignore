@@ -18,3 +18,9 @@ assets/maps/*.jpg
 
 # brief runs from the sandbox (request, model transcript, plan): testers send these back
 logs/
+kite-llm.json
+
+# the built-in model (kite-brief setup or the sandbox's Download button: llama.cpp build and model) and the tester package
+vendor/llama/
+/models/
+dist/

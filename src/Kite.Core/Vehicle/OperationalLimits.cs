@@ -123,6 +123,11 @@ public sealed record OperationalLimits
     public double StickOverrideThreshold { get; init; } = 0.25;
     /// <summary>When false, arming is only possible from the pilot's RC (recommended).</summary>
     public bool AllowOperatorArm { get; init; } = false;
+    /// <summary>
+    /// When true, the operator's dashboard can stop the motors (emergency kill, held for a second on the dashboard so a
+    /// slip of the mouse does not do it). The pilot's kill switch always can; the AI never can.
+    /// </summary>
+    public bool AllowOperatorTerminate { get; init; } = true;
 
     public double MaxTiltRad => MaxTiltDeg * MathUtil.Deg2Rad;
     public double MaxYawRateRad => MaxYawRateDeg * MathUtil.Deg2Rad;

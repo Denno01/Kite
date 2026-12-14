@@ -995,7 +995,12 @@ public sealed class FlightComputer : IFlightComputer
         switch (cmd.Type)
         {
             case CommandType.Terminate:
-                return Reject(src, seq, RejectReason.NotAuthorized, "flight termination only from the pilot's kill switch", receivedAt);
+                // the AI never gets here (see aiAllowed); the operator only when the configuration allows it
+                if (src != MessageSource.Operator || !_lim.AllowOperatorTerminate)
+                    return Reject(src, seq, RejectReason.NotAuthorized, "flight termination only from the pilot's kill switch", receivedAt);
+                if (!_armed) return Ok("motors already off");
+                Terminate("operator kill (dashboard)");
+                return Ok("motors stopped");
             case CommandType.Arm:
                 if (!_lim.AllowOperatorArm) return Reject(src, seq, RejectReason.NotAuthorized, "arming only from the RC", receivedAt);
                 if (_armed) return Ok("already armed");

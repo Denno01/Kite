@@ -122,7 +122,9 @@ public sealed class BriefPipeline(ILlmClient llm, PlanningContext ctx)
             if (last.ForModel.Count == 0 && numbers.Count == 0) break;
             if (round < MaxRepairRounds)
             {
-                messages.Add(ChatMessage.User(Prompts.Repair(last.ForModel.Concat(numbers))));
+                // steps merged or dropped by the software: the step numbers in the problems count the tidied plan, so
+                // the model gets that plan to fix (otherwise "step 3 (goto)" points at its own step 3, an orbit)
+                messages.Add(ChatMessage.User(Prompts.Repair(last.ForModel.Concat(numbers), last.Tidied is { } t ? IntentJson.Serialize(t) : null)));
                 askedNumbers |= numbers.Count > 0;
             }
         }
@@ -146,13 +148,15 @@ public sealed class BriefPipeline(ILlmClient llm, PlanningContext ctx)
         };
     }
 
-    private sealed record Checked(ShotPlan Plan, List<string> ForModel, List<string> ForOperator, List<string> Notes, double DurationS);
+    /// <param name="Tidied">The intent as the software rewrote it, when that changed its steps (the repair then starts from it).</param>
+    private sealed record Checked(ShotPlan Plan, List<string> ForModel, List<string> ForOperator, List<string> Notes, double DurationS, MissionIntent? Tidied = null);
 
     /// <summary>Compiles an intent and runs every check; sorts the problems by who can fix them.</summary>
     private Checked Check(MissionIntent intent, string request)
     {
         // the camera details the request states, filled in where the model dropped them
         var coverageNotes = new List<string>();
+        var original = intent;
         intent = RequestCoverage.Apply(request, intent, coverageNotes);
         var compiled = new IntentCompiler(Map, ctx.Limits, ctx.Site).Compile(intent, ctx.Start, ctx.Category, request);
         var forModel = new List<string>();
@@ -211,7 +215,10 @@ public sealed class BriefPipeline(ILlmClient llm, PlanningContext ctx)
         if (duration > MaxPlanDurationS)
             forModel.Add($"the plan takes about {duration / 60:0} minutes; one battery allows {MaxPlanDurationS / 60:0}. Shorten it: fewer steps, faster speeds (5-8 m/s), smaller or partial orbits (degrees: 180), or drop what the request did not ask for");
 
-        foreach (var e in ShotPlanJson.Validate(plan)) if (!forModel.Contains(e)) forModel.Add(e);
+        // an empty plan because a step was refused: the step's own problem says why ("no segments" only misleads the model)
+        bool stepRefused = compiled.Problems.Any(p => p.Step >= 0);
+        foreach (var e in ShotPlanJson.Validate(plan))
+            if (!forModel.Contains(e) && !(stepRefused && segments.Length == 0)) forModel.Add(e);
 
         // places that are often crowded: the drone must never fly over an assembly of people; the operator checks
         foreach (var crowded in Map.Places.Where(p => p.Note?.Contains("crowd", StringComparison.OrdinalIgnoreCase) == true))
@@ -232,6 +239,6 @@ public sealed class BriefPipeline(ILlmClient llm, PlanningContext ctx)
         }
         foreach (var c in camIssues)
             if (c.Level == RouteIssueLevel.Error) forModel.Add(c.Message); else notes.Add(c.Message);
-        return new Checked(plan, forModel, forOperator, notes, duration);
+        return new Checked(plan, forModel, forOperator, notes, duration, (original.Steps?.Length ?? 0) != (intent.Steps?.Length ?? 0) ? intent : null);
     }
 }

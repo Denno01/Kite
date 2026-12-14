@@ -127,7 +127,7 @@ internal static class Hud
             T(zoom, rx, ry + tex.Height + 76, 14, laptop0.OperatorHoldsZoom ? Warn : Dim);
             ry += tex.Height + 104;
         }
-        Raylib.DrawRectangle(rx - 4, ry, 488, 184, Panel);
+        Raylib.DrawRectangle(rx - 4, ry, 488, 222, Panel);
         T("LAPTOP / AI", rx + 6, ry + 8, 18, Dim);
         var laptop = host.Laptop;
         {
@@ -187,7 +187,9 @@ internal static class Hud
             Raylib.DrawRectangleRec(ld, landing ? new Color(200, 140, 30, Over(ld) ? 255 : 220) : new Color(55, 60, 72, Over(ld) ? 255 : 220));
             T(landing ? "ABORT LANDING [G]" : "LAND [G]", (int)ld.X + 8, (int)ld.Y + 5, 14, landing ? Color.White : Text);
         }
-        app.Wind.Draw(host, rx, ry + 192);
+        // operator dashboard: emergency kill (held 1 s), whenever the motors run
+        if (KillButton.Draw("hud", new Rectangle(rx + 6, ry + 185, 472, 28), tel.Armed, tel.Mode == FlightMode.Terminated, 14)) app.Kill();
+        app.Wind.Draw(host, rx, ry + 230);
 
         // ---- event log ---------------------------------------------------------------------------------------------
         var log = app.Log;
@@ -237,7 +239,7 @@ internal static class Hud
             "  Enter      arm switch (arm only on the ground; disarm only when landed)",
             "  R          return-home switch     L   low-speed switch (3 m/s)     Shift+K   KILL switch",
             "  Moving any stick in an automatic mode gives control to the pilot.",
-            "OPERATOR (dashboard)          T take off   G land   Shift+G FORCE LAND   H return home   Space hold   Y traffic",
+            "OPERATOR (dashboard)          T take off   G land   Shift+G FORCE LAND   H return home   Space hold   Y traffic   KILL: hold the red bar 1 s",
             "  F3 WRITTEN BRIEF: the map opens with a request box; describe the shots in words, a local model draws the route",
             "  F4 director's look (camera suite)   F5 follow car   F6 orbit hiker   F7 dolly   F8 reveal   F9 brief example   F10 stop shot",
             "  F11 (or the button) clear warnings and resume the paused shot",

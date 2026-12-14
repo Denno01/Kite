@@ -46,8 +46,45 @@ PlanningContext Context()
     };
 }
 
+// --config, else kite-llm.json here or next to the program, else the built-in model if downloaded, else LM Studio
+static string? ConfigPath(Options opts) => opts.Get("config") ?? new[] { "kite-llm.json", Path.Combine(AppContext.BaseDirectory, "kite-llm.json") }.FirstOrDefault(File.Exists);
+static LlmConfig LoadConfig(Options opts)
+{
+    if (ConfigPath(opts) is string path) return LlmConfig.Load(path);
+    var builtIn = BuiltInModel.Config(Directory.GetCurrentDirectory());
+    return BuiltInModel.Installed(builtIn) ? builtIn : new LlmConfig();
+}
+
 switch (opts.Command)
 {
+    case "setup":
+    {
+        // the built-in model: llama.cpp server and gemma-4 12B, where the settings' server block points (or vendor/llama
+        // and models/ here, without settings); pinned versions, checked with SHA-256, resumed if interrupted
+        string? path = ConfigPath(opts);
+        var cfg = path is not null ? LlmConfig.Load(path) : BuiltInModel.Config(Directory.GetCurrentDirectory());
+        var need = BuiltInModel.Missing(cfg);
+        if (need is null) { Console.Error.WriteLine($"{path} uses no bundled server (no \"server\" block): nothing to download"); return 2; }
+        if (need.Nothing) { Console.WriteLine("the built-in model is already here: nothing to download"); return 0; }
+        if (need.ServerDir is string sd) Console.WriteLine($"{BuiltInModel.ServerZip.Name}, {BuiltInModel.ServerZip.Size / 1e6:0} MB -> {sd}");
+        if (need.ModelPath is string mp) Console.WriteLine($"{BuiltInModel.Model.Name}, {BuiltInModel.Model.Size / 1e9:0.0} GB -> {mp}");
+        using var stop = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+        var last = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            await BuiltInModel.InstallAsync(need, p =>
+            {
+                if (last.ElapsedMilliseconds < 500 && p.Stage != "done") return;
+                last.Restart();
+                Console.Write($"\r{p.Stage,-48} {p.Fraction * 100,5:0.0} %  {p.Done / 1e9,5:0.00}/{p.Total / 1e9:0.00} GB  {p.BytesPerS / 1e6,4:0} MB/s   ");
+            }, stop.Token);
+        }
+        catch (OperationCanceledException) { Console.WriteLine("\nstopped: run setup again to resume"); return 1; }
+        catch (Exception e) { Console.Error.WriteLine("\n" + e.Message); return 1; }
+        Console.WriteLine(path is null ? "\nready: kite-brief and the sandbox use it when there is no kite-llm.json" : $"\nready: {path} starts it");
+        return 0;
+    }
     case "map":
         Console.WriteLine(new BriefPipeline(new ScriptedLlmClient(), Context()).Map.Describe());
         return 0;
@@ -87,7 +124,7 @@ switch (opts.Command)
     {
         string? text = opts.Get("text") ?? (opts.Get("text-file") is string tf ? File.ReadAllText(tf) : null);
         if (string.IsNullOrWhiteSpace(text)) { Console.Error.WriteLine("--text \"...\" (or --text-file) is required"); return 2; }
-        var cfg = LlmConfig.Load(opts.Get("config") ?? (File.Exists("kite-llm.json") ? "kite-llm.json" : null));
+        var cfg = LoadConfig(opts);
         if (opts.Get("endpoint") is string ep) cfg = cfg with { Endpoint = ep };
         if (opts.Get("model") is string m) cfg = cfg with { Model = m };
 
@@ -97,7 +134,7 @@ switch (opts.Command)
             if (cfg.Server is { } sc)
             {
                 Console.WriteLine($"starting the bundled model server ({sc.ModelPath})...");
-                server = await LlamaServerHost.StartAsync(sc, AppContext.BaseDirectory);
+                server = await LlamaServerHost.StartAsync(cfg);
                 cfg = cfg with { Endpoint = server.Endpoint };
             }
             using var client = new OpenAiCompatibleClient(cfg);
@@ -183,7 +220,7 @@ static async Task<int> RunEval(Options opts)
     if (cases.Length == 0) { Console.Error.WriteLine("no cases to run"); return 2; }
     foreach (var c in cases.Where(c => Environments.Find(c.Env) is null)) { Console.Error.WriteLine($"case {c.Id}: unknown environment '{c.Env}'"); return 2; }
 
-    var cfg = LlmConfig.Load(opts.Get("config") ?? (File.Exists("kite-llm.json") ? "kite-llm.json" : null));
+    var cfg = LoadConfig(opts);
     if (opts.Get("endpoint") is string ep) cfg = cfg with { Endpoint = ep };
     var models = (opts.Get("models") ?? opts.Get("model") ?? cfg.Model).Split(',', StringSplitOptions.TrimEntries);
     int runs = System.Math.Max(1, opts.Int("runs", 1));
@@ -213,7 +250,7 @@ static async Task<int> RunEval(Options opts)
         if (cfg.Server is { } sc)
         {
             Console.WriteLine($"starting the bundled model server ({sc.ModelPath})...");
-            server = await LlamaServerHost.StartAsync(sc, AppContext.BaseDirectory);
+            server = await LlamaServerHost.StartAsync(cfg);
             cfg = cfg with { Endpoint = server.Endpoint };
         }
         foreach (string model in models)
@@ -372,6 +409,7 @@ sealed class Options
     public const string Usage = """
         kite-brief: from a written request to a flight plan, with a local model.
 
+          kite-brief setup                                        download the built-in model (llama.cpp + gemma-4 12B, 7 GB)
           kite-brief map    --env citylife                        the map as the model reads it
           kite-brief prompt --env default                         the full system prompt
           kite-brief plan   --env default --text "..." [--fly]    ask the model, check the plan, optionally fly it

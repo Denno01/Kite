@@ -288,7 +288,7 @@ public static class EvalScorer
         if (target)
         {
             if (!Alternatives(want.Action).Any(a => a.Equals(s.Action, StringComparison.OrdinalIgnoreCase))) return $"action {s.Action}";
-            string? place = Id(map, s.Place), lookAt = Id(map, s.LookAt), subject = Id(map, s.Subject), road = map.FindRoad(s.Road)?.Id ?? s.Road;
+            string? place = Id(map, s.Place), lookAt = Id(map, s.LookAt), subject = Id(map, s.Subject), road = map.FindRoad(s.Road ?? s.Place)?.Id ?? s.Road;   // an orbit of a road is flown as its lap
             if (want.Place is not null && !Is(place, want.Place) && !Is(lookAt, want.Place)) return $"place {s.Place ?? "-"}";
             if (want.Subject is not null && !Is(subject, want.Subject) && !Is(lookAt, want.Subject)) return $"subject {s.Subject ?? "-"}";
             if (want.Road is not null && !Is(road, want.Road)) return $"road {s.Road ?? "-"}";

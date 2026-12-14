@@ -810,7 +810,10 @@ internal sealed class MissionPlanner
         y += 36;
 
         // everything between the header and the buttons at the bottom scrolls (mouse wheel) when it does not fit
-        int contentTop = y, contentBottom = h - 104 - 42;
+        // while the motors run, the emergency kill sits above the actions (the panel scrolls 40 px less)
+        var telK = host.Laptop.LastTelemetry;
+        bool armedK = telK?.Armed == true, terminatedK = telK?.Mode == FlightMode.Terminated;
+        int contentTop = y, contentBottom = h - 104 - 42 - (armedK || terminatedK ? 42 : 0);
         // (the clip starts a little higher: the first row's toggle sits 6 px above its line)
         var contentR = new Rectangle(x0, contentTop - 8, SideW, contentBottom - contentTop + 8);
         float wheel = Raylib.GetMouseWheelMove();
@@ -1053,6 +1056,11 @@ internal sealed class MissionPlanner
         int by = h - 104;
         var shot = host.Laptop.Shot;
         bool running = shot is not null && host.Laptop.ActivePlan?.Segments.Any(s => s.Preset == ShotPreset.Route) == true;
+        if (armedK || terminatedK)
+        {
+            float ky = by - 42 - (running || _app.LaunchPending ? 34 : 0);
+            if (KillButton.Draw("map", new Rectangle(x, ky, cw, 34), armedK, terminatedK, 15)) _app.Kill();
+        }
         if (running || _app.LaunchPending)
         {
             Ui.Box(new Rectangle(x, by - 34, cw, 28), new Color(30, 60, 40, 255), 0.3f);
@@ -1163,7 +1171,34 @@ internal sealed class MissionPlanner
         Ui.Outline(r, _prompt.Focused ? Ui.Accent : Ui.Line, _prompt.Focused ? 2f : 1.5f, 0.3f);
         Ui.Text("ASK THE MODEL", x, y + 2, 11, Ui.Faint);
         int hx = x + Ui.Measure("ASK THE MODEL", 11) + 14;
-        if (model.Checking) Ui.Text(model.Status, hx, y + 1, 12, Ui.Dim);
+        if (model.Downloading)
+        {
+            // the built-in model on its way: bar, GB so far, speed, time left; Pause keeps the part for later
+            var p = model.DownloadState;
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            int bw = System.Math.Max(120, (int)r.Width - (hx - (int)r.X) - 420);
+            var bar = new Rectangle(hx, y + 3, bw, 9);
+            Ui.Box(bar, new Color(34, 40, 54, 255), 1f);
+            Ui.Box(bar with { Width = System.Math.Max(2, bw * (float)p.Fraction) }, Ui.Accent, 1f);
+            string eta = p.BytesPerS > 1e5 && p.Total > p.Done ? $" · {System.TimeSpan.FromSeconds((p.Total - p.Done) / p.BytesPerS):h\\:mm\\:ss} left" : "";
+            string t = p.Stage.StartsWith("downloading")
+                ? $"{p.Done / 1e9:0.00} / {p.Total / 1e9:0.0} GB · {p.BytesPerS / 1e6:0} MB/s{eta}"
+                : p.Stage;
+            Ui.Text(Ui.Clip(t.ToString(inv), 270, 12), hx + bw + 10, y + 1, 12, Ui.Dim);
+            if (Ui.Button(new Rectangle(r.X + r.Width - 10 - 64, y - 3, 64, 20), "Pause", Ui.Style.Ghost, true, 11)) model.CancelDownload();
+        }
+        else if (model.Checking) Ui.Text(model.Status, hx, y + 1, 12, Ui.Dim);
+        else if (!model.Ready && model.DownloadPlan is { Nothing: false } plan)
+        {
+            // a fresh clone: no model on this PC yet; one click fetches the built-in one (checked, then started)
+            Raylib.DrawCircle(hx + 3, y + 8, 3.5f, Ui.Warn);
+            string msg = model.DownloadError ?? (plan.ModelPath is null ? "the model server is not downloaded yet" : "no model on this PC yet");
+            string label = $"Download the model ({plan.Bytes / 1e9:0.0} GB)";
+            int lw = Ui.Measure(label, 11) + 20;
+            msg = Ui.Clip(msg, (int)r.Width - (hx - (int)r.X) - lw - 150, 12);
+            Ui.Text(msg, hx + 12, y + 1, 12, model.DownloadError is null ? Ui.Warn : Ui.Bad);
+            if (Ui.Button(new Rectangle(hx + 22 + Ui.Measure(msg, 12), y - 3, lw, 20), label, Ui.Style.Primary, true, 11)) model.Download();
+        }
         else if (model.Ready)
         {
             // the model's name; a click picks the next one the server offers

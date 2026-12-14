@@ -115,6 +115,9 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
     /// <summary>Distance kept from a building's footprint when the model only names the building.</summary>
     public const double BuildingStandoffM = 20;
 
+    private static string RoadNotPlace(string road) =>
+        $"'{road}' is a road, not a place: to fly over it use {{\"action\":\"alongRoad\",\"road\":\"{road}\"}} (one alongRoad is the whole lap of a loop road); to film something on it, use lookAt with a place or subject";
+
     public CompiledPlan Compile(MissionIntent intent, Vec3 start, OperatingCategory category = OperatingCategory.OpenA3, string? prompt = null)
     {
         var problems = new List<IntentProblem>();
@@ -190,6 +193,12 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                 targets.TryAdd(p.Id, new RecordTarget { Id = p.Id, Name = p.Name, North = p.At.X, East = p.At.Y, HeightM = p.AimHeightM });
                 return p.Id;
             }
+            // looking "at the road" while flying it is the default anyway: the camera looks ahead along the route
+            if (map.FindRoad(key) is { } road)
+            {
+                notes.Add($"step {i + 1}: lookAt '{road.Id}' is a road, not a point; the camera looks ahead along the route");
+                return null;
+            }
             problems.Add(new(i, $"unknown place or subject '{key}' for lookAt (did you mean {string.Join(", ", map.Suggest(key))}?)"));
             return null;
         }
@@ -223,6 +232,7 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                 place = map.FindPlace(key);
                 if (place is null)
                 {
+                    if (map.FindRoad(key) is { } road) { problems.Add(new(i, RoadNotPlace(road.Id))); return null; }
                     problems.Add(new(i, $"unknown place '{key}' (did you mean {string.Join(", ", map.Suggest(key))}?)"));
                     return null;
                 }
@@ -311,7 +321,7 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
             return true;
         }
 
-        var steps = intent.Steps ?? [];
+        var steps = (intent.Steps ?? []).ToArray();   // a copy: steps get normalised below
         // "return home" is the plan's end, not a destination: trailing goto home-pad steps (and the holds and pans around
         // them) are dropped and the end action set, so the drone does not come down to 5 m and pan over its own pad
         {
@@ -342,6 +352,17 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
         for (int i = 0; i < steps.Length; i++)
         {
             var s = steps[i];
+            // "un giro sopra il loop": an orbit of a road is a lap of the road, flown along it (the model often writes
+            // orbit for any "giro"); a circle round a 600 m loop of road would be nonsense
+            if ((s.Action ?? "").Trim().ToLowerInvariant() == "orbit" && s.Subject is null && s.Place is string rp
+                && map.FindPlace(rp) is null && map.FindRoad(rp) is { } lapRoad)
+            {
+                notes.Add($"step {i + 1}: '{lapRoad.Id}' is a road: its lap is flown along the road (alongRoad), not as a circle");
+                if (s.Degrees is double dg && System.Math.Abs(dg) > 400)
+                    notes.Add($"step {i + 1}: one run along the road; several laps of a road are not drawn yet");
+                s = s with { Action = "alongRoad", Road = lapRoad.Id, Place = null, Degrees = null, RadiusM = null };
+                steps[i] = s;
+            }
             var look = ToSetup(s.Look, i, problems);
             if (ToZoom(s, i, problems) is { } zm) look = (look ?? new CameraSetup()) with { Zoom = zm };
             switch ((s.Action ?? "").Trim().ToLowerInvariant())
@@ -378,6 +399,7 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                     }
                     if (s.Subject is not null) { problems.Add(new(i, $"unknown subject '{s.Subject}' (did you mean {string.Join(", ", map.Suggest(s.Subject))}?)")); break; }
                     MapPlace? centre = s.Place is null ? null : map.FindPlace(s.Place);
+                    if (s.Place is not null && centre is null && map.FindRoad(s.Place) is { } rd) { problems.Add(new(i, RoadNotPlace(rd.Id))); break; }
                     if (s.Place is not null && centre is null) { problems.Add(new(i, $"unknown place '{s.Place}' (did you mean {string.Join(", ", map.Suggest(s.Place))}?)")); break; }
                     Vec2? c = centre?.At ?? (s.North is double n && s.East is double e ? new Vec2(n, e) : null);
                     if (c is null) { problems.Add(new(i, "orbit needs a place, a subject, or north and east")); break; }
@@ -533,7 +555,7 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
             }
         }
         CloseRoute();
-        if (segments.Count == 0 && (intent.Questions?.Length ?? 0) == 0) problems.Add(new(-1, "the plan has no steps"));
+        if (segments.Count == 0 && (intent.Questions?.Length ?? 0) == 0 && !problems.Any(p => p.Step >= 0)) problems.Add(new(-1, "the plan has no steps"));
 
         var end = (intent.End ?? "returnHome").Trim().ToLowerInvariant() switch
         {

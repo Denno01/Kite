@@ -244,6 +244,29 @@
         ],
         "maxSteps": 1
       }
+    },
+    {
+      "id": "it-vague-loop-lap",
+      "env": "default",
+      "category": "specific",
+      "note": "a casual request: 'un giro sopra il loop' is a lap along the road (an orbit of the road is flown as one), not a circle round a corner of it",
+      "request": "fai un giro sopra il loop e nel frattempo riprendi la macchina rossa",
+      "expect": {
+        "ready": true,
+        "steps": [ { "action": "alongRoad|orbit", "road": "road-loop", "lookAt": "red-car" } ],
+        "maxSteps": 1
+      }
+    },
+    {
+      "id": "it-vague-circuit",
+      "env": "default",
+      "note": "even shorter: no verb, 'circuito' is an alias of the road loop",
+      "request": "giro del circuito filmando la macchina rossa",
+      "expect": {
+        "ready": true,
+        "steps": [ { "action": "alongRoad|orbit", "road": "road-loop", "lookAt": "red-car" } ],
+        "maxSteps": 1
+      }
     }
   ]
 }

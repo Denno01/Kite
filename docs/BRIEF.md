@@ -30,7 +30,10 @@ the software draws and checks, the operator approves.
    * orbits become arcs of waypoints: the smallest radius that keeps the whole circle clear of zones, inside the area
      and within sight of the pilot, otherwise the longest reachable stretch (a tower against the area edge gets a
      145-degree arc, with a note);
-   * road runs follow the road between two places;
+   * road runs follow the road between two places. An orbit of a road ("fai un giro sopra il loop": the 12B wrote
+     `orbit` with `place: "road-loop"`) is flown as a lap along it, and `lookAt` a road is dropped (the camera looks
+     ahead). Before, the first was refused with "unknown place 'road-loop' (did you mean road-loop...?)", and the
+     model repaired it into an orbit of one straight of the loop. A goto to a road now says to use `alongRoad`;
    * named buildings are approached with a stand-off, and points are pushed clear of zones and pulled within sight;
    * the hop between steps goes round no-fly zones (the drone's own return-home planner);
    * subject shots become the follow/orbit/reveal/dolly presets. The step after one starts from an unknown position,
@@ -48,6 +51,14 @@ the software draws and checks, the operator approves.
    step fills the range: about ±30 % of the height (at least 10 m apart) and 0.6 to 1.4 times the speed. "Salendo da
    20 a 60 metri" / "climbing from 20 to 60 m" on the one orbit or road run sets heightM 20 and toHeightM 60 (the
    26B model kept one number, and the repair then asked it for heightM 60).
+   The 12B also scatters a shot's numbers into extra steps. "Segui l'auto per 30 secondi" became a follow without
+   a duration followed by a hold of 30 s; "a 25 metri" became a goto without a place at 25 m; after a dolly it wrote
+   ten holds of 1 s, up to the step limit. A bare hold or a placeless goto right after a follow or dolly gives the
+   shot its missing duration and height and is removed. Repeated holds and pans are removed, and so are hovers of 2 s
+   or less that the request did not ask for ("fermo", "resta", "hover"... keep them). A height no step carries goes
+   to the step the sentence around it describes ("segui il jogger ... a 25 metri": the follow). When this changes
+   the steps, the repair message carries the tidied plan, so its step numbers match. On the 12B these rules, the
+   road-lap fix and a second try on a server's empty answer took the suite from 14 to 20 of 21 cases.
 6. **Checks.** Waypoints are raised over height-limited zones (a low roof's zone plus the drone's margin), corners
    are fitted, then the route check runs: obstacles, zones, the area, unreachable points, line of sight, Open A3 land
    use. Then the plan validation, a battery check (about 15 minutes of plan), and the camera check. If the light needs
@@ -70,7 +81,9 @@ menu, or press B there) and the map opens with the cursor in it.
 
 1. **Ask**: type or paste (Ctrl+V) what to film, in Italian or English. Enter (or *PLAN IT*) sends it; Shift+Enter
    starts a new line; *try an example* fills one in. The dot next to the model's name is green when the server answers
-   (LM Studio on port 1234 by default, or `kite-llm.json`); a click on the name picks another model the server offers.
+   (`kite-llm.json`; without it, the built-in model once downloaded, else LM Studio on port 1234); a click on the name
+   picks another model the server offers. On a PC without a model the bar offers **Download the model (7.0 GB)** (see
+   *The built-in model* below).
 2. **Watch it draw**: while the model writes, every step it closes is compiled and drawn on the map at once, each step
    in its own colour, with a pulsing ring where the pen is. Above the box: the summary as it is being written, and the
    step being written now.
@@ -109,15 +122,52 @@ dotnet run --project src/Kite.Sandbox -- --env citylife --brief "Gira attorno a 
 ```powershell
 # a model server: LM Studio (lms server start, with a model loaded) or Ollama
 dotnet run --project src/Kite.BriefCli -- map --env citylife                 # what the model reads
-dotnet run --project src/Kite.BriefCli -- plan --env default --model google/gemma-4-26b-a4b-qat
- `
+dotnet run --project src/Kite.BriefCli -- plan --env default --model google/gemma-4-12b-qat `
     --text "Gira attorno al boschetto a 40 metri, poi segui l'auto rossa da destra per 30 secondi" `
     --assume-briefed --fly --log runs/1                                       # plan, check, fly in the simulator
 dotnet run --project src/Kite.BriefCli -- fly --env default --plan runs/1/plan.json
 ```
 
 Settings live in `kite-llm.json` (sample: [samples/kite-llm.json](../samples/kite-llm.json)): endpoint, model,
-temperature, seed, and optionally `server`, a bundled llama.cpp server (`LlamaServerHost`) for a self-contained install.
+temperature, seed, `reasoningEffort`, and optionally `server`, a bundled llama.cpp server (`LlamaServerHost`) for a
+self-contained install; its relative paths start at the settings file's folder.
+
+`reasoningEffort` is `none` by default. gemma-4 12B is a thinking model: with the 4,500-token prompt it reasoned for
+49 s, spent 2,497 of the 2,500 tokens on it and sent an empty answer. With reasoning off it answers in 4-11 s. The
+request carries `reasoning_effort`, and the bundled server is started with `--reasoning off`. A server that
+refuses the field is asked again without it, and an answer lost to reasoning is reported as such.
+
+## The built-in model (a fresh clone)
+
+The model is not in git (7 GB; GitHub refuses files over 100 MB). After a clone, the sandbox's request bar shows
+**Download the model (7.0 GB)**; `kite-brief setup` does the same from the command line. `BuiltInModel` pins what is
+fetched and its SHA-256:
+
+| File | From | Size |
+|---|---|---|
+| llama.cpp b13171 server, Vulkan build (+ its MIT licence) | github.com/ggml-org/llama.cpp releases | 39 MB |
+| gemma-4-12B-it-QAT-Q4_0.gguf (Apache-2.0) | huggingface.co/lmstudio-community/gemma-4-12B-it-QAT-GGUF | 7.0 GB |
+
+They go where the settings' `server` block points: without a `kite-llm.json`, `vendor/llama/` and `models/` in the
+repository (both git-ignored), and from then on the app uses them by itself. With a `kite-llm.json` whose `server` block
+names the built-in model file (the tester package), the missing files are fetched to its paths; another model file is
+left to the user. Downloads go through a `.part` file. *Pause* (or a closed app) resumes from it with a Range request, a
+stalled connection reconnects, and a file whose SHA-256 differs is deleted and refused. Before starting, the app checks
+the free disk space.
+
+## The tester package (model built in)
+
+```powershell
+# once, if vendor\llama is missing: dotnet run --project src\Kite.BriefCli -- setup   (without a kite-llm.json)
+powershell -ExecutionPolicy Bypass -File tools\package-tester.ps1 -Zip              # model included (7 GB)
+powershell -ExecutionPolicy Bypass -File tools\package-tester.ps1 -NoModel -Zip     # about 80 MB: the app downloads it
+```
+
+`dist\Kite-tester` (and `.zip`): the sandbox and `kite-brief.exe`, self-contained (no .NET to install, about 80 MB),
+`llama\` (the Vulkan build runs on AMD, NVIDIA and Intel GPUs, on the CPU without one), `models\` (by default the
+gemma-4 12B QAT Q4_0 from LM Studio's folder, 7 GB), `kite-llm.json` with the `server` block, `Kite.cmd` to start it,
+`LEGGIMI.txt`, the evaluation suite, the licences. Aerial images are not included. The app starts the server when the
+written brief is first used and stops it on exit.
 `--log DIR` keeps the intent, the full transcript and the system prompt.
 
 ## First results (gemma-4-E4B Q4_K_M on LM Studio, RX 9070 XT)
@@ -195,4 +245,4 @@ errors" in the totals) without stopping.
 
 ## Next
 
-* packaging (bundled llama.cpp server and model).
+* packaging: try the package (and the Download button) on a machine without LM Studio.

@@ -338,10 +338,15 @@ public class ValidatorAndAuthorityTests
     }
 
     [Fact]
-    public void TerminateOverLink_IsRefusedEvenFromOperator()
+    public void TerminateOverLink_FromTheOperator_OnlyWhenAllowed()
     {
+        // the dashboard's emergency kill: allowed by default (the AI never: see Ai_CannotSendPrivilegedCommands)
         var fc = new FlightComputer(new FlightControlConfig());
         var v = fc.OnCommand(new CommandMessage(new MessageHeader(MessageSource.Operator, 1, 0, 1), new VehicleCommand(CommandType.Terminate)), 0);
+        Assert.Equal(VerdictKind.Accepted, v.Kind);
+        // a configuration that keeps flight termination on the pilot's kill switch only
+        var strict = new FlightComputer(new FlightControlConfig { Limits = OperationalLimits.Default with { AllowOperatorTerminate = false } });
+        v = strict.OnCommand(new CommandMessage(new MessageHeader(MessageSource.Operator, 1, 0, 1), new VehicleCommand(CommandType.Terminate)), 0);
         Assert.Equal(RejectReason.NotAuthorized, v.Reject);
     }
 

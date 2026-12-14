@@ -95,7 +95,7 @@ drone brakes to a hover. It stays in Shot mode, so the stream can resume.
 | `forceLand` | yes | no | forced landing in place whatever the wind: descends at the landing rates, accepts wind drift. Afterwards no laptop command can change the mode; only the pilot can take over |
 | `trafficAvoid` | yes | yes | manned aircraft seen: abort the shot, descend to 10 m, hold |
 | `arm`, `disarm` | only if `AllowOperatorArm` | no | arming is from the RC by default |
-| `terminate` | no | no | flight termination only from the pilot's RC kill switch |
+| `terminate` | yes | no | emergency kill: motors off at once, the drone falls. The dashboard sends it after the KILL button is held 1 s, three copies against a lost packet. Refused when `AllowOperatorTerminate` is off; the pilot's RC kill switch always works |
 
 ### 4.3 Heartbeat (`type: "heartbeat"`, `body: {}`)
 

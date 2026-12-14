@@ -370,6 +370,74 @@ public class ClientTests
         var e = await Assert.ThrowsAsync<LlmException>(() => c.CompleteAsync([ChatMessage.User("hi")], null));
         Assert.Contains("no model loaded", e.Message);
     }
+
+    [Fact]
+    public async Task Reasoning_IsOffByDefault_AndABudgetSpentThinking_IsSaidPlainly()
+    {
+        // gemma-4 12B on LM Studio: 2497 of 2500 tokens of reasoning, an empty answer
+        string sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"The user wants an orbit...\"}}]}\n\n" +
+                     "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" +
+                     "data: [DONE]\n\n";
+        var stub = new Stub((_, _) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sse, Encoding.UTF8, "text/event-stream") });
+        using var c = new OpenAiCompatibleClient(new LlmConfig(), stub);
+        var e = await Assert.ThrowsAsync<LlmException>(() => c.CompleteAsync([ChatMessage.User("hi")], null, _ => { }));
+        Assert.Contains("thinking", e.Message);
+        Assert.Contains("reasoningEffort", e.Message);
+        Assert.Equal("none", JsonNode.Parse(stub.LastBody!)!["reasoning_effort"]!.GetValue<string>());
+        // an empty setting leaves it to the server
+        Assert.Null(new OpenAiCompatibleClient(new LlmConfig { ReasoningEffort = "" }).BuildRequest([ChatMessage.User("hi")], null, false)["reasoning_effort"]);
+    }
+
+    [Fact]
+    public async Task TheBundledServer_TurnsReasoningOff_AndFindsItsFilesNextToTheSettings()
+    {
+        var sc = new LlamaServerConfig { GpuLayers = 99, ContextSize = 8192, ExtraArguments = "--flash-attn on" };
+        var args = LlamaServerHost.Arguments(sc, "m.gguf", 8080, noReasoning: true);
+        Assert.Equal(["--reasoning", "off"], args.SkipWhile(a => a != "--reasoning").Take(2));
+        Assert.Equal("on", args[^1]);
+        Assert.DoesNotContain("--reasoning", LlamaServerHost.Arguments(sc, "m.gguf", 8080, noReasoning: false));
+        // GPU layers: automatic unless set (llama.cpp's --fit only adjusts what is not given)
+        Assert.DoesNotContain("-ngl", LlamaServerHost.Arguments(new LlamaServerConfig(), "m.gguf", 8080, false));
+        Assert.Equal("0", LlamaServerHost.Arguments(new LlamaServerConfig { GpuLayers = 0 }, "m.gguf", 8080, false).SkipWhile(a => a != "-ngl").ElementAt(1));
+
+        // relative paths start at the settings file's folder (the repository in development, the install folder for a tester)
+        string dir = Path.Combine(Path.GetTempPath(), "kite-llm-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string file = Path.Combine(dir, "kite-llm.json");
+            File.WriteAllText(file, """{ "model": "x", "server": { "executable": "llama/llama-server.exe", "modelPath": "models/m.gguf" } }""");
+            var cfg = LlmConfig.Load(file);
+            Assert.Equal(dir, cfg.Directory);
+            var e = await Assert.ThrowsAsync<LlmException>(() => LlamaServerHost.StartAsync(cfg));
+            Assert.Contains(Path.Combine(dir, "llama", "llama-server.exe"), e.Message);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public async Task AServerThatRefusesTheReasoningField_IsAskedAgainWithoutIt()
+    {
+        var stub = new Stub((_, body) => body.Contains("reasoning_effort")
+            ? new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("unknown field reasoning_effort") }
+            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"{}\"}}]}") });
+        using var c = new OpenAiCompatibleClient(new LlmConfig { Stream = false }, stub);
+        Assert.Equal("{}", (await c.CompleteAsync([ChatMessage.User("hi")], null)).Content);
+        Assert.DoesNotContain("reasoning_effort", stub.LastBody);
+    }
+
+    [Fact]
+    public async Task AnEmptyAnswerFromTheServer_IsAskedOnceMore()
+    {
+        int calls = 0;
+        var stub = new Stub((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(++calls == 1 ? "{\"choices\":[{\"message\":{\"content\":\"\"}}]}" : "{\"choices\":[{\"message\":{\"content\":\"{}\"}}]}"),
+        });
+        using var c = new OpenAiCompatibleClient(new LlmConfig { Stream = false }, stub);
+        Assert.Equal("{}", (await c.CompleteAsync([ChatMessage.User("hi")], null)).Content);
+        Assert.Equal(2, calls);
+    }
 }
 
 public class EndToEndTests
@@ -962,6 +1030,36 @@ public class LapAndVariationTests
     }
 
     [Fact]
+    public void AnOrbitOfARoad_IsALapAlongTheRoad()
+    {
+        // what the 12B wrote for "fai un giro sopra il loop e nel frattempo riprendi la macchina rossa"
+        var c = Compile(new IntentStep { Action = "orbit", Place = "road-loop", HeightM = 50, Degrees = 360, Clockwise = true, LookAt = "red-car" });
+        Assert.Empty(c.Problems);
+        var wps = Points(c);
+        Assert.True(wps.Length > 15, "the whole loop, point by point");
+        Assert.Contains(c.Notes, n => n.Contains("is a road"));
+        Assert.All(wps, w => Assert.Equal("red-car", w.LookAt));
+        Assert.Equal("road loop", c.Plan.Segments.Single().Description!.Replace("alongroad ", ""));
+    }
+
+    [Fact]
+    public void LookAtARoad_WhileFlyingIt_IsDropped_NotAnError()
+    {
+        var c = Compile(new IntentStep { Action = "alongRoad", Road = "road-loop", HeightM = 50, LookAt = "road-loop" });
+        Assert.Empty(c.Problems);
+        Assert.All(Points(c), w => Assert.Null(w.LookAt));
+    }
+
+    [Fact]
+    public void GotoARoad_SaysToUseAlongRoad_InsteadOfSuggestingTheSameId()
+    {
+        var c = Compile(new IntentStep { Action = "goto", Place = "road-loop" });
+        var p = Assert.Single(c.Problems);
+        Assert.Contains("alongRoad", p.Message);
+        Assert.DoesNotContain("did you mean", p.Message);
+    }
+
+    [Fact]
     public void ToHeight_ClimbsSteadily_AlongTheLaps()
     {
         var c = Compile(new IntentStep { Action = "orbit", Place = "copse", HeightM = 20, ToHeightM = 60, Degrees = 720 });
@@ -1052,6 +1150,64 @@ public class LapAndVariationTests
     }
 }
 
+public class TidyTests
+{
+    [Fact]
+    public void AShortItalianQuestion_IsItalian() =>
+        Assert.Equal("Italian", RequestCoverage.Language("Richiesta non chiara: non è specificato quale soggetto o luogo filmare."));
+
+    private static IntentStep[] Apply(string request, params IntentStep[] steps) => RequestCoverage.Apply(request, Fixture.Intent(steps), []).Steps!;
+
+    [Fact]
+    public void AFollowsDuration_WrittenAsAHoldAfterIt_GoesIntoTheFollow()
+    {
+        // gemma-4 12B on "segui l'auto rossa da dietro per 30 secondi e torna a casa"
+        var s = Apply("Fai un giro attorno al boschetto a 40 metri, poi segui l'auto rossa da dietro per 30 secondi e torna a casa.",
+            new IntentStep { Action = "orbit", Place = "copse", HeightM = 40 },
+            new IntentStep { Action = "follow", Subject = "red-car", Side = "behind" },
+            new IntentStep { Action = "hold", DurationS = 30 });
+        Assert.Equal(2, s.Length);
+        Assert.Equal(30, s[1].DurationS);
+    }
+
+    [Fact]
+    public void TenHoldsOfOneSecond_AfterADolly_AreDropped()
+    {
+        var steps = new List<IntentStep> { new() { Action = "dolly", Subject = "hiker", DistanceM = 40 }, new() { Action = "hold", DurationS = 2 } };
+        steps.AddRange(Enumerable.Range(0, 10).Select(_ => new IntentStep { Action = "hold", DurationS = 1 }));
+        var s = Apply("Dolly zoom on the hiker: fly towards them from 40 m with the vertigo effect, then land.", steps.ToArray());
+        Assert.Equal("dolly", Assert.Single(s).Action);
+    }
+
+    [Fact]
+    public void AHoverTheRequestAsksFor_IsKept()
+    {
+        var s = Apply("Segui l'auto rossa per 20 secondi, poi resta fermo 10 secondi.",
+            new IntentStep { Action = "follow", Subject = "red-car", DurationS = 20 },
+            new IntentStep { Action = "hold", DurationS = 10 });
+        Assert.Equal(2, s.Length);
+    }
+
+    [Fact]
+    public void AHeightInASentence_GoesToTheStepThatSentenceDescribes()
+    {
+        // the 12B dropped the jogger's 25 m (it wrote a placeless goto at 25 m, which the tidy-up folds in too)
+        var s = Apply("Segui il jogger da destra per 30 secondi a 25 metri, poi fai un'orbita attorno alla Torre Generali e torna alla base.",
+            new IntentStep { Action = "follow", Subject = "hiker", Side = "right" },
+            new IntentStep { Action = "orbit", Place = "torre-generali", Degrees = 360 });
+        Assert.Equal(25, s[0].HeightM);
+        Assert.Null(s[1].HeightM);
+        Assert.Equal(30, s[0].DurationS);
+
+        var folded = Apply("Segui il jogger da destra per 30 secondi a 25 metri, poi fai un'orbita attorno alla Torre Generali.",
+            new IntentStep { Action = "follow", Subject = "hiker", Side = "right" },
+            new IntentStep { Action = "goto", HeightM = 25, HoldS = 1, LookAt = "torre-generali" },
+            new IntentStep { Action = "orbit", Place = "torre-generali" });
+        Assert.Equal(2, folded.Length);
+        Assert.Equal(25, folded[0].HeightM);
+    }
+}
+
 public class RampAndLanguageTests
 {
     [Fact]
@@ -1079,4 +1235,89 @@ public class RampAndLanguageTests
     [InlineData("Do two laps around the copse climbing from 20 to 60 m.", "English")]
     [InlineData("Fly a lap over the field", "English")]
     public void TheLanguage_IsReadFromCommonWords(string text, string language) => Assert.Equal(language, RequestCoverage.Language(text));
+}
+
+public class BuiltInModelDownloadTests
+{
+    /// <summary>A file server that honours Range requests, and remembers what it was asked.</summary>
+    private sealed class FakeServer(byte[] content, bool damage = false) : HttpMessageHandler
+    {
+        public List<string?> Ranges { get; } = new();
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+        {
+            Ranges.Add(req.Headers.Range?.ToString());
+            long from = req.Headers.Range?.Ranges.First().From ?? 0;
+            var body = content.Skip((int)from).ToArray();
+            if (damage) body[^1] ^= 0xFF;
+            var resp = new HttpResponseMessage(from > 0 ? System.Net.HttpStatusCode.PartialContent : System.Net.HttpStatusCode.OK) { Content = new ByteArrayContent(body) };
+            return Task.FromResult(resp);
+        }
+    }
+
+    private static (byte[] Data, DownloadFile File) Sample(int size = 3_000_000)
+    {
+        var data = new byte[size];
+        new Random(7).NextBytes(data);
+        string sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant();
+        return (data, new DownloadFile("sample", "https://example.invalid/sample.bin", size, sha));
+    }
+
+    private static string TempDir()
+    {
+        string d = Path.Combine(Path.GetTempPath(), "kite-dl-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(d);
+        return d;
+    }
+
+    [Fact]
+    public async Task AnInterruptedDownload_ResumesFromItsPart_AndIsChecked()
+    {
+        var (data, file) = Sample();
+        string dir = TempDir(), dest = Path.Combine(dir, "sample.bin");
+        File.WriteAllBytes(dest + ".part", data.Take(1_000_000).ToArray());   // what a closed sandbox left behind
+        var server = new FakeServer(data);
+        using var http = new HttpClient(server);
+        await BuiltInModel.DownloadAsync(http, file, dest, (_, _) => { }, default);
+        Assert.Equal("bytes=1000000-", Assert.Single(server.Ranges));
+        Assert.Equal(data, File.ReadAllBytes(dest));
+        Assert.False(File.Exists(dest + ".part"));
+        Directory.Delete(dir, true);
+    }
+
+    [Fact]
+    public async Task ADamagedDownload_IsRefusedAndDeleted()
+    {
+        var (data, file) = Sample();
+        string dir = TempDir(), dest = Path.Combine(dir, "sample.bin");
+        using var http = new HttpClient(new FakeServer(data, damage: true));
+        var e = await Assert.ThrowsAsync<InvalidDataException>(() => BuiltInModel.DownloadAsync(http, file, dest, (_, _) => { }, default));
+        Assert.Contains("damaged", e.Message);
+        Assert.False(File.Exists(dest));
+        Assert.False(File.Exists(dest + ".part"));
+        Directory.Delete(dir, true);
+    }
+
+    [Fact]
+    public void WhatIsMissing_FollowsTheSettings_AndOnlyFetchesTheBuiltInModel()
+    {
+        string root = TempDir();
+        var cfg = BuiltInModel.Config(root);
+        var all = BuiltInModel.Missing(cfg)!;
+        Assert.Equal(Path.Combine(root, "vendor", "llama"), all.ServerDir);
+        Assert.Equal(Path.Combine(root, "models", BuiltInModel.ModelFile), all.ModelPath);
+        Assert.Equal(BuiltInModel.ServerZip.Size + BuiltInModel.Model.Size, all.Bytes);
+
+        Directory.CreateDirectory(Path.Combine(root, "vendor", "llama"));
+        File.WriteAllText(Path.Combine(root, "vendor", "llama", "llama-server.exe"), "");
+        var onlyModel = BuiltInModel.Missing(cfg)!;
+        Assert.Null(onlyModel.ServerDir);
+        Assert.NotNull(onlyModel.ModelPath);
+        Assert.False(BuiltInModel.Installed(cfg));
+
+        // another model the user configured is theirs to fetch; LM Studio settings need nothing
+        var other = cfg with { Server = cfg.Server! with { ModelPath = "models/my-own.gguf" } };
+        Assert.True(BuiltInModel.Missing(other)!.Nothing);
+        Assert.Null(BuiltInModel.Missing(new LlmConfig()));
+        Directory.Delete(root, true);
+    }
 }

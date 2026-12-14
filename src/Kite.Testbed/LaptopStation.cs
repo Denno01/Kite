@@ -140,6 +140,9 @@ public sealed class LaptopStation
     /// <summary>Subject the tracker is following (the plan's subject, or the current route target).</summary>
     public string? TrackedSubjectId { get; private set; }
 
+    /// <summary>The subject the route was filming at the last tick (null between subjects).</summary>
+    private string? _routeSubject;
+
     private void DesignateSubject()
     {
         var id = Shot?.ActiveSubjectId ?? ActivePlan?.SubjectId;
@@ -151,6 +154,16 @@ public sealed class LaptopStation
     public uint NextSequence(MessageSource source) => source == MessageSource.Ai ? ++_aiSeq : ++_operatorSeq;
 
     private MessageHeader Header(MessageSource source, double ttl) => new(source, NextSequence(source), _host.Time, ttl);
+
+    /// <summary>
+    /// Operator emergency kill (dashboard, held for a second): the motors stop and the drone falls. Sent three times, each
+    /// with its own sequence number, so one lost radio packet does not stop it; the shot ends here too.
+    /// </summary>
+    public void Kill()
+    {
+        if (Shot is not null) StopShot(sendStopCommand: false);
+        for (int i = 0; i < 3; i++) SendCommand(CommandType.Terminate);
+    }
 
     /// <summary>Operator (dashboard button) or AI command.</summary>
     public void SendCommand(CommandType type, double param = 0, MessageSource source = MessageSource.Operator)
@@ -179,10 +192,14 @@ public sealed class LaptopStation
         ActivePlan = plan;
         // a new plan: its director has the zoom again
         if (OperatorHoldsZoom || _opZoomDir != 0) ReleaseZoom();
-        Shot = new ShotExecutor(plan, _host.FlightControlConfig.Limits, _host.FlightControlConfig.Camera);
+        Shot = new ShotExecutor(plan, _host.FlightControlConfig.Limits, _host.FlightControlConfig.Camera)
+        {
+            RadarMaxRangeM = 0.8 * Tracker.Spec.MaxRangeM,   // a sweep is pointless where the tracker cannot see
+        };
         CameraOp = new CameraOperator(_host.FlightControlConfig.Camera);
         Shot.Start(_host.Time);
         DesignateSubject();
+        _routeSubject = Shot.ActiveSubjectId;
         StartPending = sendStartCommand;
         _nextStartRetry = _host.Time + 1.0;
         if (sendStartCommand) SendCommand(CommandType.StartShot);
@@ -275,12 +292,15 @@ public sealed class LaptopStation
 
         // Emulated AI tracker: what the camera + detector would report about the subject.
         SubjectTrack? track = null;
-        // a route can film several subjects one after the other: the operator (re)designates each one
-        if (Shot.ActiveSubjectId is string want && want != TrackedSubjectId)
+        // a route can film several subjects one after the other: the operator (re)designates each one as the route
+        // turns to it, also one designated earlier (the plan's subject at the start): that track is long out of date
+        string? active = Shot.ActiveSubjectId;
+        if (active is not null && (active != TrackedSubjectId || active != _routeSubject))
         {
             DesignateSubject();
             Shot.ResetSubject();
         }
+        _routeSubject = active;
         var subjectId = TrackedSubjectId;
         var subject = subjectId is null ? null : _host.World.Subjects.FirstOrDefault(s => s.Id == subjectId);
         Tracker.Occluded = _host.World.Faults.TrackerOcclusion;

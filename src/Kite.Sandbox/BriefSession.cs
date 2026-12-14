@@ -15,14 +15,15 @@ using Raylib_cs;
 namespace Kite.Sandbox;
 
 /// <summary>
-/// The local model, shared by every environment: the settings (kite-llm.json in the repository or next to the program,
-/// else LM Studio's default port), the models the server offers, and a bundled llama.cpp server when the settings ask
-/// for one (started on the first check, stopped when the sandbox closes).
+/// The local model, shared by every environment: the settings (kite-llm.json in the repository or next to the program;
+/// without one, the built-in model once downloaded, else LM Studio's default port), the models the server offers, and a
+/// bundled llama.cpp server when the settings ask for one (started on the first check, stopped when the sandbox closes).
+/// The built-in model can be downloaded from here (<see cref="Download"/>): a fresh clone needs nothing else.
 /// </summary>
 internal sealed class BriefModel : IDisposable
 {
     public LlmConfig Config { get; private set; }
-    public string ConfigSource { get; }
+    public string ConfigSource { get; private set; }
     public string[] Models { get; private set; } = [];
     public int Selected { get; set; }
     public volatile bool Checking;
@@ -30,13 +31,59 @@ internal sealed class BriefModel : IDisposable
     public bool Checked { get; private set; }
     public string Status { get; private set; } = "not checked yet";
     private LlamaServerHost? _server;
+    private readonly bool _hasFile;
 
     public BriefModel()
     {
         string? path = new[] { Path.Combine(SandboxApp.RepoRoot, "kite-llm.json"), Path.Combine(AppContext.BaseDirectory, "kite-llm.json") }.FirstOrDefault(File.Exists);
+        _hasFile = path is not null;
         Config = LlmConfig.Load(path);
         ConfigSource = path is null ? "default settings (LM Studio on port 1234)" : Path.GetFileName(path);
+        if (path is null && BuiltInModel.Installed(BuiltInModel.Config(SandboxApp.RepoRoot))) UseBuiltIn();
     }
+
+    private void UseBuiltIn()
+    {
+        Config = BuiltInModel.Config(SandboxApp.RepoRoot);
+        ConfigSource = "built-in model";
+    }
+
+    /// <summary>What a download would fetch for these settings (null or empty: nothing to offer).</summary>
+    public ModelDownloadPlan? DownloadPlan => Downloading ? null
+        : Config.Server is not null ? BuiltInModel.Missing(Config)
+        : !_hasFile ? BuiltInModel.Missing(BuiltInModel.Config(SandboxApp.RepoRoot))
+        : null;
+    public bool CanDownload => DownloadPlan is { Nothing: false };
+
+    public volatile bool Downloading;
+    public DownloadProgress DownloadState { get; private set; }
+    public string? DownloadError { get; private set; }
+    private CancellationTokenSource? _downloadCts;
+
+    /// <summary>Fetches the built-in server and model in the background, then starts them.</summary>
+    public void Download()
+    {
+        if (Downloading || DownloadPlan is not { Nothing: false } plan) return;
+        Downloading = true;
+        DownloadError = null;
+        _downloadCts = new CancellationTokenSource();
+        var cancel = _downloadCts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await BuiltInModel.InstallAsync(plan, p => DownloadState = p, cancel);
+                if (Config.Server is null) UseBuiltIn();
+                Downloading = false;
+                Check();
+            }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { DownloadError = "download paused: press it again to resume"; }
+            catch (Exception e) { DownloadError = "download failed: " + e.Message; }
+            finally { Downloading = false; }
+        });
+    }
+
+    public void CancelDownload() => _downloadCts?.Cancel();
 
     public string? Model => Models.Length > 0 ? Models[System.Math.Clamp(Selected, 0, Models.Length - 1)] : string.IsNullOrEmpty(Config.Model) ? null : Config.Model;
 
@@ -52,7 +99,8 @@ internal sealed class BriefModel : IDisposable
             {
                 if (Config.Server is { } sc && _server is null)
                 {
-                    _server = await LlamaServerHost.StartAsync(sc, AppContext.BaseDirectory);
+                    if (CanDownload) { Ready = false; Status = "the built-in model is not downloaded yet"; return; }
+                    _server = await LlamaServerHost.StartAsync(Config);
                     Config = Config with { Endpoint = _server.Endpoint };
                 }
                 using var client = new OpenAiCompatibleClient(Config with { TimeoutS = 5 });
@@ -89,7 +137,11 @@ internal sealed class BriefModel : IDisposable
 
     public OpenAiCompatibleClient NewClient() => new(Config with { Model = Model ?? "" });
 
-    public void Dispose() => _server?.Dispose();
+    public void Dispose()
+    {
+        _downloadCts?.Cancel();
+        _server?.Dispose();
+    }
 }
 
 /// <summary>One request to the model: its live preview while the answer streams in, then the checked result.</summary>
@@ -164,7 +216,12 @@ internal sealed class BriefSession
         string text = request.Trim();
         if (text.Length == 0) return "Write a request first";
         if (Busy) return "The model is still working on the last request";
-        if (!Model.Ready) { Model.Check(); return "The model server is not ready: start LM Studio's server, then Retry"; }
+        if (!Model.Ready)
+        {
+            if (Model.CanDownload || Model.Downloading) return "No model yet: download the built-in one (button above the request box)";
+            Model.Check();
+            return "The model server is not ready: start LM Studio's server, then Retry";
+        }
         var host = _app.Host;
         var briefed = new HashSet<string>(Briefed, StringComparer.OrdinalIgnoreCase);
         briefed.UnionWith(briefedNow);

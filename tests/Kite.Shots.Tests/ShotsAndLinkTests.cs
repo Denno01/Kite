@@ -253,6 +253,38 @@ public class ExecutorTests
         Assert.InRange(log.Max(l => l.O.Velocity!.Value.HorizontalLength), 4.5, 8.0001);
     }
 
+    [Fact]
+    public void Route_SubjectNotSeen_LooksWhereItShouldBe_ThenSweepsLikeARadar_UntilFound()
+    {
+        var plan = TwoWaypoints("jogger", [new RecordTarget { Id = "jogger", Name = "jogger", SubjectId = "hiker" }]);
+        var ex = new ShotExecutor(plan, OperationalLimits.Default, CameraSpec.Default);
+        ex.Start(0);
+        var drone = new Vec3(0, 0, -20);
+        // designated north-east of the drone, then out of the tracker's sight
+        ex.Update(0, At(drone), new SubjectTrack(0, "hiker", new Vec3(30, 30, 0), Vec3.Zero, 1, true));
+        var bearing = new Dictionary<int, double>();
+        var radar = new Dictionary<int, bool>();
+        for (int k = 1; k <= 100; k++)
+        {
+            ex.Update(k * 0.1, At(drone), null);
+            bearing[k] = ex.CameraBearingDeg!.Value;
+            radar[k] = ex.RadarSearch;
+        }
+        // for 2 + 3 s the camera stays where the subject should be
+        Assert.False(radar[45]);
+        Assert.Equal(45, bearing[45], 1);
+        // then it turns at the radar rate, still turning
+        Assert.True(radar[60] && radar[100]);
+        double turned = MathUtil.WrapPi((bearing[100] - bearing[60]) * MathUtil.Deg2Rad) * MathUtil.Rad2Deg;
+        Assert.Equal(ShotExecutor.RadarRateDegS * 4, turned, 1);
+        Assert.Contains("radar sweep", ex.Status);
+        // the tracker finds it (south of the drone): the sweep stops and the camera films it
+        ex.Update(10.1, At(drone), new SubjectTrack(10.1, "hiker", new Vec3(-40, 0, 0), Vec3.Zero, 1, true));
+        ex.Update(10.2, At(drone), null);
+        Assert.False(ex.RadarSearch);
+        Assert.Equal(180, ex.CameraBearingDeg!.Value, 1);
+    }
+
     private static ShotPlan Square(double speed, double? turnRadius = null, double hold = 0) => new()
     {
         Name = "square",

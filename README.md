@@ -104,7 +104,10 @@ python tools/python/kite_client.py --takeoff                     # ...for exampl
 
 In the sandbox, **F3** opens the map with a request box. Type what to film in Italian or English. A model running on this
 PC (LM Studio or Ollama, or a bundled llama.cpp server) draws the route step by step while it writes. Edit the route if
-you like, confirm what only the operator can decide, and fly. `kite-brief` does the same from the command line, and can fly the plan headless:
+you like, confirm what only the operator can decide, and fly. After a fresh clone there is no model yet: the request
+bar offers **Download the model (7.0 GB)**, and `kite-brief setup` does the same. It fetches llama.cpp and gemma-4 12B
+at pinned versions and checks them with SHA-256, and after that it needs nothing else. `kite-brief` plans from the
+command line too, and can fly the plan headless:
 
 ```powershell
 dotnet run --project src/Kite.BriefCli -- plan --env default --model google/gemma-4-26b-a4b-qat --assume-briefed --fly `
@@ -139,8 +142,8 @@ See [docs/BRIEF.md](docs/BRIEF.md).
 ## Design decisions
 
 * **Pilot first.** The pilot has a separate RC link. A three-position switch (MANUAL / HOLD / SHOT) is the hardware
-  enable for AI authority, a stick movement takes over from any automatic mode, and only the RC kill switch stops the
-  motors. This keeps the operation *automatic*, not *autonomous*, as the EASA Open category requires.
+  enable for AI authority, a stick movement takes over from any automatic mode, and only the RC kill switch or the
+  operator's emergency kill (dashboard button held 1 s) stops the motors; the AI never can. This keeps the operation *automatic*, not *autonomous*, as the EASA Open category requires.
 * **Envelope everywhere.** The same envelope applies to AI objectives, manual flight and automatic modes:
   * 120 m ceiling;
   * keep-in area and no-fly zones;

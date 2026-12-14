@@ -113,7 +113,10 @@ public enum CommandType
     StartShot,
     /// <summary>Leave Shot mode and hold position.</summary>
     StopShot,
-    /// <summary>Flight termination (motors off). Accepted only from the pilot's kill switch in the default configuration.</summary>
+    /// <summary>
+    /// Flight termination: motors off at once, the drone falls. From the operator's dashboard (emergency kill) when
+    /// OperationalLimits.AllowOperatorTerminate is on (the default); never from the AI. The pilot's RC kill switch always works.
+    /// </summary>
     Terminate,
     /// <summary>
     /// Manned traffic seen: abort the shot and descend quickly to OperationalLimits.TrafficAvoidAltitudeAgl, then hold

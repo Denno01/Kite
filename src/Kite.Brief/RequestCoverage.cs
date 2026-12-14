@@ -84,6 +84,7 @@ public static class RequestCoverage
                 notes.Add("a zoom move the request did not ask for was removed");
             }
         }
+        steps = Tidy(request, steps, notes);
         // one duration in the request and one timed step without any: that is where it goes (small models drop it)
         var durations = DurationWords.Matches(request).Where(m => !m.Groups["least"].Success).Select(Number).Where(n => n > 0).Distinct().ToList();
         if (durations.Count == 1 && steps is not null)
@@ -99,6 +100,7 @@ public static class RequestCoverage
             }
         }
 
+        steps = FillHeight(request, steps, notes);
         steps = MergeLaps(request, steps, notes);
         steps = FillRamp(request, steps, notes);
         steps = FillVariation(request, steps, notes);
@@ -281,6 +283,97 @@ public static class RequestCoverage
         return result;
     }
 
+    private static readonly Regex HoverWords = new(
+        @"\b(ferm\w*|hover\w*|hold\w*|rest[ai]\w*|stay\w*|paus\w*|aspett\w*|wait\w*|immobil\w*|stazion\w*|sospes\w*)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>A hover with nothing to film or face: only its duration says anything.</summary>
+    private static bool BareHold(IntentStep s) => s.Action.Trim().Equals("hold", StringComparison.OrdinalIgnoreCase)
+        && s.LookAt is null && s.Place is null && s.Subject is null && s.CameraBearingDeg is null && s.North is null;
+    /// <summary>A goto without a place or coordinates: the compiler refuses it.</summary>
+    private static bool Placeless(IntentStep s) => s.Action.Trim().Equals("goto", StringComparison.OrdinalIgnoreCase)
+        && s.Place is null && s.North is null && s.East is null;
+    private static bool SubjectShot(IntentStep s) => s.Action.Trim().ToLowerInvariant() is "follow" or "dolly";
+
+    /// <summary>
+    /// What the 12B does with a shot's numbers: "segui l'auto per 30 secondi" became a follow without a duration
+    /// followed by a hold of 30 s; "a 25 metri" a goto without a place at 25 m; and after a dolly it wrote ten holds of
+    /// 1 s up to the step limit. A bare hold or a placeless goto right after a follow or dolly gives the shot its missing
+    /// duration and height and goes; repeated hovers and pans go; hovers of 2 s or less the request did not ask for go.
+    /// </summary>
+    private static IntentStep[]? Tidy(string request, IntentStep[]? steps, List<string> notes)
+    {
+        if (steps is null || steps.Length < 2) return steps;
+        bool hover = HoverWords.IsMatch(request);
+        var list = steps.ToList();
+        var did = new List<string>();
+        for (int i = 0; i + 1 < list.Count; i++)
+        {
+            var shot = list[i];
+            var next = list[i + 1];
+            if (!SubjectShot(shot) || !(Placeless(next) || BareHold(next) && !hover)) continue;
+            double? dur = next.DurationS ?? next.HoldS;
+            if (shot.DurationS is null && dur is double d && d >= 3) { shot = shot with { DurationS = d }; did.Add($"{d:0} s"); }
+            if (shot.HeightM is null && next.HeightM is double h) { shot = shot with { HeightM = h }; did.Add($"{h:0} m"); }
+            list[i] = shot;
+            list.RemoveAt(i + 1);
+            i--;                                                     // the step after may be another piece of it
+        }
+        if (did.Count > 0) notes.Add($"the follow/dolly's {string.Join(" and ", did)} were in a separate step: moved into the shot");
+
+        int before = list.Count;
+        string Key(IntentStep s) => System.Text.Json.JsonSerializer.Serialize(s);
+        // repeated hovers and pans only: repeated orbits are laps (MergeLaps counts them against the request)
+        list = list.Where((s, i) => i == 0 || s.Action.Trim().ToLowerInvariant() is not ("hold" or "pan") || Key(s) != Key(list[i - 1])).ToList();
+        if (!hover) list = list.Where((s, i) => !(BareHold(s) && (s.DurationS ?? s.HoldS ?? 0) <= 2 && list.Count > 1)).ToList();
+        if (list.Count < before) notes.Add($"{before - list.Count} repeated or empty hover step{(before - list.Count == 1 ? "" : "s")} removed");
+        return list.ToArray();
+    }
+
+    private static readonly Regex ClauseBreak = new(@"[,.;:]|\b(poi|quindi|then|after that|dopo)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly (string Action, Regex Verb)[] ActionVerbs =
+    [
+        ("follow", new(@"\b(segu\w*|insegu\w*|follow\w*|track\w*|accompagn\w*)\b", RegexOptions.IgnoreCase)),
+        ("orbit", new(@"\b(gir[aio]\w*|orbit\w*|circl\w*|attorno|intorno|around)\b", RegexOptions.IgnoreCase)),
+        ("alongRoad", new(@"\b(percorr\w*|lungo|along|strada|road)\b", RegexOptions.IgnoreCase)),
+        ("dolly", new(@"\b(dolly|avvicin\w*|towards|push)\b", RegexOptions.IgnoreCase)),
+        ("reveal", new(@"\b(reveal\w*|rivel\w*|svel\w*)\b", RegexOptions.IgnoreCase)),
+        ("goto", new(@"\b(vai|va|raggiung\w*|go|fly to|sorvol\w*)\b", RegexOptions.IgnoreCase)),
+    ];
+
+    /// <summary>
+    /// A height the request states ("a 25 metri") that no step carries goes to the one step without a height that the
+    /// sentence around it describes ("segui il jogger ... a 25 metri": the follow), or to the only step without one.
+    /// </summary>
+    private static IntentStep[]? FillHeight(string request, IntentStep[]? steps, List<string> notes)
+    {
+        if (steps is null || steps.Length == 0) return steps;
+        var result = steps.ToArray();
+        foreach (Match m in HeightWords.Matches(request))
+        {
+            double n = Number(m);
+            if (n < 2 || n > 500) continue;
+            bool Near(double? h) => h is double v && System.Math.Abs(v - n) <= System.Math.Max(1.5, 0.05 * n);
+            if (result.Any(s => Near(s.HeightM) || Near(s.ToHeightM) || (s.HeightRangeM ?? []).Any(v => Near(v)))) continue;
+            var open = Enumerable.Range(0, result.Length).Where(i => result[i].HeightM is null && result[i].Action.Trim().ToLowerInvariant() is not ("hold" or "pan")).ToList();
+            // the sentence the number is in: from the previous break to the next
+            int a = 0, b = request.Length;
+            foreach (Match br in ClauseBreak.Matches(request))
+            {
+                if (br.Index + br.Length <= m.Index) a = br.Index + br.Length;
+                else if (br.Index >= m.Index + m.Length) { b = br.Index; break; }
+            }
+            string clause = request[a..b];
+            var actions = ActionVerbs.Where(v => v.Verb.IsMatch(clause)).Select(v => v.Action).ToList();
+            var byVerb = open.Where(i => actions.Contains(result[i].Action.Trim(), StringComparer.OrdinalIgnoreCase)).ToList();
+            int? at = byVerb.Count == 1 ? byVerb[0] : actions.Count == 0 && open.Count == 1 ? open[0] : null;
+            if (at is not int k) continue;
+            result[k] = result[k] with { HeightM = n };
+            notes.Add($"step {k + 1} ({result[k].Action}): the request's {n.ToString("0.#", CultureInfo.InvariantCulture)} m taken as its height");
+        }
+        return result;
+    }
+
     /// <summary>Actions whose length is a duration.</summary>
     private static readonly HashSet<string> Timed = ["follow", "hold", "pan", "dolly"];
     private static double Number(Match m) => double.Parse(m.Groups["n"].Value.Replace(',', '.'), CultureInfo.InvariantCulture);
@@ -330,7 +423,8 @@ public static class RequestCoverage
         string t = " " + Regex.Replace(request.ToLowerInvariant(), @"[^\p{L}]+", " ") + " ";
         // " a " is in both languages: it decides nothing
         string[] it = [" il ", " la ", " le ", " di ", " del ", " della ", " che ", " poi ", " e ", " con ", " gli ", " alla ", " al ", " per ", " un ", " una ", " sul ", " dal ",
-            " da ", " fai ", " vai ", " giro ", " giri ", " attorno ", " intorno ", " metri ", " secondi ", " sopra ", " fino ", " verso "];
+            " da ", " fai ", " vai ", " giro ", " giri ", " attorno ", " intorno ", " metri ", " secondi ", " sopra ", " fino ", " verso ",
+            " non ", " è ", " quale ", " cosa ", " nel ", " nella ", " dove ", " questo ", " quella "];
         string[] en = [" the ", " then ", " and ", " with ", " of ", " to ", " from ", " an ", " on ", " around ", " fly ",
             " lap ", " laps ", " over ", " towards ", " seconds ", " metres ", " meters "];
         return it.Count(t.Contains) > en.Count(t.Contains) ? "Italian" : "English";
