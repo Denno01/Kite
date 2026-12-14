@@ -211,6 +211,28 @@ internal sealed class BriefSession
         ],
     };
 
+    /// <summary>
+    /// Requests for the empty planner's "try one" list, one per kind of shot. Each passes the brief eval with the
+    /// built-in model (samples/eval/brief-suite.json), so a first try plans right.
+    /// </summary>
+    public static (string Title, string Request)[] Guided(string env) => env switch
+    {
+        "citylife" =>
+        [
+            ("Tour", "Fai un giro panoramico intorno alle tre torri a 80 metri e poi torna alla base."),
+            ("Follow, then orbit", "Segui il jogger da destra per 30 secondi a 25 metri, poi fai un'orbita attorno alla Torre Generali e torna alla base."),
+            ("Heights along a lap", "Fai un singolo giro attorno alla torre generali, velocità ed altezza diverse per ogni waypoint."),
+            ("Panorama", "Vola sopra il prato ovest a 30 metri e fai una panoramica completa."),
+        ],
+        _ =>
+        [
+            ("Orbit, then follow", "Fai un giro attorno al boschetto a 40 metri, poi segui l'auto rossa da dietro per 30 secondi e torna a casa."),
+            ("Until something happens", "Segui la macchina fino alla prima curva e poi inquadra il centro del boschetto dall'alto."),
+            ("Wait, then laps", "Aspetta sopra il boschetto che l'auto rossa arrivi all'angolo nord-ovest del circuito, poi seguila da dietro per due giri."),
+            ("Camera settings", "Do a slow reveal of the farmhouse, then hold on it for 10 seconds. Shoot 4K at 24 fps, log profile, 180 degree shutter. Land at the end."),
+        ],
+    };
+
     /// <summary>Sends a request to the model; returns why it could not, or null when it is on its way.</summary>
     public string? Start(string request, OperatingCategory category, IEnumerable<string> briefedNow)
     {
@@ -332,9 +354,11 @@ internal sealed class BriefSession
     }
 
     /// <summary>The plan with the operator's confirmations applied (subjects confirmed as briefed).</summary>
-    public static ShotPlan Confirmed(BriefRun run)
+    public static ShotPlan Confirmed(BriefRun run) => Confirmed(run, run.Result!.Plan!);
+
+    /// <summary><paramref name="plan"/> (the run's plan, possibly edited by hand) with the run's confirmations applied.</summary>
+    public static ShotPlan Confirmed(BriefRun run, ShotPlan plan)
     {
-        var plan = run.Result!.Plan!;
         var ids = run.Confirmed.Select(i => SubjectOf(run, i)).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (ids.Count == 0 || plan.Targets is null) return plan;
         return plan with { Targets = plan.Targets.Select(t => t.SubjectId is string id && ids.Contains(id) ? t with { Briefed = true } : t).ToArray() };
@@ -443,7 +467,9 @@ internal static class PlanOverlay
     public static Color SegmentColor(int i) => Palette[i % Palette.Length];
 
     /// <param name="pen">While the model is writing: a pulsing ring on the last waypoint drawn so far.</param>
-    public static void Draw(MapView view, ShotPlan plan, SimulationHost host, bool labels, bool pen = false)
+    /// <param name="skip">A route step not to draw (the planner draws it as the route being edited).</param>
+    /// <param name="focus">The step selected in the sidebar: the others are drawn fainter.</param>
+    public static void Draw(MapView view, ShotPlan plan, SimulationHost host, bool labels, bool pen = false, int skip = -1, int focus = -1)
     {
         var limits = host.FlightControlConfig.Limits;
         Vec3? end = BriefSession.StartPosition(host);
@@ -453,7 +479,14 @@ internal static class PlanOverlay
         for (int i = 0; i < plan.Segments.Length; i++)
         {
             var seg = plan.Segments[i];
-            var c = SegmentColor(i);
+            var c = focus >= 0 && focus != i ? Ui.A(SegmentColor(i), 0.45f) : SegmentColor(i);
+            if (i == skip && seg.Waypoints is { Length: > 0 } skipped)
+            {
+                n += skipped.Length;
+                tags.Add((view.S(RoutePlanning.Pos(skipped[0]).Horizontal) + new Vector2(12, -24), $"{i + 1} editing", c));
+                end = RoutePlanning.Pos(skipped[^1]);
+                continue;
+            }
             if (seg.Preset == ShotPreset.Route && seg.Waypoints is { Length: > 0 } wps)
             {
                 var first = RoutePlanning.Pos(wps[0]);

@@ -28,8 +28,14 @@ public sealed record SandboxOptions
     public string? Env { get; init; }
     /// <summary>Screen to start on / capture: boot, flight or map.</summary>
     public string? Screen { get; init; }
+    /// <summary>What the boot menu starts in at first: flight, map or brief.</summary>
+    public string? StartIn { get; init; }
     /// <summary>Mission to load in the planner and fly: "example" or a ShotPlan JSON file.</summary>
     public string? Mission { get; init; }
+    /// <summary>A ShotPlan JSON file to open in the map planner (not flown until the operator says so).</summary>
+    public string? Open { get; init; }
+    /// <summary>Screenshots: the step of the opened plan to select in the sidebar (1-based; route steps open on the map).</summary>
+    public int? SelectStep { get; init; }
     /// <summary>Opens the written-brief screen with this request and plans it.</summary>
     public string? Brief { get; init; }
     /// <summary>Screenshots of a brief: take the picture once the model has written this many steps (the live preview).</summary>
@@ -169,6 +175,12 @@ internal sealed class SandboxApp : IDisposable
         _screen = _opt.Screen switch { "map" or "brief" => AppScreen.Map, "boot" => AppScreen.Boot, "flight" => AppScreen.Flight, _ => skipBoot ? AppScreen.Flight : AppScreen.Boot };
         if (_opt.Mission is string mission) LoadMissionOption(mission);
         if (_opt.Brief is string brief) { _screen = AppScreen.Map; Planner.Ask(brief); }
+        if (_opt.Open is string open)
+        {
+            _screen = AppScreen.Map;
+            try { Planner.Open(ShotPlanJson.Deserialize(File.ReadAllText(open)), (_opt.SelectStep ?? 0) - 1); }
+            catch (Exception e) { Banner($"cannot open {open}: {e.Message}", 12); }
+        }
 
         if (shot)
         {
@@ -265,7 +277,7 @@ internal sealed class SandboxApp : IDisposable
     {
         if (_boot is not null && System.Math.Abs(_bootScale - scale) < 0.01f) return;
         int sel = _boot?.Selected ?? -1, wind = _boot?.Wind ?? _windIdx;
-        int startIn = _boot?.StartIn ?? 0;
+        int startIn = _boot?.StartIn ?? _opt.StartIn switch { "map" => 1, "brief" => 2, _ => 0 };
         _boot?.Dispose();
         _boot = new BootMenu(this, _envId, scale) { Wind = wind, StartIn = startIn };
         if (sel >= 0) _boot.Selected = sel;

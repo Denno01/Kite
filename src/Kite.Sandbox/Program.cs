@@ -10,6 +10,8 @@ using Kite.Sandbox;
 //   dotnet run --project src/Kite.Sandbox -- --env default --brief "Gira attorno al boschetto"   map + request planned by the local model
 //   dotnet run --project src/Kite.Sandbox -- --fullscreen       borderless at the monitor's resolution (Alt+Enter toggles)
 //   dotnet run --project src/Kite.Sandbox -- --size 3440x1440    exact window size; --ui-scale 1.6 fixes the UI scale (Ctrl+= / Ctrl+- live)
+//   dotnet run --project src/Kite.Sandbox -- --start-in brief   boot menu with "Written brief" chosen (the launcher's default)
+//   dotnet run --project src/Kite.Sandbox -- --env default --open plan.json   a plan (e.g. from kite-brief plan) in the map, to edit and fly
 //   options: --screen boot|flight|map  --seed N  --wind M/S  --key HEX  --screenshot file.png --at SECONDS --camera chase|orbit|pilot|topdown|gimbal  --auto-arm manual|hold|shot
 
 CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
@@ -31,8 +33,11 @@ for (int i = 0; i < args.Length; i++)
         case "--auto-arm": opt = opt with { AutoArmMode = args[++i] }; break;
         case "--env": opt = opt with { Env = args[++i] }; break;
         case "--screen": opt = opt with { Screen = args[++i] }; break;
+        case "--start-in": opt = opt with { StartIn = args[++i] }; break;
         case "--mission": opt = opt with { Mission = args[++i] }; break;
         case "--brief": opt = opt with { Brief = args[++i] }; break;
+        case "--open": opt = opt with { Open = args[++i] }; break;
+        case "--select-step": opt = opt with { SelectStep = int.Parse(args[++i], CultureInfo.InvariantCulture) }; break;
         case "--shot-at-step": opt = opt with { ShotAtStep = int.Parse(args[++i], CultureInfo.InvariantCulture) }; break;
         case "--wind-tab": opt = opt with { WindTab = args[++i] }; break;
         case "--size":

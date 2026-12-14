@@ -5,9 +5,17 @@ using Raylib_cs;
 namespace Kite.Sandbox;
 
 /// <summary>
-/// Multi-line text box: word wrap, caret (arrows, Home/End, click), Backspace/Delete with key repeat, Ctrl+V paste,
-/// Ctrl+C copy (all), Ctrl+A select all (the next key replaces it), Ctrl+Backspace deletes a word. Enter submits,
-/// Shift+Enter starts a new line. Unicode input (Italian accents, typographic quotes) comes from GetCharPressed.
+/// Multi-line text box with word wrap and a real selection, like an ordinary text field:
+/// <list type="bullet">
+/// <item>mouse: click places the caret, drag selects, Shift+click extends, double click selects a word, triple click
+/// the whole text;</item>
+/// <item>keys: arrows, Home/End, Up/Down (Ctrl+Left/Right by word, Ctrl+Home/End to the ends), Shift with any of them
+/// extends the selection; Ctrl+A selects all;</item>
+/// <item>editing: typing, Backspace or Delete replace the selection; Ctrl+Backspace / Ctrl+Delete delete a word;
+/// Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste; Ctrl+Z undoes, Ctrl+Y (or Ctrl+Shift+Z) redoes.</item>
+/// </list>
+/// Enter submits, Shift+Enter starts a new line. Unicode input (Italian accents, typographic quotes) comes from
+/// GetCharPressed.
 /// </summary>
 internal sealed class TextBox
 {
@@ -16,17 +24,26 @@ internal sealed class TextBox
     public int MaxLength { get; init; } = 1200;
     public string Placeholder { get; init; } = "";
 
-    private int _caret;
-    private bool _all;
+    private int _caret, _anchor;          // the selection is [min, max) of the two; empty when they are equal
+    private bool _dragging;
+    private double _lastClick = -10;
+    private int _clicks;
+    private Vector2 _lastClickAt;
     private float _scroll;
     private double _blinkFrom;
+    private readonly List<(string Text, int Caret)> _undo = [], _redo = [];
+    private bool _typingRun;              // consecutive typed characters undo as one step
+
+    private int SelStart => System.Math.Min(_caret, _anchor);
+    private int SelEnd => System.Math.Max(_caret, _anchor);
+    private bool HasSelection => _caret != _anchor;
 
     public void Set(string text)
     {
+        Snapshot();
         Text = Clean(text);
         if (Text.Length > MaxLength) Text = Text[..MaxLength];
-        _caret = Text.Length;
-        _all = false;
+        _caret = _anchor = Text.Length;
         _blinkFrom = Raylib.GetTime();
     }
 
@@ -34,9 +51,10 @@ internal sealed class TextBox
     public bool Frame(Rectangle r, int size = 15, bool enabled = true)
     {
         bool submit = false;
-        if (Ui.Clicked(r) && enabled) Focused = true;
-        else if (Raylib.IsMouseButtonPressed(MouseButton.Left) && !Ui.Hover(r)) Focused = false;
-        if (!enabled) Focused = false;
+        bool pressed = Raylib.IsMouseButtonPressed(MouseButton.Left);
+        if (pressed && Ui.Hover(r) && enabled) Focused = true;
+        else if (pressed && !Ui.Hover(r)) Focused = false;
+        if (!enabled) { Focused = false; _dragging = false; }
 
         int pad = 10, lineH = (int)(size * 1.08f) + 5;
         float innerW = r.Width - 2 * pad - 6;
@@ -47,42 +65,47 @@ internal sealed class TextBox
             bool ctrl = Raylib.IsKeyDown(KeyboardKey.LeftControl) || Raylib.IsKeyDown(KeyboardKey.RightControl);
             bool shift = Raylib.IsKeyDown(KeyboardKey.LeftShift) || Raylib.IsKeyDown(KeyboardKey.RightShift);
             bool P(KeyboardKey k) => Raylib.IsKeyPressed(k) || Raylib.IsKeyPressedRepeat(k);
-            int before = Text.Length + _caret;
+            string beforeText = Text;
+            int beforeCaret = _caret, beforeAnchor = _anchor;
 
-            if (ctrl && P(KeyboardKey.A)) _all = true;
-            if (ctrl && P(KeyboardKey.C)) Raylib.SetClipboardText(Text);
-            if (ctrl && P(KeyboardKey.V) && Raylib.GetClipboardText_() is string pasted && pasted.Length > 0) Insert(pasted);
+            // moves the caret; Shift keeps the anchor (extends the selection), otherwise the selection collapses
+            void Move(int to) { _caret = System.Math.Clamp(to, 0, Text.Length); if (!shift) _anchor = _caret; _typingRun = false; }
+
+            if (ctrl && P(KeyboardKey.A)) { _anchor = 0; _caret = Text.Length; }
+            if (ctrl && P(KeyboardKey.C) && HasSelection) Raylib.SetClipboardText(Text[SelStart..SelEnd]);
+            if (ctrl && P(KeyboardKey.X) && HasSelection) { Raylib.SetClipboardText(Text[SelStart..SelEnd]); Edit(""); }
+            if (ctrl && P(KeyboardKey.V) && Raylib.GetClipboardText_() is string pasted && pasted.Length > 0) Edit(pasted);
+            if (ctrl && P(KeyboardKey.Z)) { if (shift) Redo(); else Undo(); }
+            if (ctrl && P(KeyboardKey.Y)) Redo();
             if (P(KeyboardKey.Backspace))
             {
-                if (_all) Clear();
-                else if (_caret > 0)
-                {
-                    int from = ctrl ? WordStart(_caret) : _caret - 1;
-                    Text = Text.Remove(from, _caret - from);
-                    _caret = from;
-                }
+                if (!HasSelection && _caret > 0) _anchor = ctrl ? WordStart(_caret) : _caret - 1;
+                if (HasSelection) Edit("");
             }
             if (P(KeyboardKey.Delete))
             {
-                if (_all) Clear();
-                else if (_caret < Text.Length) Text = Text.Remove(_caret, 1);
+                if (!HasSelection && _caret < Text.Length) _anchor = ctrl ? WordEnd(_caret) : _caret + 1;
+                if (HasSelection) Edit("");
             }
-            if (P(KeyboardKey.Left)) { _caret = _all ? 0 : System.Math.Max(0, ctrl ? WordStart(_caret) : _caret - 1); _all = false; }
-            if (P(KeyboardKey.Right)) { _caret = _all ? Text.Length : System.Math.Min(Text.Length, _caret + 1); _all = false; }
-            if (P(KeyboardKey.Home)) { _caret = ctrl ? 0 : LineOf(lines, _caret).Start; _all = false; }
-            if (P(KeyboardKey.End)) { var l = LineOf(lines, _caret); _caret = ctrl ? Text.Length : l.Start + l.Text.TrimEnd('\n').Length; _all = false; }
-            if (P(KeyboardKey.Up) || P(KeyboardKey.Down)) { _caret = Vertical(lines, _caret, P(KeyboardKey.Up) ? -1 : 1, size); _all = false; }
+            if (P(KeyboardKey.Left))
+                Move(HasSelection && !shift ? SelStart : ctrl ? WordStart(_caret) : _caret - 1);
+            if (P(KeyboardKey.Right))
+                Move(HasSelection && !shift ? SelEnd : ctrl ? WordEnd(_caret) : _caret + 1);
+            if (P(KeyboardKey.Home)) Move(ctrl ? 0 : LineOf(lines, _caret).Start);
+            if (P(KeyboardKey.End)) { var l = LineOf(lines, _caret); Move(ctrl ? Text.Length : l.Start + l.Text.TrimEnd('\n').Length); }
+            if (P(KeyboardKey.Up)) Move(Vertical(lines, _caret, -1, size));
+            if (P(KeyboardKey.Down)) Move(Vertical(lines, _caret, 1, size));
             if (P(KeyboardKey.Enter) || P(KeyboardKey.KpEnter))
             {
-                if (shift) Insert("\n");
+                if (shift) Edit("\n");
                 else submit = true;
             }
             int ch;
             var typed = new StringBuilder();
             while ((ch = Raylib.GetCharPressed()) > 0)
                 if (ch >= 32 && !ctrl) typed.Append(char.ConvertFromUtf32(ch));
-            if (typed.Length > 0) Insert(typed.ToString());
-            if (Text.Length + _caret != before) _blinkFrom = Raylib.GetTime();
+            if (typed.Length > 0) Edit(typed.ToString(), typing: true);
+            if (Text != beforeText || _caret != beforeCaret || _anchor != beforeAnchor) _blinkFrom = Raylib.GetTime();
             lines = Layout(Text, innerW, size);
         }
 
@@ -102,47 +125,118 @@ internal sealed class TextBox
         if (Ui.Hover(r)) _scroll -= Raylib.GetMouseWheelMove() * lineH * 2;
         _scroll = System.Math.Clamp(_scroll, 0, System.Math.Max(0, contentH - viewH));
 
+        float x0 = r.X + pad, y0 = r.Y + pad - _scroll;
+
+        // ---- mouse: click, Shift+click, drag, double and triple click ----
+        if (enabled)
+        {
+            var m = Raylib.GetMousePosition();
+            int Hit()
+            {
+                int li = System.Math.Clamp((int)System.Math.Floor((m.Y - y0) / lineH), 0, lines.Count - 1);
+                return NearestIndex(lines[li], m.X - x0, size);
+            }
+            if (pressed && Ui.Hover(r))
+            {
+                double now = Raylib.GetTime();
+                _clicks = now - _lastClick < 0.4 && Vector2.Distance(m, _lastClickAt) < 6 ? _clicks + 1 : 1;
+                _lastClick = now;
+                _lastClickAt = m;
+                int at = Hit();
+                bool shift = Raylib.IsKeyDown(KeyboardKey.LeftShift) || Raylib.IsKeyDown(KeyboardKey.RightShift);
+                if (_clicks == 2) { _anchor = WordStartAt(at); _caret = WordEndAt(at); _dragging = false; }
+                else if (_clicks >= 3) { _anchor = 0; _caret = Text.Length; _dragging = false; }
+                else { _caret = at; if (!shift) _anchor = at; _dragging = true; }
+                _typingRun = false;
+                _blinkFrom = now;
+            }
+            else if (_dragging && Raylib.IsMouseButtonDown(MouseButton.Left))
+            {
+                _caret = Hit();
+                // dragging above or below the box scrolls it
+                if (m.Y < r.Y) _scroll -= lineH * 0.5f;
+                if (m.Y > r.Y + r.Height) _scroll += lineH * 0.5f;
+            }
+            if (!Raylib.IsMouseButtonDown(MouseButton.Left)) _dragging = false;
+        }
+
         var clip = new Rectangle(r.X + 2, r.Y + 2, r.Width - 4, r.Height - 4);
         var outer = Ui.ClipRect;
         Ui.BeginClip(clip);
-        float x0 = r.X + pad, y0 = r.Y + pad - _scroll;
         if (Text.Length == 0 && !Focused)
             Ui.Wrapped(Placeholder, (int)x0, (int)y0, (int)innerW, size, Ui.Faint, 5);
-        if (_all && Text.Length > 0)
+        if (HasSelection)
+        {
+            // the selected part of each line
+            int s0 = SelStart, s1 = SelEnd;
             for (int i = 0; i < lines.Count; i++)
-                Raylib.DrawRectangle((int)x0 - 2, (int)(y0 + i * lineH) - 1, Ui.Measure(lines[i].Text.TrimEnd('\n'), size) + 4, lineH, Ui.A(Ui.Accent, 0.35f));
+            {
+                string t = lines[i].Text.TrimEnd('\n');
+                int a = System.Math.Clamp(s0 - lines[i].Start, 0, t.Length), b = System.Math.Clamp(s1 - lines[i].Start, 0, lines[i].Text.Length);
+                bool newline = b > t.Length;   // the selection runs on past this line's end
+                b = System.Math.Min(b, t.Length);
+                if (b < a || (b == a && !newline)) continue;
+                float xa = Ui.Measure(t[..a], size), xb = Ui.Measure(t[..b], size) + (newline ? 6 : 0);
+                Raylib.DrawRectangle((int)(x0 + xa), (int)(y0 + i * lineH) - 1, System.Math.Max(2, (int)(xb - xa)), lineH, Ui.A(Ui.Accent, Focused ? 0.38f : 0.2f));
+            }
+        }
         for (int i = 0; i < lines.Count; i++)
             Ui.Text(lines[i].Text.TrimEnd('\n'), x0, y0 + i * lineH, size, enabled ? Ui.Fg : Ui.Dim);
         if (Focused && ((Raylib.GetTime() - _blinkFrom) % 1.0) < 0.6)
+        {
+            (cl, cx) = CaretAt(lines, _caret, size);
             Raylib.DrawRectangle((int)(x0 + cx), (int)(y0 + cl * lineH), 2, lineH - 2, Ui.Accent);
+        }
         Ui.EndClip();
         if (outer is Rectangle o) Ui.BeginClip(o);
 
-        // click to place the caret
-        if (enabled && Ui.Clicked(r))
-        {
-            var m = Raylib.GetMousePosition();
-            int li = System.Math.Clamp((int)((m.Y - y0) / lineH), 0, lines.Count - 1);
-            _caret = NearestIndex(lines[li], m.X - x0, size);
-            _all = false;
-            _blinkFrom = Raylib.GetTime();
-        }
         if (Text.Length > MaxLength * 0.9)
             Ui.Text($"{Text.Length}/{MaxLength}", r.X + r.Width - 64, r.Y + r.Height - 18, 11, Text.Length >= MaxLength ? Ui.Bad : Ui.Faint);
         return submit;
     }
 
-    private void Clear() { Text = ""; _caret = 0; _all = false; }
-
-    private void Insert(string s)
+    /// <summary>Replaces the selection (or inserts at the caret) with <paramref name="s"/>.</summary>
+    private void Edit(string s, bool typing = false)
     {
         s = Clean(s);
-        if (_all) { Text = ""; _caret = 0; _all = false; }
-        int room = MaxLength - Text.Length;
-        if (room <= 0) return;
-        if (s.Length > room) s = s[..room];
-        Text = Text.Insert(_caret, s);
-        _caret += s.Length;
+        // a run of typed characters is one undo step; anything else starts a new one
+        if (!typing || !_typingRun || HasSelection) Snapshot();
+        _typingRun = typing;
+        int a = SelStart, b = SelEnd;
+        int room = MaxLength - (Text.Length - (b - a));
+        if (s.Length > room) s = s[..System.Math.Max(0, room)];
+        Text = Text.Remove(a, b - a).Insert(a, s);
+        _caret = _anchor = a + s.Length;
+    }
+
+    private void Snapshot()
+    {
+        if (_undo.Count > 0 && _undo[^1].Text == Text) return;
+        _undo.Add((Text, _caret));
+        if (_undo.Count > 200) _undo.RemoveAt(0);
+        _redo.Clear();
+    }
+
+    private void Undo()
+    {
+        _typingRun = false;
+        if (_undo.Count == 0) return;
+        var (t, c) = _undo[^1];
+        _undo.RemoveAt(_undo.Count - 1);
+        _redo.Add((Text, _caret));
+        Text = t;
+        _caret = _anchor = System.Math.Min(c, t.Length);
+    }
+
+    private void Redo()
+    {
+        _typingRun = false;
+        if (_redo.Count == 0) return;
+        var (t, c) = _redo[^1];
+        _redo.RemoveAt(_redo.Count - 1);
+        _undo.Add((Text, _caret));
+        Text = t;
+        _caret = _anchor = System.Math.Min(c, t.Length);
     }
 
     /// <summary>Normalises pasted text: CRLF to LF, tabs to spaces, no other control characters.</summary>
@@ -154,10 +248,36 @@ internal sealed class TextBox
         return sb.ToString();
     }
 
+    private static bool IsWord(char c) => char.IsLetterOrDigit(c) || c == '\'' || c == '’' || c == '_';
+
+    /// <summary>Ctrl+Left / Ctrl+Backspace: back over spaces, then over the word.</summary>
     private int WordStart(int i)
     {
         while (i > 0 && char.IsWhiteSpace(Text[i - 1])) i--;
         while (i > 0 && !char.IsWhiteSpace(Text[i - 1])) i--;
+        return i;
+    }
+
+    /// <summary>Ctrl+Right / Ctrl+Delete: over the word, then over the spaces after it.</summary>
+    private int WordEnd(int i)
+    {
+        while (i < Text.Length && !char.IsWhiteSpace(Text[i])) i++;
+        while (i < Text.Length && char.IsWhiteSpace(Text[i])) i++;
+        return i;
+    }
+
+    /// <summary>Double click: the word (letters, digits, apostrophes) around index <paramref name="i"/>.</summary>
+    private int WordStartAt(int i)
+    {
+        if (i < Text.Length && !IsWord(Text[i]) && (i == 0 || !IsWord(Text[i - 1]))) return i;
+        while (i > 0 && IsWord(Text[i - 1])) i--;
+        return i;
+    }
+
+    private int WordEndAt(int i)
+    {
+        if (i < Text.Length && !IsWord(Text[i]) && (i == 0 || !IsWord(Text[i - 1]))) return System.Math.Min(Text.Length, i + 1);
+        while (i < Text.Length && IsWord(Text[i])) i++;
         return i;
     }
 

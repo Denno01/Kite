@@ -16,7 +16,7 @@ namespace Kite.Sandbox;
 /// memory and against the map's buildings, and flown as a <see cref="ShotPreset.Route"/> plan through the laptop:
 /// the fly-by-wire still validates every objective.
 /// </summary>
-internal sealed class MissionPlanner
+internal sealed partial class MissionPlanner
 {
     public enum Tool { Select, Waypoint, Target }
 
@@ -36,7 +36,8 @@ internal sealed class MissionPlanner
     /// <summary>The plan's camera setup (from a loaded plan: the planner does not edit it yet).</summary>
     public CameraSetup? PlanCamera { get; private set; }
 
-    private sealed record Draft(Waypoint[] W, RecordTarget[] T, PlanEndAction E, bool Ind, OperatingCategory C);
+    /// <summary>An undo step: the route or the step being edited, targets and settings, and the plan from the brief.</summary>
+    private sealed record Draft(Waypoint[] W, RecordTarget[] T, PlanEndAction E, bool Ind, OperatingCategory C, ShotPlan? Aw, int Seg, bool Edited, BriefRun? Run);
     private const string FixedDirection = "@direction";
     public string EnvironmentId { get; }
 
@@ -168,7 +169,7 @@ internal sealed class MissionPlanner
     // model
     // ==================================================================================================================
 
-    private Draft Snapshot() => new(Waypoints.ToArray(), Targets.ToArray(), EndAction, IndependentCamera, Category);
+    private Draft Snapshot() => new(Waypoints.ToArray(), Targets.ToArray(), EndAction, IndependentCamera, Category, _asWritten, _editSeg, _planEdited, _loaded);
 
     private void PushUndo() { _undo.Push(Snapshot()); if (_undo.Count > 100) { var keep = _undo.Take(60).Reverse().ToList(); _undo.Clear(); keep.ForEach(_undo.Push); } }
 
@@ -179,17 +180,26 @@ internal sealed class MissionPlanner
         EndAction = s.E;
         IndependentCamera = s.Ind;
         Category = s.C;
+        _asWritten = s.Aw;
+        _editSeg = s.Aw is null ? -1 : s.Seg;
+        if (_editSeg >= 0) _editStart = StartOfStep(s.Aw!, _editSeg);
+        _checkKey = "";
+        _planEdited = s.Edited;
+        _loaded = s.Run;
+        _planVersion++;
+        if (_selStep >= (_asWritten?.Segments.Length ?? 0)) _selStep = -1;
         _sel = System.Math.Min(_sel, Waypoints.Count - 1);
         if (_selTarget is not null && Targets.All(t => t.Id != _selTarget)) _selTarget = null;
     }
 
-    public void Clear() { PushUndo(); Waypoints.Clear(); Targets.Clear(); _sel = -1; _selTarget = null; _asWritten = null; _loaded = null; }
+    public void Clear() { PushUndo(); Waypoints.Clear(); Targets.Clear(); _sel = -1; _selTarget = null; _asWritten = null; _loaded = null; ResetSteps(); }
 
     public void Load(ShotPlan plan)
     {
         PushUndo();
         Waypoints.Clear(); Targets.Clear();
         _loaded = null;
+        ResetSteps();
         // the planner edits a single route; anything else (a route then a follow, several routes) is shown and flown as written
         bool single = plan.Segments.Length == 1 && plan.Segments[0].Preset == ShotPreset.Route;
         _asWritten = single || plan.Segments.Length == 0 ? null : plan;
@@ -251,7 +261,8 @@ internal sealed class MissionPlanner
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(MissionFile)!);
-            File.WriteAllText(MissionFile, ShotPlanJson.Serialize(AsWritten is { } aw ? aw with { EndAction = EndAction, Category = Category } : ToPlan()));
+            if (EditingStep) CommitStepEdit();
+            File.WriteAllText(MissionFile, ShotPlanJson.Serialize(AsWritten is { } aw ? aw with { EndAction = EndAction, Category = Category, Targets = Targets.ToArray() } : ToPlan()));
             Toast($"Saved to missions/{EnvironmentId}.json");
         }
         catch (Exception ex) { Toast("Save failed: " + ex.Message); }
@@ -277,6 +288,8 @@ internal sealed class MissionPlanner
     private Vec3 RouteStart()
     {
         var host = _app.Host;
+        // a step of a plan from the brief starts where the step before it ends
+        if (EditingStep) return _editStart;
         double h = Waypoints.Count > 0 ? Waypoints[0].HeightM : 30;
         return host.Airborne ? host.World.Truth.Position : new Vec3(0, 0, -System.Math.Min(h, 30));
     }
@@ -286,7 +299,7 @@ internal sealed class MissionPlanner
 
     private void Recheck()
     {
-        if (_asWritten is not null && Waypoints.Count > 0) { _asWritten = null; _loaded = null; }
+        if (_asWritten is not null && Waypoints.Count > 0 && _editSeg < 0) { _asWritten = null; _loaded = null; }
         var key = string.Join(";", Waypoints.Select(w => $"{w.North:F1},{w.East:F1},{w.HeightM},{w.SpeedMps},{w.HoldS},{w.TurnRadiusM},{w.LookAt},{w.Camera}"))
                   + "|" + string.Join(";", Targets.Select(t => $"{t.Id}:{t.Briefed}")) + "|" + EndAction + "|" + Category + "|" + (_app.Host.Airborne ? "air" : "ground");
         if (key == _checkKey) return;
@@ -318,6 +331,7 @@ internal sealed class MissionPlanner
         if (Waypoints.Count == 0 && _asWritten is null && !Brief.Busy && host.Laptop.ActivePlan is { } ap && ap.Segments.Any(s => s.Preset == ShotPreset.Route)) Load(ap);
         UpdateBrief();
         Recheck();
+        RecheckPlan();
         float pw = System.Math.Max(320, System.Math.Min(820, View.Rect.Width - 28 - 250));
         _promptR = new Rectangle(View.Rect.X + 14, View.Rect.Y + View.Rect.Height - 14 - 104, pw, 104);
 
@@ -332,7 +346,12 @@ internal sealed class MissionPlanner
         // while the model writes: its route so far; a plan shown as written; else the route being edited
         var live = Brief.Current is { Busy: true } cur ? cur.Preview : null;
         if (live is not null) PlanOverlay.Draw(View, live, host, Layers.Labels, pen: true);
-        else if (AsWritten is { } aw) PlanOverlay.Draw(View, aw, host, Layers.Labels);
+        else if (_asWritten is not null && (AsWritten is not null || EditingStep))
+        {
+            // the plan from the brief; the step being edited is drawn (and dragged) as an ordinary route
+            PlanOverlay.Draw(View, ShownPlan!, host, Layers.Labels, skip: _editSeg, focus: _selStep);
+            if (EditingStep) DrawRoute();
+        }
         else DrawRoute();
         MapRenderer.Live(View, host, _app.Trail, _app.TrackedId, Layers);
         MapRenderer.End();
@@ -485,6 +504,9 @@ internal sealed class MissionPlanner
         {
             _press = m;
             _moved = false;
+            // a waypoint of the plan from the brief: its step opens for editing, and the drag below moves the waypoint
+            var (ps, pk) = HitPlanWaypoint(m);
+            if (HitWaypoint(m) < 0 && ps >= 0) BeginStepEdit(ps, pk);
             _pressSnapshot = Snapshot();
             int wi = HitWaypoint(m);
             var ti = HitTarget(m);
@@ -495,8 +517,15 @@ internal sealed class MissionPlanner
                 var world = View.W(m);
                 switch (CurrentTool)
                 {
+                    case Tool.Waypoint when _asWritten is { } awp && _editSeg < 0
+                                            && !(_selStep >= 0 && _selStep < awp.Segments.Length && awp.Segments[_selStep].Preset == ShotPreset.Route):
+                        // a plan from the brief is not replaced by a stray click: waypoints go into a route step
+                        Toast("Select a route step in the sidebar to add waypoints to it, or Clear to draw a new route");
+                        _panning = true;
+                        break;
                     case Tool.Waypoint:
                     {
+                        if (_asWritten is not null && _editSeg < 0) BeginStepEdit(_selStep, -1);
                         PushUndo();
                         var prev = _sel >= 0 && _sel < Waypoints.Count ? Waypoints[_sel] : Waypoints.LastOrDefault();
                         var wp = new Waypoint
@@ -796,7 +825,7 @@ internal sealed class MissionPlanner
         int errors = _issues.Count(i => i.Level == RouteIssueLevel.Error), warnings = _issues.Count - errors;
         int geomErrors = GeometryErrors.Count(), catErrors = errors - geomErrors;
         string ready = Category == OperatingCategory.Specific ? "READY · SPECIFIC" : "READY · A3";
-        var (chip, cc) = AsWritten is { } awp ? (_loaded?.Result?.Ok == false ? "BRIEF PLAN · PROBLEMS" : $"BRIEF PLAN · {awp.Segments.Length} STEPS", _loaded?.Result?.Ok == false ? Ui.Warn : Ui.Accent)
+        var (chip, cc) = AsWritten is { } awp ? (!PlanOk ? "BRIEF PLAN · PROBLEMS" : $"BRIEF PLAN · {awp.Segments.Length} STEPS", !PlanOk ? Ui.Warn : Ui.Accent)
             : Waypoints.Count == 0 ? ("EMPTY", Ui.Faint)
             : geomErrors == 0 && catErrors > 0 ? ("OPEN A3 · TOO CLOSE TO AREAS", Ui.Warn)
             : geomErrors > 0 ? ($"{geomErrors} ERROR{(geomErrors > 1 ? "S" : "")}" + (catErrors > 0 ? " + A3" : ""), Ui.Bad) : errors > 0 ? ($"{errors} ERROR{(errors > 1 ? "S" : "")}", Ui.Bad) : warnings > 0 ? (ready + " · WARNINGS", Ui.Warn) : (ready, Ui.Good);
@@ -823,15 +852,35 @@ internal sealed class MissionPlanner
 
         y = BriefCard(x, y, cw);
 
-        // ---- route list ----
-        Ui.SectionTitle($"Route · {Waypoints.Count} waypoint{(Waypoints.Count == 1 ? "" : "s")}", x, y, x + cw - 178);
-        bool ind = Ui.Toggle(new Rectangle(x + cw - 170, y - 6, 170, 24), "Independent camera", IndependentCamera, true, 12);
-        if (ind != IndependentCamera) { PushUndo(); IndependentCamera = ind; Toast(ind ? "Independent camera: the nose follows the route, the gimbal aims the camera" : "Coupled camera: the drone turns to point the camera"); }
-        y += 24;
+        // ---- the plan from the brief, step by step (click one to change it) ----
+        if (_asWritten is not null) y = PlanSteps(x, y, cw);
+
+        // ---- route list (or the waypoints of the step being edited) ----
         const int rowH = 24, rows = 6;
+        if (EditingStep)
+        {
+            Ui.SectionTitle($"Step {_editSeg + 1} · {Waypoints.Count} waypoint{(Waypoints.Count == 1 ? "" : "s")}", x, y, x + cw - 90);
+            if (Ui.Button(new Rectangle(x + cw - 82, y - 5, 82, 22), "Done", Ui.Style.Primary, true, 12)) CommitStepEdit();
+            y += 24;
+        }
+        else if (AsWritten is null)
+        {
+            Ui.SectionTitle($"Route · {Waypoints.Count} waypoint{(Waypoints.Count == 1 ? "" : "s")}", x, y, x + cw - 178);
+            bool ind = Ui.Toggle(new Rectangle(x + cw - 170, y - 6, 170, 24), "Independent camera", IndependentCamera, true, 12);
+            if (ind != IndependentCamera) { PushUndo(); IndependentCamera = ind; Toast(ind ? "Independent camera: the nose follows the route, the gimbal aims the camera" : "Coupled camera: the drone turns to point the camera"); }
+            y += 24;
+        }
         if (AsWritten is not null)
         {
-            y += Ui.Wrapped("The plan from the brief is shown on the map. Draw waypoints to start your own route instead.", x, y, cw, 13, Ui.Dim) + 6;
+            // the steps above stand for the route
+        }
+        else if (Waypoints.Count == 0 && _shown is null && !Brief.Busy && !EditingStep)
+        {
+            y = QuickStart(x, y, cw);
+        }
+        else if (Waypoints.Count == 0 && EditingStep)
+        {
+            y += Ui.Wrapped("No waypoints left: click on the map to add some, or Done to remove the step.", x, y, cw, 13, Ui.Dim) + 6;
         }
         else if (Waypoints.Count == 0)
         {
@@ -1025,9 +1074,9 @@ internal sealed class MissionPlanner
             Ui.Text($"{(e.DistanceM >= 1000 ? $"{e.DistanceM / 1000:F2} km" : $"{e.DistanceM:F0} m")}   ·   {dur}   ·   ~{e.BatteryFraction * 100:F0} % battery", x, y, 14, e.BatteryFraction > 0.6 ? Ui.Warn : Ui.Fg);
             y += 24;
         }
-        else if (AsWritten is not null && _loaded?.Result is { } lr)
+        else if (AsWritten is not null && (_planEdited ? _planCheck?.DurationS : _loaded?.Result?.EstimatedDurationS) is double planS)
         {
-            Ui.Text($"about {lr.EstimatedDurationS / 60:0.0} min of flight (estimate from the brief)", x, y, 14, Ui.Fg);
+            Ui.Text($"about {planS / 60:0.0} min of flight ({(_planEdited ? "the edited plan" : "estimate from the brief")})", x, y, 14, Ui.Fg);
             y += 24;
         }
         Ui.Text("At the end", x, y + 6, 14, Ui.Dim);
@@ -1072,16 +1121,17 @@ internal sealed class MissionPlanner
         {
             bool asWritten = AsWritten is not null;
             bool checksOk = _loaded?.AllConfirmed ?? true;
-            bool planOk = asWritten ? _loaded is null || _loaded.Result?.Ok == true : Waypoints.Count > 0 && errors == 0;
+            bool planOk = asWritten ? PlanOk : Waypoints.Count > 0 && errors == 0;
             bool can = planOk && checksOk && _app.Bridge is null;
-            string label = can ? (asWritten ? "FLY THE PLAN   Enter" : "FLY MISSION   Enter")
+            string label = EditingStep ? $"DONE WITH STEP {_editSeg + 1}   Enter"
+                : can ? (asWritten ? "FLY THE PLAN   Enter" : "FLY MISSION   Enter")
                 : _app.Bridge is not null ? "EXTERNAL AI MODE"
                 : !planOk && asWritten ? "THE PLAN HAS PROBLEMS"
                 : !planOk && Waypoints.Count == 0 ? "ASK THE MODEL OR ADD WAYPOINTS"
                 : !planOk && geomErrors == 0 ? "OPEN A3: TOO CLOSE TO AREAS (SEE CHECK)"
                 : !planOk ? "FIX THE RED ERRORS TO FLY"
                 : "CONFIRM THE CHECKS ABOVE";
-            if (Ui.Button(new Rectangle(x, by, cw, 40), label, Ui.Style.Primary, can, 16)) Fly();
+            if (Ui.Button(new Rectangle(x, by, cw, 40), label, Ui.Style.Primary, can || EditingStep, 16)) Fly();
         }
         by += 50;
         float bw = (cw - 3 * 8) / 4f;
@@ -1280,22 +1330,12 @@ internal sealed class MissionPlanner
         bool isLoaded = _loaded == run;
         if (r.Plan is { } plan && isLoaded)
         {
-            if (AsWritten is not null)
-            {
-                for (int i = 0; i < plan.Segments.Length; i++)
-                {
-                    Raylib.DrawCircle(x + 8, y + 8, 7, PlanOverlay.SegmentColor(i));
-                    Ui.TextCentered((i + 1).ToString(inv), new Rectangle(x + 1, y + 1, 14, 14), 10, new Color(12, 16, 24, 255));
-                    y += Ui.Wrapped(BriefSession.StepText(plan, plan.Segments[i], run.Pipeline.Map), x + 22, y + 1, cw - 22, 12, Ui.Fg, 2) + 3;
-                }
-                y += Ui.Wrapped("Shots of a moving subject are flown as written; to edit by hand, ask for a route only.", x, y, cw, 11, Ui.Faint, 2) + 4;
-            }
-            else y += Ui.Wrapped("Loaded as the route below: drag, add or delete waypoints like any route.", x, y, cw, 11, Ui.Faint, 2) + 4;
+            if (_asWritten is null) y += Ui.Wrapped("Loaded as the route below: drag, add or delete waypoints like any route.", x, y, cw, 11, Ui.Faint, 2) + 4;
             if (BriefSession.CameraText(plan) is string cam) y += Ui.Wrapped("camera: " + cam, x, y, cw, 12, CamColor, 2) + 4;
         }
-        if (r.Problems.Count > 0)
+        if (r.Problems.Count > 0 && !(isLoaded && _planEdited))
         {
-            Ui.Text("The model could not fix:", x, y, 12, Ui.Bad); y += 17;
+            Ui.Text("The model could not fix (edit the steps below, or change the request):", x, y, 12, Ui.Bad); y += 17;
             foreach (var pr in r.Problems.Take(4)) { Raylib.DrawCircle(x + 4, y + 7, 3, Ui.Bad); y += Ui.Wrapped(pr, x + 14, y, cw - 14, 12, Ui.Bad, 2) + 3; }
             if (r.Problems.Count > 4) { Ui.Text($"+{r.Problems.Count - 4} more (see the log)", x + 14, y, 11, Ui.Faint); y += 15; }
             y += 4;
@@ -1347,6 +1387,45 @@ internal sealed class MissionPlanner
 
     private static readonly Color CamColor = new(255, 214, 90, 255);
 
+    /// <summary>The empty planner: how a written brief becomes a flight, and requests a click puts in the request box.</summary>
+    private int QuickStart(int x, int y, int cw)
+    {
+        string[] steps =
+        [
+            "Write what to film in the box at the bottom of the map, in Italian or English, then PLAN IT (Enter).",
+            "Look at the route on the map and tick what only you can confirm: consent of the people filmed, the category.",
+            "FLY THE PLAN (Enter): the drone arms, takes off and flies it. The sticks, LAND (G) or FORCE LAND take over at any time.",
+        ];
+        for (int i = 0; i < steps.Length; i++)
+        {
+            Raylib.DrawCircle(x + 9, y + 9, 9, Ui.Accent);
+            Ui.TextCentered((i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture), new Rectangle(x, y, 18, 18), 12, Color.White);
+            y += System.Math.Max(20, Ui.Wrapped(steps[i], x + 28, y + 1, cw - 28, 13, Ui.Fg, 3)) + 6;
+        }
+        y += 6;
+        Ui.SectionTitle("Try one: click, then PLAN IT", x, y, x + cw);
+        y += 22;
+        foreach (var (title, request) in BriefSession.Guided(EnvironmentId))
+        {
+            int lines = Ui.WrapLines("«" + request + "»", cw - 16, 12).Count;
+            var row = new Rectangle(x, y - 4, cw, 22 + lines * 16);
+            bool hov = Ui.Hover(row);
+            Ui.Box(row, hov ? new Color(34, 40, 54, 255) : new Color(22, 26, 36, 255), 0.15f);
+            if (hov) Raylib.SetMouseCursor(MouseCursor.PointingHand);
+            Ui.Text(title, x + 8, y, 12, hov ? Ui.Fg : Ui.Accent);
+            Ui.Wrapped("«" + request + "»", x + 8, y + 17, cw - 16, 12, Ui.Dim, 3);
+            if (hov && Raylib.IsMouseButtonPressed(MouseButton.Left))
+            {
+                _prompt.Set(request);
+                _prompt.Focused = true;
+            }
+            y += (int)row.Height + 4;
+        }
+        y += 2;
+        y += Ui.Wrapped("Or draw the route yourself: Waypoint tool (W), click on the map. Example loads a finished mission.", x, y, cw, 11, Ui.Faint, 2) + 6;
+        return y;
+    }
+
     private static double Mod360(double d) => ((d % 360) + 360) % 360;
 
     /// <summary>Compass course of the leg that ends at waypoint <paramref name="i"/> (from home for the first).</summary>
@@ -1360,12 +1439,16 @@ internal sealed class MissionPlanner
 
     private void Fly()
     {
+        if (EditingStep) { CommitStepEdit(); Toast(PlanOk ? "Step updated: FLY THE PLAN (Enter) flies it" : "Step updated: the plan still has problems (sidebar)"); return; }
         Recheck();
+        RecheckPlan();
         if (_loaded is { AllConfirmed: false }) { Toast("Confirm the checks from the brief first (sidebar)"); return; }
         if (AsWritten is { } aw)
         {
-            if (_loaded is { Result.Ok: false }) { Toast("The plan from the brief still has problems: change the request and ask again"); return; }
-            var plan = (_loaded is not null ? BriefSession.Confirmed(_loaded) : aw) with { EndAction = EndAction, Category = Category };
+            if (!PlanOk) { Toast(_planEdited ? "The edited plan has problems: see the steps in the sidebar" : "The plan has problems: edit its steps in the sidebar, or change the request and ask again"); return; }
+            // edited by hand: the plan as the planner checked it (curves fitted to the map); else the model's
+            var basePlan = (_planEdited && _planCheck is { } pc ? pc.Fitted : aw) with { Targets = Targets.ToArray() };
+            var plan = (_loaded is not null ? BriefSession.Confirmed(_loaded, basePlan) : basePlan) with { EndAction = EndAction, Category = Category };
             foreach (var t in plan.Targets ?? []) if (t.SubjectId is string id && t.Briefed) Brief.Briefed.Add(id);
             _app.LaunchMission(plan);
             return;

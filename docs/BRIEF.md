@@ -103,10 +103,16 @@ the software draws and checks, the operator approves.
 ## In the sandbox (the tester's way)
 
 The request box sits at the bottom of the map planner. Press **F3** in the 3D view (or pick *Written brief* in the start
-menu, or press B there) and the map opens with the cursor in it.
+menu, or press B there) and the map opens with the cursor in it. `Avvia Kite.cmd` (repository root) builds the sandbox
+and opens the start menu with *Written brief* chosen; the testers' guide in Italian is [GUIDA.md](GUIDA.md).
+
+An empty planner shows the three steps (ask, check, fly) and **Try one**: requests that pass the evaluation suite with
+the built-in model, one click puts them in the box.
 
 1. **Ask**: type or paste (Ctrl+V) what to film, in Italian or English. Enter (or *PLAN IT*) sends it; Shift+Enter
-   starts a new line; *try an example* fills one in. The dot next to the model's name is green when the server answers
+   starts a new line; *try an example* fills one in. The box selects like any text field (drag, double click for a
+   word, triple click for all, Shift with the arrows, Ctrl+A), Ctrl+C/X/V work on the selection, Ctrl+Z/Ctrl+Y undo
+   and redo. The dot next to the model's name is green when the server answers
    (`kite-llm.json`; without it, the built-in model once downloaded, else LM Studio on port 1234); a click on the name
    picks another model the server offers. On a PC without a model the bar offers **Download the model (7.0 GB)** (see
    *The built-in model* below).
@@ -116,11 +122,24 @@ menu, or press B there) and the map opens with the cursor in it.
 3. **The result**:
    * a single route becomes the planner's route: waypoints you can drag, add and delete, with the usual pre-flight
      check; *FLY MISSION*.
-   * a plan with shots of a moving subject (follow, orbit a person...) or several routes is shown and flown as written:
-     *FLY THE PLAN*.
-   The sidebar's *From the written brief* card has the summary, the steps, the camera settings, what the model could
-   not fix and the software's adjustments. *Answer in the request box* is for the model's questions.
-4. **Only you can confirm these**: consent, Specific category, crowded places, ND filter. Tick each one before flying.
+   * a plan with shots of a moving subject (follow, orbit a person...) or several routes keeps its steps (*Plan · N
+     steps* in the sidebar, each in its colour on the map): *FLY THE PLAN*.
+   The sidebar's *From the written brief* card has the summary, the camera settings, what the model could not fix and
+   the software's adjustments. *Answer in the request box* is for the model's questions.
+4. **Edit it** (optional): a click on a step selects it, and the other steps fade on the map.
+   * A route step (an orbit of a place, a goto, a road) opens on the map with *Edit on the map*, or as soon as one of
+     its waypoints is dragged. It is then an ordinary route: drag, insert (click a leg with the Waypoint tool),
+     delete, height, speed, hover and camera per waypoint. It is checked from where the step before it ends. *Done*
+     (or Enter) puts it back in the plan; a step left without waypoints is removed.
+   * A shot of a subject gets steppers: distance and height (follow), radius and height (orbit), start and end
+     (dolly, reveal), the duration, or the longest wait for its event (*until*).
+   * *Move up*, *Move down* and *Delete step* reorder and remove steps; Ctrl+Z takes back any change.
+
+   Once edited, the model's verdict no longer applies: the planner checks the whole plan itself (each route fitted to
+   the map from where its step starts, the route check, the plan's rules, the camera, one battery) and shows *Your
+   edits check out* or *To fix before flying*. A problem the model could not fix can be fixed by moving a waypoint.
+   The plan flown is the one checked, with the curves fitted.
+5. **Only you can confirm these**: consent, Specific category, crowded places, ND filter. Tick each one before flying.
    Ticking a consent check also marks that subject as briefed in the route.
 
 **Errors on the map**:
@@ -141,6 +160,8 @@ folder. It is git-ignored, so testers zip it and send it back.
 ```powershell
 # the map with a request already sent to the model
 dotnet run --project src/Kite.Sandbox -- --env citylife --brief "Gira attorno a Torre Generali, poi segui il jogger"
+# a saved plan (kite-brief plan --out, or logs/brief/.../plan.json) opened to edit; it flies only from FLY THE PLAN
+dotnet run --project src/Kite.Sandbox -- --env citylife --open logs/brief/<time>-citylife/plan.json
 ```
 
 ## Running it from the command line

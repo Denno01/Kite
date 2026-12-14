@@ -83,7 +83,7 @@ $settings = @"
 "@
 [IO.File]::WriteAllText((Join-Path $Out 'kite-llm.json'), $settings, (New-Object Text.UTF8Encoding $false))
 
-$launcher = "@echo off`r`ncd /d `"%~dp0`"`r`nstart `"`" Kite.Sandbox.exe %*`r`n"
+$launcher = "@echo off`r`ncd /d `"%~dp0`"`r`nstart `"`" Kite.Sandbox.exe --start-in brief %*`r`n"
 [IO.File]::WriteAllText((Join-Path $Out 'Kite.cmd'), $launcher, (New-Object Text.ASCIIEncoding))
 
 $readme = @"
@@ -99,6 +99,8 @@ verificato prima dell'uso. In alternativa, da riga di comando: kite-brief.exe se
 Requisiti: Windows 10 o 11 a 64 bit; scheda video con circa 8 GB di memoria (AMD, NVIDIA o Intel, driver
 aggiornati). Senza scheda adatta il modello gira sul processore, molto piu' lentamente.
 
+Guida completa (avvio, richieste, come correggere il piano, cosa mandarci): GUIDA.md.
+
 Le richieste, le risposte del modello e i piani finiscono in logs\brief\: mandaci quella cartella insieme
 alle tue osservazioni.
 
@@ -111,6 +113,7 @@ Licenze: LICENSE (Kite, MIT), llama\ (llama.cpp, MIT), il modello secondo la sua
 "@
 [IO.File]::WriteAllText((Join-Path $Out 'LEGGIMI.txt'), $readme, (New-Object Text.UTF8Encoding $true))
 Copy-Item 'LICENSE' (Join-Path $Out 'LICENSE')
+Copy-Item 'docs\GUIDA.md' (Join-Path $Out 'GUIDA.md')
 if ($ModelLicense -and (Test-Path $ModelLicense)) {
     Copy-Item $ModelLicense (Join-Path $Out 'MODEL-LICENSE.txt')
 } elseif ($modelName -eq $builtIn) {

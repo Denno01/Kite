@@ -11,6 +11,9 @@ it with its own estimator and control loops. The AI never touches the motors.
 
 ## Quick start
 
+**Testers**: double-click `Avvia Kite.cmd`. It checks for the .NET SDK, builds Kite and opens it on the written brief;
+`Aggiorna Kite.cmd` fetches the latest version. The guide in Italian is [docs/GUIDA.md](docs/GUIDA.md).
+
 Requirements: .NET SDK 9 or newer (see "Target framework" below), Windows/Linux/macOS with OpenGL 3.3.
 
 ```powershell
@@ -96,6 +99,7 @@ dotnet run --project src/Kite.Sandbox -- --size 3440x1440         # exact window
 dotnet run --project src/Kite.Sandbox -- --env citylife           # skip the menu
 dotnet run --project src/Kite.Sandbox -- --env citylife --mission example   # load the example tour and fly it
 dotnet run --project src/Kite.Sandbox -- --scenario S50           # the CityLife tour as a validation scenario
+dotnet run --project src/Kite.Sandbox -- --env default --open plan.json   # open a plan (e.g. from kite-brief) to edit and fly
 dotnet run --project src/Kite.Sandbox -- --external-ai            # let an external AI process fly it over UDP
 python tools/python/kite_client.py --takeoff                     # ...for example this Python client
 ```
