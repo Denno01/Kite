@@ -49,7 +49,11 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 
 foreach ($p in 'src\Kite.Sandbox', 'src\Kite.BriefCli') {
     Write-Host "publishing $p..."
-    dotnet publish $p -c Release -r win-x64 --self-contained true -o $Out -v quiet -nologo
+    # PathMap: source and debug paths become /_/ (no local user folder in the binaries; stack traces keep line numbers);
+    # a full rebuild, since an incremental one keeps assemblies built before with local paths
+    dotnet build $p -c Release -r win-x64 --self-contained true --no-incremental -v quiet -nologo "-p:PathMap=$root=/_/"
+    if ($LASTEXITCODE -ne 0) { throw "build of $p failed" }
+    dotnet publish $p -c Release -r win-x64 --self-contained true --no-build -o $Out -v quiet -nologo "-p:PathMap=$root=/_/"
     if ($LASTEXITCODE -ne 0) { throw "publish of $p failed" }
 }
 
