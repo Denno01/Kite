@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Kite.Core.Vision;
 using Kite.Vision.Capture;
 using Microsoft.ML.OnnxRuntime;
@@ -26,8 +27,49 @@ public sealed class OnnxDetector : IObjectDetector
     private readonly float[][] _lookup = new float[3][];
     private static readonly ObjectClass[] Classes = [ObjectClass.Person, ObjectClass.Bicycle, ObjectClass.Car];
 
-    public OnnxDetector(string path, double threshold, int adapter)
+    public const int Cpu = -1;
+
+    /// <summary>DirectML adapter in use, or <see cref="Cpu"/>.</summary>
+    public int Adapter { get; }
+    public string Provider => Adapter >= 0 ? $"GPU {Adapter}" : "CPU";
+    /// <summary>Why the preferred device was not used. Null when the first choice worked.</summary>
+    public string? FallbackReason { get; private set; }
+
+    /// <summary>Opens the model on the requested device. Null selects automatically: the first GPU, then the CPU.</summary>
+    public static OnnxDetector Open(string path, double threshold, int? adapter) =>
+        Open(path, threshold, adapter is int fixedAdapter ? [fixedAdapter] : [0, Cpu]);
+
+    /// <summary>Uses the first device that completes a blank inference. This checks what the machine can do
+    /// instead of its Windows version: the driver and the graphics card matter too.</summary>
+    public static OnnxDetector Open(string path, double threshold, IReadOnlyList<int> devices)
     {
+        string? reason = null;
+        for (int i = 0; ; i++)
+        {
+            OnnxDetector? detector = null;
+            try
+            {
+                detector = new OnnxDetector(path, threshold, devices[i]);
+                using (detector._session.Run(detector._inputs)) { }
+                detector.FallbackReason = reason;
+                return detector;
+            }
+            catch (Exception ex) when (ex is OnnxRuntimeException or SEHException && i + 1 < devices.Count)
+            {
+                detector?.Dispose();
+                reason ??= ex.Message.Trim();
+            }
+            catch
+            {
+                detector?.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private OnnxDetector(string path, double threshold, int adapter)
+    {
+        Adapter = adapter;
         _threshold = threshold;
         string name = Path.GetFileNameWithoutExtension(path);
         _size = name switch

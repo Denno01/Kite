@@ -25,7 +25,14 @@ for (int i = 0; i < args.Length; i++)
     {
         case "--vision": vision.Mode = Enum.Parse<VisionMode>(args[++i], true); break;
         case "--model": vision.Model = args[++i]; break;
-        case "--adapter": vision.Adapter = int.Parse(args[++i]); break;
+        case "--adapter":
+            vision.Adapter = args[++i].ToLowerInvariant() switch
+            {
+                "auto" => null,
+                "cpu" => Kite.Vision.Detection.OnnxDetector.Cpu,
+                var number => int.Parse(number)
+            };
+            break;
         case "--confidence": vision.Threshold = double.Parse(args[++i]); break;
         case "--vision-size":
             var size = args[++i].ToLowerInvariant().Split('x');

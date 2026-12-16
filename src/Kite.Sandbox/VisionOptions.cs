@@ -17,7 +17,11 @@ public sealed class VisionOptions
 {
     public VisionMode Mode { get; set; }
     public string Model { get; set; } = "";
-    public int Adapter { get; set; }
+    /// <summary>DirectML adapter, -1 for the CPU, null to select automatically. Holds the device in use once the model is open.</summary>
+    public int? Adapter { get; set; }
+    /// <summary>Why the automatic selection did not use the GPU.</summary>
+    public string? AdapterFallback { get; private set; }
+    internal volatile string Provider = "";
     public double Threshold { get; set; } = 0.3;
     public int Width { get; set; } = 1280;
     public int Height { get; set; } = 720;
@@ -74,11 +78,23 @@ public sealed class VisionOptions
         }
     }
 
+    internal OnnxDetector OpenDetector()
+    {
+        var detector = OnnxDetector.Open(Model, Threshold, Adapter);
+        Adapter = detector.Adapter;
+        AdapterFallback = detector.FallbackReason;
+        Provider = detector.FallbackReason == null ? detector.Provider : "CPU (GPU not usable)";
+        Console.Error.WriteLine($"Vision model on {Provider}. {detector.FallbackReason}");
+        return detector;
+    }
+
     private void CheckShadow()
     {
         using var report = JsonDocument.Parse(File.ReadAllText(ValidatedShadow!));
         var options = report.RootElement.GetProperty("options");
         var metrics = report.RootElement.GetProperty("metrics");
+        // Automatic selection must not move control to a device that the report did not measure.
+        Adapter ??= options.GetProperty("Adapter").GetInt32();
         if (options.GetProperty("Mode").GetInt32() != (int)VisionMode.Shadow ||
             options.GetProperty("ModelHash").GetString() != ModelHash ||
             options.GetProperty("Scenario").GetString() != Scenario ||
@@ -125,7 +141,7 @@ public sealed class VisionOptions
     public int Replay()
     {
         var labels = Labels();
-        using var detector = new OnnxDetector(Model, Threshold, Adapter);
+        using var detector = OpenDetector();
         var metrics = new VisionMetrics();
         var tracker = new ReplayTracker();
         using var gpu = new GpuMonitor();

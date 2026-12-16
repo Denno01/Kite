@@ -59,6 +59,18 @@ public sealed class VisionTests
     }
 
     [Fact]
+    public void UnusableGpuFallsBackToCpuOnlyWhenSelectionIsAutomatic()
+    {
+        string root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "Kite.sln"))) root = Path.GetDirectoryName(root.TrimEnd(Path.DirectorySeparatorChar))!;
+        string model = Path.Combine(root, "assets", "vision", "sandbox.onnx");
+        using var detector = OnnxDetector.Open(model, .3, [99, OnnxDetector.Cpu]);
+        Assert.Equal(OnnxDetector.Cpu, detector.Adapter);
+        Assert.NotNull(detector.FallbackReason);
+        Assert.ThrowsAny<Exception>(() => OnnxDetector.Open(model, .3, 99));
+    }
+
+    [Fact]
     public void MatchOncePerLabelAndMeasureResidualJitterAndIdentityChanges()
     {
         var metrics = new VisionMetrics();

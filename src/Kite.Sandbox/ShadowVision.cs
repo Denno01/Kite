@@ -63,7 +63,7 @@ internal sealed partial class SandboxApp
         Raylib.SetTextureFilter(_previewTexture, TextureFilter.Bilinear);
         _vision = new VisionPipeline<Reference>(() =>
         {
-            var detector = new OnnxDetector(Settings.Model, Settings.Threshold, Settings.Adapter);
+            var detector = Settings.OpenDetector();
             using var warmup = new VideoFrame(0, 0, Settings.Width, Settings.Height, false);
             warmup.Pixels.Clear();
             try
@@ -264,7 +264,7 @@ internal sealed partial class SandboxApp
         int width = Math.Min(720, UiW - 60), height = width * 9 / 16;
         int x = (UiW - width) / 2, y = Math.Max(38, (UiH - height - 90) / 2);
         Raylib.DrawRectangle(x - 8, y - 32, width + 16, height + 100, new Color(12, 19, 28, 245));
-        Ui.Text($"{Settings.Mode.ToString().ToUpperInvariant()}    {Path.GetFileNameWithoutExtension(Settings.Model)}     F12 hide", x, y - 24, 16, Color.White);
+        Ui.Text($"{Settings.Mode.ToString().ToUpperInvariant()}    {Path.GetFileNameWithoutExtension(Settings.Model)}    {Settings.Provider}     F12 hide", x, y - 24, 16, Color.White);
         if (_vision.Error != null || _display == null)
         {
             Ui.Text(_vision.Error?.Message ?? "Waiting for camera and model...", x, y + 16, 15, Color.Orange);
