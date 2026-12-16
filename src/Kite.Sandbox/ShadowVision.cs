@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Numerics;
 using Kite.Brief.Map;
 using Kite.Core.Vision;
+using Kite.Core.Math;
 using Kite.Core.Messages;
 using Kite.Simulation;
 using Kite.Vision;
@@ -83,14 +84,16 @@ internal sealed partial class SandboxApp
         var camera = world.Config.Camera;
         if (eis.Enabled) camera = camera with { HorizontalFovDeg = eis.OutputHorizontalFovDeg };
         camera = camera.Zoomed(world.Camera.ZoomRatio);
+        var position = world.CameraPosition;
+        if (_exportView is { } view) (position, attitude, camera) = (view.Position, view.Attitude, world.Config.Camera.Zoomed(view.Zoom));
         List<Label> labels = new();
         if (!hidden)
         {
             foreach (var subject in world.Subjects)
             {
-                if (!subject.ImageBox(world.CameraPosition, attitude, camera, out var x, out var y, out var w, out var h)) continue;
+                if (!subject.ImageBox(position, attitude, camera, out var x, out var y, out var w, out var h)) continue;
                 if (Boxes.Clip(SimulatedDetector.ClassOf(subject.Kind), x, y, w, h) is not { } box) continue;
-                if (SimulatedDetector.Blocked(world.CameraPosition, subject.Centre, _host.Scene.Obstacles) != SimulatedDetector.Block.None) continue;
+                if (SimulatedDetector.Blocked(position, subject.Centre, _host.Scene.Obstacles) != SimulatedDetector.Block.None) continue;
                 labels.Add(new Label(subject.Id, box, subject.Position));
             }
         }
@@ -172,17 +175,57 @@ internal sealed partial class SandboxApp
         if (_scenario?.Finished == true) throw new ArgumentException("Start falls after scenario end.");
     }
 
+    private (Vec3 Position, Quat Attitude, double Zoom)? _exportView;
+
+    /// <summary>A random camera for training. Sizes are drawn evenly on a log scale so that distant subjects, a few
+    /// pixels tall, are as frequent as close ones. Subjects are often moved off their paths to vary the background.</summary>
+    private void RandomView(Random random)
+    {
+        double Uniform(double a, double b) => a + (b - a) * random.NextDouble();
+        bool Free(Vec3 p, double radius) => !_host.Scene.Obstacles.Any(o => o.Intersects(p, radius));
+        var subjects = _host.World.Subjects;
+        foreach (var s in subjects)
+        {
+            if (random.NextDouble() < .4) continue;
+            var ground = new Vec3(Uniform(-220, 220), Uniform(-220, 220), 0);
+            if (Free(ground, 2)) s.Teleport(ground, Uniform(-System.Math.PI, System.Math.PI));
+        }
+        var camera = _host.World.Config.Camera;
+        for (int attempt = 0; attempt < 100; attempt++)
+        {
+            var target = subjects[random.Next(subjects.Count)];
+            double zoom = random.NextDouble() < .6 ? 1 : Uniform(1, 4);
+            double focal = Settings.Width / 2 / System.Math.Tan(camera.HorizontalFovDeg * MathUtil.Deg2Rad / 2) * zoom;
+            double pixels = System.Math.Exp(Uniform(System.Math.Log(6), System.Math.Log(260)));
+            double distance = focal * target.Size.Z / pixels, elevation = Uniform(2, 65) * MathUtil.Deg2Rad, bearing = Uniform(-System.Math.PI, System.Math.PI);
+            double altitude = target.Size.Z / 2 + distance * System.Math.Sin(elevation);
+            if (altitude is < 1.5 or > 110) continue;
+            double level = distance * System.Math.Cos(elevation);
+            var position = target.Centre + new Vec3(level * System.Math.Cos(bearing), level * System.Math.Sin(bearing), -distance * System.Math.Sin(elevation));
+            if (!Free(position, 1)) continue;
+            // Hidden targets still give useful background, but should stay rare.
+            if (random.NextDouble() > .15 && SimulatedDetector.Blocked(position, target.Centre, _host.Scene.Obstacles) != SimulatedDetector.Block.None) continue;
+            double halfWidth = camera.HorizontalFovDeg / zoom * MathUtil.Deg2Rad / 2, halfHeight = camera.VerticalFovDeg / zoom * MathUtil.Deg2Rad / 2;
+            var attitude = Quat.FromEuler(Uniform(-3, 3) * MathUtil.Deg2Rad, -elevation + Uniform(-.8, .8) * halfHeight,
+                MathUtil.WrapPi(bearing + System.Math.PI + Uniform(-.8, .8) * halfWidth));
+            _exportView = (position, attitude, zoom);
+            return;
+        }
+    }
+
     // Synchronous paired renders only for offline training. Neither stream feeds live inference.
     private void ExportDataset()
     {
         SeekVisionStart();
         var target = Raylib.LoadRenderTexture(Settings.Width, Settings.Height);
         string directory = Directory.CreateDirectory(Settings.Dataset!).FullName;
-        string prefix = $"{_opt.ScenarioId}-{_opt.Seed}-{_opt.ScreenshotAtS}";
+        string prefix = $"{_opt.ScenarioId}-{_opt.Seed}-{_opt.ScreenshotAtS}" + (Settings.RandomViews ? "-random" : "");
+        var random = new Random(_opt.Seed);
         using var labels = new StreamWriter(Path.Combine(directory, prefix + ".jsonl"));
         for (int i = 0; i < Settings.Duration * Settings.Fps && _scenario?.Finished != true; i++)
         {
             string name = $"{prefix}-{i:D5}";
+            if (Settings.RandomViews) RandomView(random);
             foreach (bool background in new[] { false, true })
             {
                 Raylib.BeginTextureMode(target);
@@ -196,6 +239,7 @@ internal sealed partial class SandboxApp
                 if (!ok) throw new IOException(path);
             }
             labels.WriteLine(System.Text.Json.JsonSerializer.Serialize(new { name, time = _host.Time, labels = GroundTruth(false).Labels }));
+            _exportView = null;
             Advance(1 / Settings.Fps);
         }
         Raylib.UnloadRenderTexture(target);
@@ -264,7 +308,7 @@ internal sealed partial class SandboxApp
         int width = Math.Min(720, UiW - 60), height = width * 9 / 16;
         int x = (UiW - width) / 2, y = Math.Max(38, (UiH - height - 90) / 2);
         Raylib.DrawRectangle(x - 8, y - 32, width + 16, height + 100, new Color(12, 19, 28, 245));
-        Ui.Text($"{Settings.Mode.ToString().ToUpperInvariant()}    {Path.GetFileNameWithoutExtension(Settings.Model)}    {Settings.Provider}     F12 hide", x, y - 24, 16, Color.White);
+        Ui.Text($"{Settings.Mode.ToString().ToUpperInvariant()}    {Path.GetFileNameWithoutExtension(Settings.Model)}    {Settings.Provider}     N hide", x, y - 24, 16, Color.White);
         if (_vision.Error != null || _display == null)
         {
             Ui.Text(_vision.Error?.Message ?? "Waiting for camera and model...", x, y + 16, 15, Color.Orange);

@@ -27,7 +27,7 @@ function Invoke-VisionRun([string]$name, [string[]]$options) {
 
 if (!$Replay) {
     $cases = @(
-        @('S03',40,7), @('S04',40,7), @('S64',47,6), @('S58',45,7), @('S59',42,7), @('S51',74,6)
+        @('S03',40,7), @('S04',40,7), @('S64',47,6), @('S58',45,7), @('S59',42,7), @('S51',74,6), @('S50',60,6)
     )
     foreach ($case in $cases) {
         $scenario, $start, $seconds = $case

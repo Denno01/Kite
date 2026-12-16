@@ -34,6 +34,8 @@ public sealed class VisionOptions
     public string? Mot { get; set; }
     public string? Report { get; set; }
     public string? Dataset { get; set; }
+    /// <summary>Export views from random camera positions instead of the flown ones (training only).</summary>
+    public bool RandomViews { get; set; }
 
     public string? ValidatedShadow { get; set; }
     public string? ModelHash { get; private set; }
@@ -69,6 +71,7 @@ public sealed class VisionOptions
         }
         if (Dataset != null && (Duration <= 0 || Mode != VisionMode.Simulated || Video != null))
             throw new ArgumentException("Offline export requires simulated mode and --vision-seconds.");
+        if (RandomViews && Dataset == null) throw new ArgumentException("--vision-random-views needs --vision-dataset.");
         if (Duration > 0 && Mode == VisionMode.Simulated && Dataset == null) throw new ArgumentException("Use --vision shadow with --vision-seconds.");
         if (Mode == VisionMode.Control)
         {

@@ -1,6 +1,6 @@
 # Pixel vision in the Windows sandbox
 
-Run from the repository root with .NET 9 on 64-bit Windows 10 or 11. The model runs on the first DirectX 12 adapter and falls back to the CPU when that fails (see `--adapter`). The small synthetic model ships with the sandbox. F12 hides or restores diagnostics in flight. C toggles the ordinary camera panel independently. The blue boxes, gold simulator labels and image in the diagnostic panel share one capture timestamp.
+Run from the repository root with .NET 9 on 64-bit Windows 10 or 11. The model runs on the first DirectX 12 adapter and falls back to the CPU when that fails (see `--adapter`). The small synthetic model ships with the sandbox. N hides or restores diagnostics in flight. C toggles the ordinary camera panel independently. The blue boxes, gold simulator labels and image in the diagnostic panel share one capture timestamp.
 
 ```powershell
 dotnet run -c Release --project src/Kite.Sandbox -- --scenario S03 --vision shadow
@@ -32,7 +32,7 @@ Acquisition requires three tracker hits. Loss, reacquisition, uncertainty, frami
 ./tools/vision-bench.ps1 -Replay
 ```
 
-The first command runs six Shadow windows and saves JSON, screenshots and logs in `artifacts/vision`. The second explicitly adds S58 camera feedback after checking the matching Shadow run. Use `-Seed N` to vary scenario noise. The last two commands fetch checksum-pinned ONNX Community exports into `models/`. Replay also fetches the [TUD-Campus video](https://motchallenge.net/sequenceVideos/TUD-Campus-raw.webm) and [MOT annotations](https://github.com/cheind/py-motmetrics/blob/develop/motmetrics/data/TUD-Campus/gt.txt). Keep third-party weights and recordings local. For Replay install FFmpeg on PATH or set `KITE_FFMPEG` to its executable, e.g. with Python's imageio-ffmpeg.
+The first command runs seven Shadow windows and saves JSON, screenshots and logs in `artifacts/vision`. The second explicitly adds S58 camera feedback after checking the matching Shadow run. Use `-Seed N` to vary scenario noise. The last two commands fetch checksum-pinned ONNX Community exports into `models/`. Replay also fetches the [TUD-Campus video](https://motchallenge.net/sequenceVideos/TUD-Campus-raw.webm) and [MOT annotations](https://github.com/cheind/py-motmetrics/blob/develop/motmetrics/data/TUD-Campus/gt.txt). Keep third-party weights and recordings local. For Replay install FFmpeg on PATH or set `KITE_FFMPEG` to its executable, e.g. with Python's imageio-ffmpeg.
 
 ```powershell
 $env:KITE_FFMPEG = python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
@@ -74,22 +74,46 @@ On the 71-frame 640×480 TUD-Campus replay at confidence .60, the evaluation inc
 
 ## Synthetic training
 
-The included 640×360 segmentation network learns background, person and car from paired renders. Subtraction identifies silhouettes within projected labels. The C# decoder groups adjacent foreground pixels and joins separated head and body components. Its score is mean pixel probability. Retrain on a separate seed and reserve distinct validation windows. The following recipe uses PyTorch 2.10, NumPy, OpenCV and ONNX in Python 3.12. Training uses CUDA when available.
+The included 1280×720 segmentation network learns background, person and car from paired renders. Subtraction identifies silhouettes within projected labels. The C# decoder groups adjacent foreground pixels and joins separated head and body components. Its score is mean pixel probability. Retrain on a separate seed and reserve distinct validation windows. The following recipe uses PyTorch 2.10, NumPy, OpenCV and ONNX in Python 3.12. Training uses CUDA when available.
 
 ```powershell
 $kite = 'src/Kite.Sandbox/bin/Release/net9.0/Kite.Sandbox.exe'
-foreach ($scene in 'S09','S05','S64') {
-    & $kite --scenario $scene --seed 7 --at 30 --vision-dataset artifacts/train --vision-size 640x360 --vision-fps 2 --vision-seconds 22
+$views = @('S50',90), @('S03',60), @('S53',30)   # CityLife, test field, field with a mast
+foreach ($v in $views) {
+    & $kite --scenario $v[0] --seed 7 --at 10 --vision-dataset artifacts/train --vision-random-views --vision-fps 10 --vision-seconds $v[1]
 }
-python tools/python/train_sandbox.py artifacts/train --output artifacts/base
-foreach ($startTime in 65,82) {
-    & $kite --scenario S51 --seed 7 --at $startTime --vision-dataset artifacts/train --vision-size 1280x720 --vision-fps 3 --vision-seconds 8
-}
-python tools/python/train_sandbox.py artifacts/train --resume artifacts/base/sandbox.pt --output artifacts/tuned --steps 1200
-& $kite --scenario S03 --vision shadow --model artifacts/tuned/sandbox.onnx
+python tools/python/train_sandbox.py artifacts/train --output artifacts/trained
+& $kite --scenario S50 --at 60 --vision shadow --model artifacts/trained/sandbox.onnx
 ```
 
-Export is an offline operation. Use fresh output directories for different runs. The small model is specific to the renderer palette and shapes. Similar backgrounds, touching objects and distant people only a few pixels tall are failure cases.
+`--vision-random-views` replaces the flown camera with random positions, zooms and directions around the subjects, and often moves the subjects off their paths. Apparent heights are drawn evenly on a log scale from 6 to 260 pixels, so distant people are as frequent as close ones. Training then repeats on the false alarms that the model raises on the empty renders (`--mining`). The detector reads the input size from the model file. The exporter never draws the local aerial photo: those images are licensed per user and must not be used for training.
+
+Results on 400 random views kept out of training (seed 11, S50 and S03), by apparent height of the subject at 1280×720, recall at IoU ≥0.5:
+
+| Model | <6 px | 6–8 | 8–10 | 10–14 | 14–20 | ≥20 | False alarms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Previous, 640×360 input | 0/37 | 1/14 | 6/26 | 23/30 | 35/39 | 339/342 | 100 |
+| Current, 1280×720 input | 10/37 | 6/14 | 26/26 | 30/30 | 39/39 | 338/342 | 4 |
+
+A person is 10 pixels tall at about 120 m without zoom. Below 8 pixels the subject is about 2 pixels wide: the model usually sees it, but the box is too coarse for IoU 0.5 and counts as both a miss and a false alarm in the reports (S50 from 40 to 55 s, S60). The network takes about 60 ms on a Ryzen 7 5800X CPU against 17 ms before, so the CPU fallback runs below 40 Hz. The RTX 5070 measurements above were taken with the previous model.
+
+Current model on a Radeon RX 9070 XT (Windows 10, DirectML adapter 0, seed 1, same windows, 16 December 2026):
+
+| Window | Frames / dropped | Precision / recall | ORT median ms | End-to-end median / P95 ms | Position P95 m |
+| --- | --- | --- | --- | --- | --- |
+| S03 | 279 / 1 | 1.000 / 1.000 | 4.4 | 26.2 / 29.1 | 1.2 |
+| S04 | 280 / 0 | 1.000 / 1.000 | 4.2 | 25.6 / 28.6 | 1.4 |
+| S64 | 240 / 0 | 1.000 / 1.000 | 4.3 | 25.8 / 27.8 | 2.1 |
+| S58 | 280 / 0 | 1.000 / 1.000 | 4.2 | 26.1 / 28.1 | 1.4 |
+| S58 camera feedback | 280 / 0 | 1.000 / 1.000 | 4.1 | 25.7 / 27.3 | 1.4 |
+| S59 | 280 / 0 | 1.000 / 1.000 | 4.0 | 25.8 / 27.1 | 4.9 |
+| S51 distant subjects | 240 / 0 | .644 / .528 | 4.2 | 25.7 / 27.0 | 18.3 |
+| S50 CityLife 60-66 s | 240 / 0 | .992 / .992 | 4.5 | 25.7 / 27.4 | 4.1 |
+| S58 on the CPU | 131 / 149 | 1.000 / 1.000 | 48.2 | 83.3 / 101.4 | 1.4 |
+
+Camera feedback reduced the mean framing error in S58 from 1.9 % to 0.8 % over 138 updates. The CPU run narrowly misses the 100 ms limit, so it does not qualify for control mode. In S50 the subject stays `IdentityUncertain`: it is detected, but its estimated position is above the 3 m sigma limit. Shadow reports made with it no longer qualify for control mode: run Shadow again.
+
+Export is an offline operation. Use fresh output directories for different runs. The small model is specific to the renderer palette and shapes. Similar backgrounds, touching objects and people less than about 8 pixels tall are failure cases.
 
 ## Stack selection
 

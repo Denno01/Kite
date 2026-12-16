@@ -139,7 +139,8 @@ internal sealed partial class SandboxApp : IDisposable
     /// <summary>Aerial image of a scene from assets/maps (not shipped), loaded once; null if absent.</summary>
     internal Texture2D? AerialFor(WorldScene scene)
     {
-        if (scene.Image is not MapImage mi) return null;
+        // Local aerial photos are licensed per user: they must not end up in training images.
+        if (scene.Image is not MapImage mi || Settings.Dataset != null) return null;
         if (_aerial.TryGetValue(mi.FileName, out var t)) return t;
         var path = Path.Combine(RepoRoot, "assets", "maps", mi.FileName);
         Texture2D? tex = null;
@@ -646,7 +647,7 @@ internal sealed partial class SandboxApp : IDisposable
 
         // ---- simulation -----------------------------------------------------------------------------------------
         if (P(KeyboardKey.F1)) _help = !_help;
-        if (P(KeyboardKey.F12)) _visionDebug = !_visionDebug;
+        if (P(KeyboardKey.N) && !ctrl) _visionDebug = !_visionDebug;
         if (P(KeyboardKey.P)) _paused = !_paused;
         if (P(KeyboardKey.Equal) || P(KeyboardKey.KpAdd)) _timeScale = System.Math.Min(16, _timeScale * 2);
         if (P(KeyboardKey.Minus) || P(KeyboardKey.KpSubtract)) _timeScale = System.Math.Max(0.125, _timeScale / 2);
@@ -874,8 +875,9 @@ internal sealed partial class SandboxApp : IDisposable
         double fov = eis.Enabled ? eis.OutputVerticalFovDeg : w.Config.Camera.VerticalFovDeg;
         // the zoom narrows the field of view
         double zoom = System.Math.Max(1, w.Camera.ZoomRatio);
-        fov = 2 * System.Math.Atan(System.Math.Tan(0.5 * fov * MathUtil.Deg2Rad) / zoom) * MathUtil.Rad2Deg;
         var pos = w.CameraPosition;
+        if (_exportView is { } view) (pos, att, zoom, fov) = (view.Position, view.Attitude, view.Zoom, w.Config.Camera.VerticalFovDeg);
+        fov = 2 * System.Math.Atan(System.Math.Tan(0.5 * fov * MathUtil.Deg2Rad) / zoom) * MathUtil.Rad2Deg;
         var fwd = att.Rotate(Vec3.UnitX);
         var upv = att.Rotate(-Vec3.UnitZ);
         return new Camera3D(R.V(pos), R.V(pos + fwd * 10), R.V(upv), (float)fov, CameraProjection.Perspective);

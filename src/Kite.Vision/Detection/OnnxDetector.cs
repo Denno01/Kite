@@ -76,30 +76,53 @@ public sealed class OnnxDetector : IObjectDetector
         {
             "rfdetr_nano" => 384,
             "rfdetr_small" => 512,
-            "dfine_s_coco" or "yolo26n" or "sandbox" => 640,
+            "dfine_s_coco" or "yolo26n" => 640,
+            "sandbox" => 0, // fixed in the file
             _ => throw new ArgumentException($"Unsupported ONNX profile: {name}")
         };
         _rf = name.StartsWith("rfdetr");
-        _height = name == "sandbox" ? 360 : _size;
-        if (name == "sandbox") _masks = new SandboxMasks(_size, _height);
+        _height = _size;
         float[] mean = [0.485f, 0.456f, 0.406f], std = [0.229f, 0.224f, 0.225f];
         for (int c = 0; c < 3; c++)
             _lookup[c] = Enumerable.Range(0, 256).Select(i => _rf ? (i / 255f - mean[c]) / std[c] : i / 255f).ToArray();
 
-        _input = new DenseTensor<float>(new[] { 1, 3, _height, _size });
-        _inputs = [NamedOnnxValue.CreateFromTensor("pixel_values", _input)];
         using var options = new SessionOptions { EnableMemoryPattern = false, ExecutionMode = ExecutionMode.ORT_SEQUENTIAL };
         options.AddFreeDimensionOverrideByName("batch_size", 1);
-        options.AddFreeDimensionOverrideByName("height", _height);
-        options.AddFreeDimensionOverrideByName("width", _size);
+        if (_size > 0)
+        {
+            options.AddFreeDimensionOverrideByName("height", _height);
+            options.AddFreeDimensionOverrideByName("width", _size);
+        }
         if (adapter >= 0) options.AppendExecutionProvider_DML(adapter);
         _session = new InferenceSession(path, options);
+        if (_size == 0)
+        {
+            var shape = _session.InputMetadata["pixel_values"].Dimensions;
+            (_height, _size) = (shape[2], shape[3]);
+            _masks = new SandboxMasks(_size, _height);
+        }
+        _input = new DenseTensor<float>(new[] { 1, 3, _height, _size });
+        _inputs = [NamedOnnxValue.CreateFromTensor("pixel_values", _input)];
     }
 
     private void Resize(VideoFrame frame)
     {
         var input = _input.Buffer.Span;
         int plane = _size * _height;
+        if (frame.Width == _size && frame.Height == _height)
+        {
+            float[] red = _lookup[0], green = _lookup[1], blue = _lookup[2];
+            for (int y = 0; y < _height; y++)
+            {
+                var row = frame.Row(y);
+                var r = input.Slice(y * _size, _size);
+                var g = input.Slice(plane + y * _size, _size);
+                var b = input.Slice(2 * plane + y * _size, _size);
+                for (int x = 0, i = 0; x < r.Length; x++, i += 4)
+                    (r[x], g[x], b[x]) = (red[row[i]], green[row[i + 1]], blue[row[i + 2]]);
+            }
+            return;
+        }
         float scaleX = (float)frame.Width / _size, scaleY = (float)frame.Height / _height;
         for (int y = 0; y < _height; y++)
         {

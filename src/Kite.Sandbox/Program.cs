@@ -45,6 +45,7 @@ for (int i = 0; i < args.Length; i++)
         case "--vision-report": vision.Report = args[++i]; break;
         case "--validated-shadow": vision.ValidatedShadow = args[++i]; break;
         case "--vision-dataset": vision.Dataset = args[++i]; break;
+        case "--vision-random-views": vision.RandomViews = true; break;
         case "--vision-seconds": vision.Duration = double.Parse(args[++i]); break;
         case "--vision-stress": vision.Stress = true; break;
         case "--vision-events":

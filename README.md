@@ -94,7 +94,7 @@ Other ways to run the sandbox:
 
 ```powershell
 dotnet run --project src/Kite.Sandbox -- --scenario S36           # watch a validation scenario in 3D
-dotnet run --project src/Kite.Sandbox -c Release -- --scenario S03 --vision shadow   # pixel tracking, F12 diagnostics
+dotnet run --project src/Kite.Sandbox -c Release -- --scenario S03 --vision shadow   # pixel tracking, N hides the panel
 dotnet run --project src/Kite.Sandbox -- --fullscreen            # borderless at the monitor's resolution (Alt+Enter toggles)
 dotnet run --project src/Kite.Sandbox -- --size 3440x1440         # exact window size; the UI scales with the height
 dotnet run --project src/Kite.Sandbox -- --env citylife           # skip the menu
