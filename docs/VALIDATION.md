@@ -1,5 +1,7 @@
 # Validation in the sandbox
 
+The [pixel vision benchmarks](VISION.md) run separately from the deterministic flight suite. They require a graphics context and measure wall-clock latency.
+
 The 3D sandbox and the headless validation runner share one software-in-the-loop host
 (`Kite.Testbed.SimulationHost`). The **real** fly-by-wire code is fed by a simulated quadcopter, sensors, radios, pilot
 and laptop, all on one deterministic clock. Physics runs at 1 kHz and the FBW at 500 Hz. The same seed always gives the

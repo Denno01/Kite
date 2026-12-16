@@ -18,10 +18,33 @@ CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 
 var opt = new SandboxOptions();
+var vision = opt.Vision;
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
     {
+        case "--vision": vision.Mode = Enum.Parse<VisionMode>(args[++i], true); break;
+        case "--model": vision.Model = args[++i]; break;
+        case "--adapter": vision.Adapter = int.Parse(args[++i]); break;
+        case "--confidence": vision.Threshold = double.Parse(args[++i]); break;
+        case "--vision-size":
+            var size = args[++i].ToLowerInvariant().Split('x');
+            vision.Width = int.Parse(size[0]);
+            vision.Height = int.Parse(size[1]);
+            break;
+        case "--vision-fps": vision.Fps = double.Parse(args[++i]); break;
+        case "--video": vision.Video = args[++i]; break;
+        case "--mot": vision.Mot = args[++i]; break;
+        case "--vision-report": vision.Report = args[++i]; break;
+        case "--validated-shadow": vision.ValidatedShadow = args[++i]; break;
+        case "--vision-dataset": vision.Dataset = args[++i]; break;
+        case "--vision-seconds": vision.Duration = double.Parse(args[++i]); break;
+        case "--vision-stress": vision.Stress = true; break;
+        case "--vision-events":
+            vision.Events = System.Text.Json.JsonSerializer.Deserialize<Kite.Vision.Events.EventThresholds>(
+                File.ReadAllText(args[++i])) ?? throw new ArgumentException("Invalid event thresholds");
+            break;
+        case "--oracle": vision.Oracle = true; break;
         case "--scenario": opt = opt with { ScenarioId = args[++i] }; break;
         case "--external-ai": opt = opt with { ExternalAi = true }; break;
         case "--key": opt = opt with { KeyHex = args[++i] }; break;
@@ -54,6 +77,13 @@ for (int i = 0; i < args.Length; i++)
     }
 }
 
+try { vision.Validate(opt); }
+catch (Exception ex) when (ex is ArgumentException or IOException or System.Text.Json.JsonException or InvalidOperationException or KeyNotFoundException)
+{
+    Console.Error.WriteLine(ex.Message);
+    return 2;
+}
+if (vision.Video != null) return vision.Replay();
 using var app = new SandboxApp(opt);
 app.Run();
 return 0;

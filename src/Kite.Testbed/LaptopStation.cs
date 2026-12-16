@@ -59,6 +59,8 @@ public sealed class LaptopStation
     public ShotExecutor? Shot { get; private set; }
     /// <summary>The camera operator (the vision model's job): framing, zoom, focus and recording for the running plan.</summary>
     public CameraOperator? CameraOp { get; private set; }
+    /// <summary>Optional local camera measurement for framing, zoom and focus only.</summary>
+    public Func<double, string, SubjectTrack?>? CameraMeasurement { get; set; }
     /// <summary>Last camera settings sent.</summary>
     public Kite.Core.Camera.CameraSettings? LastCameraSent { get; private set; }
 
@@ -346,7 +348,10 @@ public sealed class LaptopStation
         if (CameraOp is not null && !Shot.IsFinished)
         {
             var gimbal = objective?.Gimbal;
-            var cam = CameraOp.Update(time, Shot.CurrentCameraSetup, LastTelemetry, track, Shot.RecordingNow, ref gimbal, CameraClock.Of(Shot));
+            var cameraTrack = track;
+            if (CameraMeasurement != null && Shot.ActiveSubjectId is string id)
+                cameraTrack = CameraMeasurement(time, id) ?? track;
+            var cam = CameraOp.Update(time, Shot.CurrentCameraSetup, LastTelemetry, cameraTrack, Shot.RecordingNow, ref gimbal, CameraClock.Of(Shot));
             if (objective is not null && !ReferenceEquals(gimbal, objective.Gimbal)) objective = objective with { Gimbal = gimbal };
             if (cam is not null) SendCamera(cam);
         }

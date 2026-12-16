@@ -14,6 +14,7 @@ namespace Kite.Sandbox;
 
 public sealed record SandboxOptions
 {
+    public VisionOptions Vision { get; } = new();
     public string? ScenarioId { get; init; }
     public bool ExternalAi { get; init; }
     public string? KeyHex { get; init; }
@@ -55,7 +56,7 @@ internal enum CamMode { Chase, Orbit, Pilot, TopDown, Gimbal }
 internal enum AppScreen { Boot, Flight, Map }
 
 /// <summary>Interactive 3D software-in-the-loop sandbox.</summary>
-internal sealed class SandboxApp : IDisposable
+internal sealed partial class SandboxApp : IDisposable
 {
     private readonly SandboxOptions _opt;
     private SimulationHost _host = null!;
@@ -154,7 +155,7 @@ internal sealed class SandboxApp : IDisposable
     // ==================================================================================================================
     public void Run()
     {
-        bool shot = _opt.ScreenshotPath is not null;
+        bool shot = _opt.ScreenshotPath is not null || _opt.Vision.Duration > 0;
         Raylib.SetConfigFlags(shot ? ConfigFlags.HiddenWindow : ConfigFlags.ResizableWindow | ConfigFlags.Msaa4xHint | ConfigFlags.VSyncHint);
         var (iw, ih) = _opt.Size ?? (1600, 900);
         Raylib.InitWindow(iw, ih, "Kite sandbox - fly-by-wire software-in-the-loop");
@@ -182,7 +183,13 @@ internal sealed class SandboxApp : IDisposable
             catch (Exception e) { Banner($"cannot open {open}: {e.Message}", 12); }
         }
 
-        if (shot)
+        if (_opt.Vision.Duration > 0)
+        {
+            if (Settings.Dataset != null) ExportDataset();
+            else RunVisionBenchmark();
+            if (_opt.ScreenshotPath != null) RunScreenshot();
+        }
+        else if (shot)
         {
             RunScreenshot();
         }
@@ -212,6 +219,7 @@ internal sealed class SandboxApp : IDisposable
                 AutoArm();
                 UpdateLaunch();
                 if (!_paused) Advance(dt * _timeScale);
+                TickVision();
                 if (_screen == AppScreen.Flight) RenderPip();
                 Raylib.BeginDrawing();
                 if (_screen == AppScreen.Map) { BeginUi(); Planner.Frame(UiW, UiH); EndUi(); }
@@ -219,6 +227,7 @@ internal sealed class SandboxApp : IDisposable
                 Raylib.EndDrawing();
             }
         }
+        CloseVision();
         _boot?.Dispose();
         foreach (var t in _aerial.Values) if (t is Texture2D tex) Raylib.UnloadTexture(tex);
         Raylib.UnloadRenderTexture(_pipTex);
@@ -450,6 +459,12 @@ internal sealed class SandboxApp : IDisposable
             // with an external AI the simulation must run in real time
             if (_bridge is not null) { double ahead = _host.Time - clock.Elapsed.TotalSeconds; if (ahead > 0) Thread.Sleep((int)(ahead * 1000)); }
         }
+        if (_vision != null && Settings.Duration == 0)
+        {
+            _vision.Ready.GetAwaiter().GetResult();
+            TickVision();
+            DrainVision();
+        }
         // a request typed with --brief: wait (in real time) for the model's plan before the picture
         if (_screen == AppScreen.Map && Planner.BriefWaiting)
         {
@@ -494,7 +509,7 @@ internal sealed class SandboxApp : IDisposable
         _lastRecTime = double.NaN;
         if (_opt.ScenarioId is string id && ScenarioLibrary.Find(id) is Scenario sc)
         {
-            var (host, _, exec) = ScenarioRunner.Prepare(sc, _opt.Seed);
+            var (host, _, exec) = ScenarioRunner.Prepare(sc, _opt.Seed, new RunOptions { Oracle = _opt.Vision.Oracle });
             _host = host;
             _scenario = exec;
             Banner($"Scenario {sc.Id}: {sc.Title}");
@@ -503,13 +518,15 @@ internal sealed class SandboxApp : IDisposable
         {
             var env = Environments.Find(_envId) ?? Environments.All[0];
             _envId = env.Id;
-            var cfg = new HostConfig { Seed = _opt.Seed, Scene = env.Create() };
+            var cfg = new HostConfig { Seed = _opt.Seed, Scene = env.Create(),
+                Perception = _opt.Vision.Oracle ? PerceptionMode.Oracle : PerceptionMode.Vision };
             double wind = _opt.WindMps > 0 && !_sessionStarted ? _opt.WindMps : BootMenu.WindSpeeds[System.Math.Clamp(_windIdx, 0, BootMenu.WindSpeeds.Length - 1)];
             if (wind > 0) cfg = cfg with { Simulation = new SimulationConfig { Wind = WindSpec.From(wind, 250, wind / 4) } };
             _host = new SimulationHost(cfg);
             _scenario = null;
             Banner($"{env.Title}. F1 = help, Tab = map planner, F3 = tell the drone in words, Esc = menu. Enter = arm, T = take off, 3 = AI authority, F5..F9 = shots.");
         }
+        ResetVision();
         if (_opt.ExternalAi)
         {
             try
@@ -629,6 +646,7 @@ internal sealed class SandboxApp : IDisposable
 
         // ---- simulation -----------------------------------------------------------------------------------------
         if (P(KeyboardKey.F1)) _help = !_help;
+        if (P(KeyboardKey.F12)) _visionDebug = !_visionDebug;
         if (P(KeyboardKey.P)) _paused = !_paused;
         if (P(KeyboardKey.Equal) || P(KeyboardKey.KpAdd)) _timeScale = System.Math.Min(16, _timeScale * 2);
         if (P(KeyboardKey.Minus) || P(KeyboardKey.KpSubtract)) _timeScale = System.Math.Max(0.125, _timeScale / 2);
@@ -863,32 +881,36 @@ internal sealed class SandboxApp : IDisposable
         return new Camera3D(R.V(pos), R.V(pos + fwd * 10), R.V(upv), (float)fov, CameraProjection.Perspective);
     }
 
+    private void DrawGimbalImage(int w, int h, double evOffset = 0, bool backgroundOnly = false)
+    {
+        Raylib.ClearBackground(new Color(150, 190, 230, 255));
+        Raylib.BeginMode3D(GimbalCamera());
+        DrawScene(false, backgroundOnly);
+        Raylib.EndMode3D();
+        double ev = _host.World.Camera.Status.ExposureErrorEv + evOffset;
+        if (ev > 0.3) Raylib.DrawRectangle(0, 0, w, h, new Color(255, 255, 255, (int)System.Math.Min(190, 45 * ev)));
+        else if (ev < -0.3) Raylib.DrawRectangle(0, 0, w, h, new Color(0, 0, 0, (int)System.Math.Min(210, 50 * -ev)));
+    }
+
     private void RenderPip()
     {
         if (!_pip) return;
         Raylib.BeginTextureMode(_pipTex);
-        Raylib.ClearBackground(new Color(150, 190, 230, 255));
-        Raylib.BeginMode3D(GimbalCamera());
-        DrawScene(false);
-        Raylib.EndMode3D();
         // thirds grid
         int w = _pipTex.Texture.Width, h = _pipTex.Texture.Height;
+        DrawGimbalImage(w, h);
         var gc = new Color(255, 255, 255, 70);
         Raylib.DrawLine(w / 3, 0, w / 3, h, gc); Raylib.DrawLine(2 * w / 3, 0, 2 * w / 3, h, gc);
         Raylib.DrawLine(0, h / 3, w, h / 3, gc); Raylib.DrawLine(0, 2 * h / 3, w, 2 * h / 3, gc);
-        // exposure: the picture washes out when overexposed and darkens when underexposed
-        double ev = _host.World.Camera.Status.ExposureErrorEv;
-        if (ev > 0.3) Raylib.DrawRectangle(0, 0, w, h, new Color(255, 255, 255, (int)System.Math.Min(190, 45 * ev)));
-        else if (ev < -0.3) Raylib.DrawRectangle(0, 0, w, h, new Color(0, 0, 0, (int)System.Math.Min(210, 50 * -ev)));
         Raylib.EndTextureMode();
     }
 
-    private void DrawScene(bool overlays)
+    private void DrawScene(bool overlays, bool backgroundOnly = false)
     {
         var scene = _host.Scene;
-        WorldRenderer.Ground(scene, AerialFor(scene));
+        WorldRenderer.Ground(scene, AerialFor(scene), overlays);
         WorldRenderer.Obstacles(scene);
-        WorldRenderer.Subjects(_host.World.Subjects, overlays ? _trackedId : null);
+        if (!backgroundOnly) WorldRenderer.Subjects(_host.World.Subjects, overlays ? _trackedId : null, overlays);
         // the gimbal camera does not draw its own airframe
         if (overlays) WorldRenderer.Drone(_host.World, _droneScale, ModeColor(_host.Fbw.Mode));
         if (!overlays) return;
@@ -1003,6 +1025,7 @@ internal sealed class SandboxApp : IDisposable
         Raylib.EndMode3D();
         BeginUi();
         Hud.Draw(this, UiW, UiH);
+        DrawVision();
         EndUi();
     }
 

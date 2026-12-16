@@ -1,5 +1,7 @@
 # Kite fly-by-wire: architecture
 
+The optional [pixel pipeline](VISION.md) runs on the laptop side of the sandbox. Its Shadow mode observes frames independently of the flight loop. Validated camera control can supply measurements to `CameraOperator` while the scenario tracker continues to supply route guidance and bystander reporting.
+
 This document describes the prototype fly-by-wire (FBW) and the simulation sandbox used to validate it.
 It complements the original design brief ("Drone per riprese cinematografiche assistite da AI").
 

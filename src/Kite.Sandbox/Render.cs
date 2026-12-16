@@ -39,7 +39,7 @@ internal static class WorldRenderer
     private static readonly Color Wall = new(205, 200, 190, 255);
     private static readonly Color Roof = new(150, 70, 55, 255);
 
-    public static void Ground(WorldScene scene, Texture2D? aerial = null)
+    public static void Ground(WorldScene scene, Texture2D? aerial = null, bool overlays = true)
     {
         bool urban = scene.Style == SceneStyle.Urban;
         Raylib.DrawPlane(Vector3.Zero, new Vector2((float)scene.GroundSizeM, (float)scene.GroundSizeM), urban ? new Color(118, 118, 114, 255) : Grass);
@@ -60,10 +60,10 @@ internal static class WorldRenderer
             Rlgl.SetTexture(0);
             Rlgl.DrawRenderBatchActive();
             Rlgl.EnableBackfaceCulling();
-            HomePad(scene);
+            if (overlays) HomePad(scene);
             return;
         }
-        if (!urban)
+        if (!urban && overlays)
         {
             Rlgl.PushMatrix();
             Rlgl.Translatef(0, 0.02f, 0);
@@ -98,7 +98,7 @@ internal static class WorldRenderer
             }
         }
 
-        HomePad(scene);
+        if (overlays) HomePad(scene);
     }
 
     private static void HomePad(WorldScene scene)
@@ -152,7 +152,7 @@ internal static class WorldRenderer
         }
     }
 
-    public static void Subjects(IReadOnlyList<SimSubject> subjects, string? tracked)
+    public static void Subjects(IReadOnlyList<SimSubject> subjects, string? tracked, bool overlays = true)
     {
         foreach (var s in subjects)
         {
@@ -171,7 +171,7 @@ internal static class WorldRenderer
                 var c = s.Involved ? new Color(40, 160, 240, 255) : new Color(250, 160, 30, 255);
                 Raylib.DrawCylinder(p, 0.22f, 0.25f, (float)s.Size.Z * 0.75f, 8, c);
                 Raylib.DrawSphere(p + new Vector3(0, (float)s.Size.Z * 0.88f, 0), 0.16f, new Color(230, 190, 160, 255));
-                if (!s.Involved) Raylib.DrawCircle3D(p + new Vector3(0, 0.1f, 0), 30f, new Vector3(1, 0, 0), 90, R.A(Color.Orange, 0.6f));
+                if (overlays && !s.Involved) Raylib.DrawCircle3D(p + new Vector3(0, 0.1f, 0), 30f, new Vector3(1, 0, 0), 90, R.A(Color.Orange, 0.6f));
             }
             if (s.Id == tracked)
                 Raylib.DrawCircle3D(p + new Vector3(0, 0.15f, 0), (float)System.Math.Max(s.Size.X, 1.5), new Vector3(1, 0, 0), 90, Color.Yellow);
