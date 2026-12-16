@@ -187,7 +187,7 @@ public sealed class BriefPipeline(ILlmClient llm, PlanningContext ctx)
         string? ObstacleAt(Vec3 p) => ctx.Scene.ObstacleNear(p);
         foreach (var r in compiled.Routes)
         {
-            if (!r.StartKnown) notes.Add($"the route after the subject shot is checked from the subject's last known position; the hop itself is flown at {Map.TransitHeightM:0} m");
+            if (!r.StartKnown) notes.Add($"the route after the subject shot is checked from the point of the subject's route nearest the drone (where the subject will be is not known before the flight); the hop itself is flown at {Map.TransitHeightM:0} m");
             // a route with a transit height starts with a straight climb to it (ShotExecutor): the legs start up there
             var start = segments[r.Segment].TransitHeightM is double th && -r.Start.Z < th ? new Vec3(r.Start.X, r.Start.Y, -th) : r.Start;
             var wps = RoutePlanning.ClearHeightBands(segments[r.Segment].Waypoints!, ctx.Site, ctx.Limits, start, out var raised);

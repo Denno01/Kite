@@ -1,5 +1,7 @@
 # Kite fly-by-wire: architecture
 
+The optional [pixel pipeline](VISION.md) runs on the laptop side of the sandbox. Its Shadow mode observes frames independently of the flight loop. Validated camera control can supply measurements to `CameraOperator` while the scenario tracker continues to supply route guidance and bystander reporting.
+
 This document describes the prototype fly-by-wire (FBW) and the simulation sandbox used to validate it.
 It complements the original design brief ("Drone per riprese cinematografiche assistite da AI").
 
@@ -214,7 +216,11 @@ Four roles, each with one job:
 2. **The camera operator (laptop, live) is the vision model.** It keeps the picture as the director asked: the gimbal's
    frame offsets for the position, the zoom for the size, the subject's distance for the focus, and recording on and
    off. It also plays the director's zoom moves (push-ins, pull-outs, the dolly zoom) on the shot's clock
-   (`ShotExecutor.CameraClock*`). It uses only detections and telemetry.
+   (`ShotExecutor.CameraClock*`). It uses only detections and telemetry: `Kite.Shots.Perception` places the
+   detector's boxes on the ground with the camera pose of their frame, follows every object, picks the subject the
+   operator designated (a rough point on the map or the video, never its true position), recognises it by its look
+   after it was lost, and reports everyone else it has seen as a bystander. In the simulator the detector is
+   `SimulatedDetector`: boxes only, no identities, no world positions (see [VALIDATION.md](VALIDATION.md)).
 3. **The drone's camera controller** (`Kite.FlightControl.Payload.CameraController`, in the FBW):
    * accepts camera messages from the operator at any time, and from the AI only with AI authority;
    * clips them to the camera's capabilities (`CameraSpec`) and reports each change in the verdict;

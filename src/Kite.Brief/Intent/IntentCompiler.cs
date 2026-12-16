@@ -153,10 +153,13 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
             transit = null;
         }
 
-        /// <summary>After a shot on a moving subject: the next route starts from an unknown position (guess: the subject's).</summary>
+        /// <summary>
+        /// After a shot on a moving subject: the next route starts from an unknown position. Guess: the point of the
+        /// subject's route nearest the drone (the brief knows the route, not where the subject will be).
+        /// </summary>
         void AfterSubjectShot(MapSubject subj, double heightM)
         {
-            cur = subj.Position.ToVec3(-heightM);
+            cur = subj.NearestOnRoute(cur.Horizontal).ToVec3(-heightM);
             startKnown = false;
         }
 
@@ -323,8 +326,11 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
         SegmentTrigger? Until(IntentStep s, MapSubject subj, int i)
         {
             if (s.Until is not { } u) return null;
-            // the map's speed is the subject's when the brief was made (0 if it was standing): else a typical one
+            // the speed the production gave (0 if none): else a typical one
             double speed = subj.SpeedMps > 0.5 ? subj.SpeedMps : subj.Kind switch { "car" => 10, "bike" or "bicycle" => 6, _ => 1.4 };
+            // where the subject is when the step starts is not known: at worst it has just passed the point, and needs a
+            // whole lap (a loop) or the route there and back (an open route) to come round again
+            double worstM = subj.RouteLengthM * (subj.RouteClosed ? 1 : 2);
             double? asked = u.MaxS ?? s.DurationS;
             double Max(double guess) => System.Math.Round(System.Math.Clamp(asked ?? guess, 10, 1800));
             if (u.SubjectReaches is string key && !string.IsNullOrWhiteSpace(key))
@@ -344,7 +350,7 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
                 if (map.FindPlace(key) is { } place)
                     return new SegmentTrigger
                     {
-                        SubjectId = subj.Id, MaxS = Max((place.At - subj.Position).Length * 2 / speed + 30),
+                        SubjectId = subj.Id, MaxS = Max((worstM + (place.At - subj.NearestOnRoute(place.At)).Length) / speed + 30),
                         Points = [new TriggerPoint { Name = place.Name, North = place.At.X, East = place.At.Y, RadiusM = System.Math.Max(15, place.RadiusM) }],
                     };
                 problems.Add(new(i, map.FindRoad(key) is { } rd
@@ -355,9 +361,10 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
             if (u.Laps is double laps)
             {
                 if (!(laps > 0 && laps <= 20)) { problems.Add(new(i, "until.laps must be between 1 and 20")); return null; }
-                // a lap of the closed road nearest the subject, at its speed, with half again as margin
-                var loop = map.Roads.Where(r => r.Closed).MinBy(r => r.Points.Min(p => (p - subj.Position).Length));
-                double lap = loop is null ? 180 : loop.LengthM / speed;
+                // a lap of its route (a loop), else of the closed road nearest its route, at its speed, with half again as margin
+                var near = subj.Route.Length > 0 ? subj.Route[0] : map.Pilot;
+                var loop = subj.RouteClosed ? null : map.Roads.Where(r => r.Closed).MinBy(r => r.Points.Min(p => (p - near).Length));
+                double lap = subj.RouteClosed ? subj.RouteLengthM / speed : loop is null ? 180 : loop.LengthM / speed;
                 return new SegmentTrigger { SubjectId = subj.Id, Laps = laps, MaxS = Max(laps * lap * 1.5 + 20) };
             }
             problems.Add(new(i, "until needs subjectReaches (a place or \"next-corner\") or laps"));

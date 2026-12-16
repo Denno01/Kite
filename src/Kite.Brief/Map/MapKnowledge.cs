@@ -33,8 +33,46 @@ public sealed record MapRoad(string Id, string Name, Vec2[] Points, bool Closed,
     }
 }
 
-/// <summary>A moving subject the tracker can follow. Only involved subjects (briefed participants) may be filmed.</summary>
-public sealed record MapSubject(string Id, string Name, string Kind, bool Involved, Vec2 Position, double SpeedMps);
+/// <summary>
+/// A participant of the shoot, as the production briefed it before the flight: the route they were asked to take and
+/// roughly how fast (<paramref name="RoadId"/>: the named road that route follows, if any). Where they are now is not
+/// known before the flight: in flight the tracker finds them. Passers-by are not on the map at all: nobody knows about
+/// them in advance, and the drone keeps its distance from the people it sees who are not the subject.
+/// </summary>
+public sealed record MapSubject(string Id, string Name, string Kind, bool Involved, Vec2[] Route, bool RouteClosed, double SpeedMps, string? RoadId = null)
+{
+    public double RouteLengthM
+    {
+        get
+        {
+            double l = 0;
+            for (int i = 1; i < Route.Length; i++) l += (Route[i] - Route[i - 1]).Length;
+            if (RouteClosed && Route.Length > 2) l += (Route[0] - Route[^1]).Length;
+            return l;
+        }
+    }
+
+    /// <summary>The point of the subject's route nearest <paramref name="p"/> (where the subject may well be met).</summary>
+    public Vec2 NearestOnRoute(Vec2 p)
+    {
+        if (Route.Length == 0) return p;
+        Vec2 best = Route[0];
+        int n = RouteClosed ? Route.Length : Route.Length - 1;
+        for (int i = 0; i < n; i++)
+        {
+            var a = Route[i];
+            var b = Route[(i + 1) % Route.Length];
+            var d = b - a;
+            double t = d.LengthSquared > 1e-9 ? System.Math.Clamp(Vec2.Dot(p - a, d) / d.LengthSquared, 0, 1) : 0;
+            var q = a + d * t;
+            if ((q - p).Length < (best - p).Length) best = q;
+        }
+        return best;
+    }
+
+    /// <summary>The farthest the subject can be from <paramref name="p"/> along its route.</summary>
+    public double FarthestFrom(Vec2 p) => Route.Length == 0 ? 0 : Route.Max(q => (q - p).Length);
+}
 
 public sealed record MapZone(string Name, Vec2 Centre, double RadiusM, bool Circle, double FloorM, double CeilingM);
 
@@ -107,8 +145,13 @@ public sealed class MapKnowledge
             // a road can be drawn in pieces with the same name: keep each piece
             m.Roads.Add(new MapRoad(Id(r.Name!), r.Name!, r.Points, r.Closed, r.WidthM, scene.Aliases.GetValueOrDefault(r.Name!) ?? []));
         }
+        // the participants, from the production's brief (passers-by are not known in advance)
         foreach (var s in scene.Subjects)
-            m.Subjects.Add(new MapSubject(s.Id, s.DisplayName, s.Kind.ToString().ToLowerInvariant(), s.Involved, s.Position.Horizontal, s.Velocity.HorizontalLength));
+        {
+            if (!s.Involved || s.Brief is not { } b) continue;
+            var road = m.Roads.FirstOrDefault(r => r.Closed == b.Closed && SameLine(r.Points, b.Route));
+            m.Subjects.Add(new MapSubject(s.Id, s.DisplayName, s.Kind.ToString().ToLowerInvariant(), true, b.Route, b.Closed, System.Math.Round(b.SpeedMps, 1), road?.Id));
+        }
         foreach (var z in site.Geofence.NoFlyZones)
         {
             if (z.Polygon is { } poly)
@@ -125,6 +168,10 @@ public sealed class MapKnowledge
         }
         return m;
     }
+
+    /// <summary>Two polylines trace the same line (every point of each within 3 m of the other's points).</summary>
+    private static bool SameLine(Vec2[] a, Vec2[] b) =>
+        a.Length > 0 && b.Length > 0 && a.All(p => b.Min(q => (q - p).Length) < 3) && b.All(p => a.Min(q => (q - p).Length) < 3);
 
     /// <summary>"Torre Generali (Hadid) 177 m" becomes "Torre Generali".</summary>
     public static string CleanName(string label)
@@ -215,12 +262,16 @@ public sealed class MapKnowledge
         if (Subjects.Count > 0)
         {
             sb.AppendLine();
-            sb.AppendLine("SUBJECTS (moving; id: name, kind, now at):");
+            sb.AppendLine("SUBJECTS (part of the shoot, may be filmed; id: name, kind, the route they were asked to take). Where they are now is not known: in flight the drone finds them.");
             foreach (var s in Subjects)
-                sb.AppendLine(s.Involved
-                    ? $"- {s.Id}: {s.Name}, {s.Kind}, part of the shoot (may be filmed), now near {Pos(s.Position)}"
-                    : $"- {s.Id}: {s.Name}, {s.Kind}, NOT part of the shoot: never film, keep 30 m away, now near {Pos(s.Position)}");
+            {
+                string route = s.RoadId is string rid ? $"on {rid}"
+                    : s.RouteClosed ? $"laps a {F(s.RouteLengthM)} m loop through {Pos(s.Route[0])} and {Pos(s.Route[s.Route.Length / 2])}"
+                    : $"goes {Pos(s.Route[0])} -> {Pos(s.Route[^1])}";
+                sb.AppendLine($"- {s.Id}: {s.Name}, {s.Kind}, {route}, about {s.SpeedMps.ToString("0.#", CultureInfo.InvariantCulture)} m/s");
+            }
         }
+        sb.AppendLine("Anyone else (passers-by) is never filmed: the drone keeps 30 m from people it sees who are not the subject.");
         if (Zones.Count > 0)
         {
             sb.AppendLine();

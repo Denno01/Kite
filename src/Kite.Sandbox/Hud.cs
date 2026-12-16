@@ -142,7 +142,7 @@ internal static class Hud
         }
         string plan = laptop.ActivePlan is { } ap ? $"{ap.Name} [{laptop.Shot?.SegmentIndex + 1}/{ap.Segments.Length}] {laptop.ShotStatus}" : (app.Bridge is null ? "no shot (F5-F9)" : "external AI");
         T(Clip("shot: " + plan, 56), rx + 6, ry + 32, 16, laptop.Paused ? Warn : laptop.Shot?.Searching == true ? Warn : Text);
-        string track = laptop.LastTrack is { } tr ? $"{tr.SubjectId} {(host.Laptop.Tracker.Detecting ? "DETECTED" : host.Laptop.Tracker.Occluded ? "HIDDEN (occlusion fault)" : "not detected")} conf {tr.Confidence:F2}" : "-";
+        string track = laptop.LastTrack is { } tr ? $"{host.Laptop.Tracker.Describe} · conf {tr.Confidence:F2}" + (laptop.LastBystanders is { Length: > 0 } by ? $" · {by.Length} bystander{(by.Length == 1 ? "" : "s")}" : "") : "-";
         T("tracker: " + track, rx + 6, ry + 54, 16, host.Laptop.Tracker.Detecting ? Good : Dim);
         if (tel.LastVerdict is { } v && v.Time > app.WarningsClearedAt)
         {
@@ -246,7 +246,7 @@ internal static class Hud
             "  Z / X (hold) zoom in / out: the operator takes the zoom from the AI     Shift+Z gives the zoom back to the AI",
             "MAP PLANNER     Tab or M: full-screen map, waypoints and targets to record, FLY MISSION.  Esc: boot menu",
             "FAULTS (Ctrl+)  1 laptop link  2 RC link  3 GNSS  4 gust  5 battery 20%  6 motor damage",
-            "                7 AI asks 200 m  8 AI target outside fence  9 mag disturbance  B hide subject  0 clear all",
+            "                7 AI asks 200 m  8 AI target outside fence  9 mag disturbance  B blind camera  0 clear all",
             "SIMULATION      P pause   +/- time scale   V camera (chase, orbit, pilot view, top, gimbal)   E image stabilisation",
             "                right mouse drag = orbit camera, wheel = zoom   C picture-in-picture   F2 drone size",
             "                Backspace reset   Esc/close window to quit",

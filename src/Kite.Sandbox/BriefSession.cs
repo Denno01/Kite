@@ -513,10 +513,10 @@ internal static class PlanOverlay
                 tags.Add((view.S(first.Horizontal) + new Vector2(12, -24), $"{i + 1}", c));
                 end = RoutePlanning.Pos(wps[^1]);
             }
-            else if (seg.Preset != ShotPreset.Hold && plan.SubjectId is string sid && host.World.Subjects.FirstOrDefault(s => s.Id == sid) is { } subj)
+            else if (seg.Preset != ShotPreset.Hold && plan.SubjectId is string sid && OperatorView.Where(host, sid) is Vec2 subjAt)
             {
-                // a shot of a moving subject: where it is now (the drone finds it with the tracker)
-                var p = view.S(subj.Position);
+                // a shot of a moving subject: somewhere on its route, or where the tracker sees it (the drone finds it in flight)
+                var p = view.S(subjAt);
                 Raylib.DrawRing(p, 16, 19, 0, 360, 36, c);
                 tags.Add((p + new Vector2(18, -26), $"{i + 1} {seg.Preset.ToString().ToLowerInvariant()}", c));
                 end = null;

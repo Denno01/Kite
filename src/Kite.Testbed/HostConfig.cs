@@ -25,8 +25,23 @@ public sealed record HostConfig
     /// <summary>Pilot RC link (independent radio).</summary>
     public LinkSpec RcLink { get; init; } = new() { LatencyS = 0.015, JitterS = 0.003, LossProbability = 0.005 };
 
-    /// <summary>Simulated tracker (emulates the AI's detection quality). Null = defaults.</summary>
+    /// <summary>
+    /// How the laptop finds the subject: the vision pipeline (an emulated detector and the laptop's own tracking, the
+    /// default) or the old oracle tracker (the subject's true position with noise), kept for comparison.
+    /// </summary>
+    public PerceptionMode Perception { get; init; } = PerceptionMode.Vision;
+
+    /// <summary>Emulated detector (vision mode). Null = defaults.</summary>
+    public DetectorSpec? Detector { get; init; }
+
+    /// <summary>Oracle tracker quality (oracle mode only). Null = defaults.</summary>
     public TrackerSpec? Tracker { get; init; }
+
+    /// <summary>The operator's error when pointing out a subject on the map or video (m, per axis; vision mode).</summary>
+    public double OperatorDesignationErrorM { get; init; } = 4.0;
+
+    /// <summary>The laptop reports the people it sees who are not the subject, and the drone keeps its distance (vision mode).</summary>
+    public bool ReportBystanders { get; init; } = true;
 
     public double RcFrameRateHz { get; init; } = 50.0;
     /// <summary>The RC receiver declares failsafe (frames with Valid = false) after this long without packets.</summary>

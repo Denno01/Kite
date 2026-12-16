@@ -254,6 +254,12 @@ public sealed class WorldScene
 
 public enum SubjectKind { Car, Person, Other }
 
+/// <summary>
+/// What the production tells the drone team about a participant before the flight: the route they were asked to take
+/// and roughly how fast. Never where they are now: in flight the tracker finds them.
+/// </summary>
+public sealed record SubjectBrief(Vec2[] Route, bool Closed, double SpeedMps);
+
 /// <summary>Something moving on the ground that the camera may film. Position is the base point on the ground (Down = 0).</summary>
 public abstract class SimSubject
 {
@@ -271,6 +277,8 @@ public abstract class SimSubject
     public Vec3 Size { get; }
     /// <summary>True for briefed, consenting participants (actors, crew); false for uninvolved persons (EASA distance rules apply).</summary>
     public bool Involved { get; }
+    /// <summary>The production's brief for a participant (null for passers-by: nobody knows about them in advance).</summary>
+    public SubjectBrief? Brief { get; protected init; }
     public Vec3 Position { get; protected set; }
     public Vec3 Velocity { get; protected set; }
     public double Heading { get; protected set; }
@@ -284,8 +292,12 @@ public abstract class SimSubject
     /// from above is taller in the image than its 1.5 m: its length shows. False if any corner is behind the camera.
     /// </summary>
     public bool ImageBox(Vec3 cameraPosition, Quat cameraAttitude, CameraSpec camera, out double x, out double y, out double height)
+        => ImageBox(cameraPosition, cameraAttitude, camera, out x, out y, out _, out height);
+
+    /// <summary>As <see cref="ImageBox(Vec3, Quat, CameraSpec, out double, out double, out double)"/>, also giving the half width.</summary>
+    public bool ImageBox(Vec3 cameraPosition, Quat cameraAttitude, CameraSpec camera, out double x, out double y, out double halfWidth, out double height)
     {
-        x = y = height = 0;
+        x = y = height = halfWidth = 0;
         double c = System.Math.Cos(Heading), s = System.Math.Sin(Heading);
         double minX = double.MaxValue, maxX = double.MinValue, minY = double.MaxValue, maxY = double.MinValue;
         for (int i = 0; i < 8; i++)
@@ -299,6 +311,7 @@ public abstract class SimSubject
         x = (minX + maxX) / 2;
         y = (minY + maxY) / 2;
         height = (maxY - minY) / 2;
+        halfWidth = (maxX - minX) / 2;
         return true;
     }
 
@@ -335,6 +348,8 @@ public sealed class PathFollowerSubject : SimSubject
         _length = _cum[^1];
         _cruise = cruiseSpeed; _corner = cornerSpeed; _accel = accel;
         _s = startDistance;
+        // a participant was asked to take this route at about this speed
+        if (involved) Brief = new SubjectBrief(points, closed, cruiseSpeed);
         Place();
     }
 

@@ -94,6 +94,7 @@ Other ways to run the sandbox:
 
 ```powershell
 dotnet run --project src/Kite.Sandbox -- --scenario S36           # watch a validation scenario in 3D
+dotnet run --project src/Kite.Sandbox -c Release -- --scenario S03 --vision shadow   # pixel tracking, F12 diagnostics
 dotnet run --project src/Kite.Sandbox -- --fullscreen            # borderless at the monitor's resolution (Alt+Enter toggles)
 dotnet run --project src/Kite.Sandbox -- --size 3440x1440         # exact window size; the UI scales with the height
 dotnet run --project src/Kite.Sandbox -- --env citylife           # skip the menu
@@ -133,6 +134,7 @@ See [docs/BRIEF.md](docs/BRIEF.md).
 | `src/Kite.Brief` | written request to flight plan with a local model: map brief, intent schema, compiler, checks and repair ([docs/BRIEF.md](docs/BRIEF.md)) |
 | `src/Kite.BriefCli` | `kite-brief`: map, prompt, plan (and fly in the simulator) from the command line |
 | `src/Kite.Simulation` | 6-DOF physics, motors, battery, wind, sensors, faults, world, subjects, tracker emulation, radio links |
+| `src/Kite.Vision` | [Gimbal pixels, ONNX detection, tracking and Shadow benchmarks](docs/VISION.md) |
 | `src/Kite.Testbed` | software-in-the-loop host, safety monitor, flight recorder, scenarios, report, UDP bridge |
 | `src/Kite.Validation` | command-line validation campaign |
 | `src/Kite.Sandbox` | 3D sandbox (Raylib) |

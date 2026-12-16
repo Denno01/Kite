@@ -56,6 +56,8 @@ internal sealed class MapView
 internal sealed class MapLayers
 {
     public bool Aerial = true, Buildings = true, Zones = true, Labels = true, People = true;
+    /// <summary>The simulator's truth: where every subject really is (off: the operator does not know it).</summary>
+    public bool Truth;
 }
 
 /// <summary>Draws the world (map knowledge), the drone's memory (site configuration) and live objects on a <see cref="MapView"/>.</summary>
@@ -287,29 +289,11 @@ internal static class MapRenderer
 
         if (layers.People)
         {
-            foreach (var s in host.World.Subjects)
-            {
-                var p = v.S(s.Position);
-                if (s.Kind == SubjectKind.Car)
-                {
-                    float len = MathF.Max(9, v.L(s.Size.X)), wid = MathF.Max(5, v.L(s.Size.Y));
-                    float deg = (float)(s.Heading * MathUtil.Rad2Deg) - 90;
-                    Raylib.DrawRectanglePro(new Rectangle(p.X, p.Y, len, wid), new Vector2(len / 2, wid / 2), deg + 90, new Color(220, 44, 40, 255));
-                }
-                else
-                {
-                    if (!s.Involved)
-                    {
-                        float r = v.L(30);
-                        if (r > 12) { Raylib.DrawCircleV(p, r, new Color(255, 160, 40, 18)); Raylib.DrawCircleLinesV(p, r, new Color(255, 160, 40, 90)); }
-                    }
-                    Raylib.DrawCircleV(p, 5, s.Involved ? new Color(60, 170, 250, 255) : new Color(255, 160, 40, 255));
-                    Raylib.DrawCircleLinesV(p, 5, Color.White);
-                }
-                if (s.Id == tracked) Raylib.DrawCircleLinesV(p, 13, Ui.Warn);
-                if (v.Zoom > 0.6 || s.Id == tracked) Label(s.DisplayName, p + new Vector2(0, 16), 11, new Color(225, 225, 230, 220));
-            }
+            // what the operator knows: the participants' routes, and what the camera has seen
+            OperatorView.Routes(v, OperatorView.Participants(host), layers.Labels);
+            OperatorView.Tracks(v, host, layers.Labels);
         }
+        if (layers.Truth) OperatorView.Truth(v, host);
 
         var t = host.World.Truth;
         var d = v.S(t.Position);

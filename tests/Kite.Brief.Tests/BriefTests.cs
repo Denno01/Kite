@@ -61,8 +61,10 @@ public class MapKnowledgeTests
     public void Describe_MarksWhoMayBeFilmed_AndTheZones()
     {
         var text = Fixture.Map(Fixture.Default()).Describe();
-        Assert.Contains("red-car: red car, car, part of the shoot", text);
-        Assert.Contains("walker: walker, person, NOT part of the shoot", text);
+        // participants with the route the production gave, never where they are now; passers-by are not known at all
+        Assert.Contains("red-car: red car, car, on road-loop, about 11 m/s", text);
+        Assert.DoesNotContain("walker", text);
+        Assert.Contains("passers-by", text);
         Assert.Contains("village church", text);
         Assert.Contains("NO-FLY ZONES", text);
         Assert.Contains("road-loop: road loop", text);
@@ -216,7 +218,7 @@ public class CompilerTests
         Assert.Contains(c.Problems, p => p.Step == 0 && p.Message.Contains("unknown place 'castello'") && p.Message.Contains("did you mean"));
         Assert.Equal("village-church", Fixture.Map(Field).FindPlace("chiesa")!.Id);         // Italian names resolve
         Assert.Equal("road-loop", Fixture.Map(Field).FindRoad("anello")!.Id);
-        Assert.Contains(c.Problems, p => p.Step == 1 && p.Message.Contains("not part of the shoot"));
+        Assert.Contains(c.Problems, p => p.Step == 1 && p.Message.Contains("unknown place or subject 'walker'"));   // passers-by are not on the map
         Assert.Contains(c.Problems, p => p.Step == 2 && p.Message.Contains("unknown action"));
         Assert.Contains(c.Notes, n => n.Contains("clamped"));
         Assert.True(c.Plan.Segments.Single().Waypoints!.Single().HeightM <= 115);

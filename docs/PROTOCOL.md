@@ -68,7 +68,7 @@ input. Field names are camelCase.
 | `heading` | | `hold`, `absolute` (`yawRad`), `lookAt` (`lookAt` point), `alongVelocity` |
 | `gimbal` | | `angles` (`pitchRad`, `yawRelRad`) or `lookAt` with framing offsets |
 | `subjectPosition` | recommended | lets the FBW enforce the minimum stand-off from the subject |
-| `bystanders` | recommended | uninvolved people seen by the AI; the FBW keeps at least max(30 m, height, 2 s at max speed) from each |
+| `bystanders` | recommended | uninvolved people seen by the AI; the FBW keeps at least max(30 m, height, 2 s at max speed) from each. Keep reporting a person for a while after they leave the frame (the reference laptop: 20 s), and place them conservatively (the reference laptop moves each towards the drone by twice its position error) |
 | `speedLimit` | | optional extra cap; it can only lower the FBW's limits |
 
 Smooth the subject estimate before building objectives. For example, use an alpha-beta or Kalman filter of about 1 Hz

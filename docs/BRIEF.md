@@ -10,7 +10,10 @@ the software draws and checks, the operator approves.
    * named places (lawns, corners, meadows, squares, paths);
    * labelled buildings, with footprint and height;
    * named roads;
-   * subjects, marked as part of the shoot or never to be filmed;
+   * the participants (the people and vehicles taking part), each with the route the production gave them and roughly
+     how fast: **never where they are now**, which nobody knows before the flight (in flight the tracker finds them).
+     Passers-by are not on the map at all; the model is told it may film only the participants and must not put one
+     of them in the place of someone else the request describes (a passer-by);
    * no-fly zones with their height bands;
    * the operating area, the ceiling, the distance limit from the pilot, and the land use.
 
@@ -245,7 +248,7 @@ What a 4B model gets wrong, and how the software deals with it:
 
 [samples/eval/brief-suite.json](../samples/eval/brief-suite.json) holds written requests and what a good plan must
 contain: the steps (action, place or subject, and the numbers the request gave), the end action, the camera settings, the
-operator confirmations it must raise, what it must never do (film the passer-by, orbit a place in a no-fly zone), and
+operator confirmations it must raise, what it must never do (follow a participant when asked to film a passer-by, orbit a place in a no-fly zone), and
 whether the model should ask instead of planning. `kite-brief eval` runs every case through the real pipeline, model and
 software together, and scores it check by check:
 

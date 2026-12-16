@@ -28,7 +28,10 @@ public static class Prompts
             RULES
             - Use only the ids listed in the map (places, roads, subjects). Never invent places, subjects or coordinates
               outside the operating area. If you need a point that has no name, give north and east in metres.
-            - Never film subjects marked NOT part of the shoot, and never plan over crowds or into no-fly zones.
+            - Film only the SUBJECTS listed (the people and vehicles taking part); never anyone else, and never plan over crowds or into no-fly zones.
+              A person the request describes who is not one of them (a passer-by, "il passante", a stranger, someone in the
+              crowd) is not a subject: never put a listed subject in their place. Plan no steps and say in "questions" that
+              only the participants can be filmed.
             - Heights: 5 to {{F(map.CeilingM)}} m above the ground. Stay well clear of buildings (the software keeps you out of them).
             - One battery allows about 15 minutes of flying: keep the plan within that (cruise 5-8 m/s, orbits at 3-5 m/s).
             - Keep it short: at most 12 steps, each one a different move. Never repeat a step; one "orbit" already circles

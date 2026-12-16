@@ -2,6 +2,7 @@ using Kite.Core.Hal;
 using Kite.Core.Math;
 using Kite.Core.Messages;
 using Kite.FlightControl;
+using Kite.Shots.Perception;
 using Kite.Simulation;
 using Kite.Testbed.Recording;
 using Kite.Testbed.Safety;
@@ -59,7 +60,12 @@ public sealed class SimulationHost
         _rcLink = new SimulatedLink<RcInput>(Config.RcLink, Config.Seed * 7919 + 3);
 
         Pilot = new PilotStation();
-        Laptop = new LaptopStation(this, new SimulatedTracker(Config.Tracker ?? new TrackerSpec(), Config.Seed * 7919 + 4));
+        ISubjectTracker tracker = Config.Perception == PerceptionMode.Oracle
+            ? new OracleTracker(this, new SimulatedTracker(Config.Tracker ?? new TrackerSpec(), Config.Seed * 7919 + 4))
+            : new VisionTracker(this, new SimulatedDetector(Config.Detector ?? new DetectorSpec(), Config.Seed * 7919 + 4),
+                new SubjectPerception(FlightControlConfig.Camera, simConfig.Gimbal.MountOffsetBody), Config.Seed * 7919 + 5)
+              { OperatorErrorM = Config.OperatorDesignationErrorM };
+        Laptop = new LaptopStation(this, tracker);
         Safety = new SafetyMonitor(FlightControlConfig.Limits, FlightControlConfig.Site);
         Recorder = new FlightRecorder();
         Stabilizer = new ElectronicStabilizer(simConfig.Camera);
