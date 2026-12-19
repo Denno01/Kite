@@ -145,6 +145,7 @@ public sealed class FlightComputer : IFlightComputer
     public Telemetry Telemetry => _telemetry;
     public VehicleState EstimatedState => _s;
     public FlightMode Mode => _mode;
+    public ConstrainedTarget? ActiveObjective => _active;
     public bool Armed => _armed;
     public PositionReference CurrentReference => _ref;
     public EnvelopeProtection Envelope => _env;

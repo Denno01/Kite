@@ -144,6 +144,7 @@ See [docs/BRIEF.md](docs/BRIEF.md).
 | `assets/maps` | optional aerial images for the environments (not shipped, see its README) |
 | `missions/` | routes saved from the map planner |
 | `docs/` | [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [validation](docs/VALIDATION.md), [EASA/ENAC notes](docs/REGULATORY.md) |
+| Flight analysis | [Recorder, feasibility and decision inspector](docs/FLIGHT_ANALYSIS.md) |
 
 ## Design decisions
 

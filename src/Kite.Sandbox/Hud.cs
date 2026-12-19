@@ -248,7 +248,7 @@ internal static class Hud
             "FAULTS (Ctrl+)  1 laptop link  2 RC link  3 GNSS  4 gust  5 battery 20%  6 motor damage",
             "                7 AI asks 200 m  8 AI target outside fence  9 mag disturbance  B blind camera  0 clear all",
             "SIMULATION      P pause   +/- time scale   V camera (chase, orbit, pilot view, top, gimbal)   E image stabilisation",
-            "                right mouse drag = orbit camera, wheel = zoom   C picture-in-picture   N vision panel   F2 drone size",
+            "                right mouse drag = orbit camera, wheel = zoom   C picture-in-picture   N vision panel   I decisions   F2 drone size",
             "                Backspace reset   Esc/close window to quit",
             "WIND            drag the compass (direction the wind comes FROM) and the speed/gust sliders, live",
             "Typical flight: Enter (arm), T (take off), 3 (enable AI), F5 (follow the red car).",

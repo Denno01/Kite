@@ -8,6 +8,7 @@ using Kite.Shots;
 using Kite.Simulation;
 using Kite.Testbed;
 using Kite.Testbed.Scenarios;
+using Kite.Testbed.Recording;
 using Raylib_cs;
 
 namespace Kite.Sandbox;
@@ -62,6 +63,19 @@ internal sealed partial class SandboxApp : IDisposable
 {
     private readonly SandboxOptions _opt;
     private SimulationHost _host = null!;
+    private FlightArchive? _archive;
+    private bool _inspector;
+    private int _decisionFilter;
+    private int _sourceFilter;
+
+    private void CloseArchive()
+    {
+        if (_archive is null) return;
+        _archive.Dispose();
+        if (_archive.Error is string error) Console.Error.WriteLine("Flight archive: " + error);
+        else Console.WriteLine($"Flight archive: {_archive.DirectoryPath}; dropped {_archive.Dropped}");
+        _archive = null;
+    }
     private ScenarioExecutor? _scenario;
     private UdpBridge? _bridge;
     private bool _paused;
@@ -231,6 +245,7 @@ internal sealed partial class SandboxApp : IDisposable
             }
         }
         CloseVision();
+        CloseArchive();
         _boot?.Dispose();
         foreach (var t in _aerial.Values) if (t is Texture2D tex) Raylib.UnloadTexture(tex);
         Raylib.UnloadRenderTexture(_pipTex);
@@ -359,6 +374,13 @@ internal sealed partial class SandboxApp : IDisposable
             Banner($"Cannot launch: {problem.Message}", 12);
             return;
         }
+        var feasibility = MissionFeasibility.Analyze(_host, check.Plan);
+        _host.Recorder.AddMission(_host.Time, check.Plan, feasibility);
+        if (feasibility.Status == FeasibilityStatus.InsufficientBattery)
+        {
+            Banner("Cannot launch: estimated mission and recovery exceed the battery reserve", 12);
+            return;
+        }
         _launch = new MissionLaunch(_host, check.Plan, MissionFlight.TakeoffHeight(check.Plan));
         // the crew fits the ND filter the plan asks for (only possible on the ground)
         if (plan.CameraSetup?.Settings?.Nd is double nd && _host.World.OnGround)
@@ -449,6 +471,7 @@ internal sealed partial class SandboxApp : IDisposable
 
     private void Reset()
     {
+        CloseArchive();
         _autoArmed = false;
         _bridge?.Dispose();
         _bridge = null;
@@ -479,6 +502,13 @@ internal sealed partial class SandboxApp : IDisposable
             _host = new SimulationHost(cfg);
             _scenario = null;
             Banner($"{env.Title}. F1 = help, Tab = map planner, F3 = tell the drone in words, Esc = menu. Enter = arm, T = take off, 3 = AI authority, F5..F9 = shots.");
+        }
+        if (_opt.ScreenshotPath is null)
+        {
+            _archive = new FlightArchive(Path.GetFullPath(Path.Combine("flightlogs",
+                $"{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}")));
+            _host.Recorder.Archive = _archive;
+            _host.Recorder.AddSession(_host);
         }
         ResetVision();
         if (_opt.ExternalAi)
@@ -602,6 +632,7 @@ internal sealed partial class SandboxApp : IDisposable
 
         // ---- simulation -----------------------------------------------------------------------------------------
         if (P(KeyboardKey.F1)) _help = !_help;
+        if (P(KeyboardKey.I) && !ctrl) _inspector = !_inspector;
         if (P(KeyboardKey.N) && !ctrl) _visionDebug = !_visionDebug;
         if (P(KeyboardKey.P)) _paused = !_paused;
         if (P(KeyboardKey.Equal) || P(KeyboardKey.KpAdd)) _timeScale = System.Math.Min(16, _timeScale * 2);
@@ -990,7 +1021,70 @@ internal sealed partial class SandboxApp : IDisposable
         BeginUi();
         Hud.Draw(this, UiW, UiH);
         DrawVision();
+        if (_inspector) DrawDecisionInspector();
         EndUi();
+    }
+
+    private void DrawDecisionInspector()
+    {
+        // Keep the FBW/RC HUD, critical-battery banner and right-side flight/kill controls unobscured.
+        int x = 350, y = 170;
+        var w = System.Math.Min(660, UiW - x - 512);
+        if (w < 340) { x = 12; y = 530; w = System.Math.Min(660, UiW - x - 512); }
+        if (w < 310 || UiH - y < 180) return;
+        Ui.Box(new Rectangle(x, y, w, UiH - y - 16), Ui.Panel2);
+        x += 12; y += 12; w -= 24;
+        Ui.Text("AI Decision Inspector   (I to close)", x, y, 19, Ui.Fg); y += 29;
+        _decisionFilter = Ui.Segmented(new Rectangle(x, y, w, 28), ["All", "Accepted", "Modified", "Rejected", "Events"], _decisionFilter, 13);
+        y += 34;
+        _sourceFilter = Ui.Segmented(new Rectangle(x, y, w, 28), ["All sources", "AI", "Operator"], _sourceFilter, 13);
+        y += 34;
+        Ui.Text(_archive is null ? "Archive disabled" : _archive.Error is string err ? $"Archive error: {err}" :
+            $"Recording • {_archive.Dropped} dropped • exports on reset/exit", x, y, 13, _archive?.Error is null ? Ui.Dim : Ui.Bad);
+        y += 23;
+        if (_archive is not null)
+        {
+            Ui.Text(Ui.Clip("flightlogs/" + Path.GetFileName(_archive.DirectoryPath), w, 12), x, y, 12, Ui.Dim);
+            y += 20;
+        }
+        Ui.BeginClip(new Rectangle(x, y, w, System.Math.Max(1, UiH - y - 28)));
+        if (_decisionFilter == 4)
+        {
+            foreach (var e in _host.Recorder.Events.Reverse().Take(12))
+            {
+                if (y + 40 > UiH - 20) break;
+                y += Ui.Wrapped($"{e.Time:0.00}s  {e.Severity} / {e.Category}: {e.Message}", x, y, w, 14,
+                    e.Severity >= EventSeverity.Warning ? Ui.Warn : Ui.Fg, 2) + 8;
+            }
+            Ui.EndClip();
+            return;
+        }
+        foreach (var d in _host.Recorder.RecentDecisions.Reverse().Where(d =>
+            (_decisionFilter == 0 || _decisionFilter == 1 && d.Verdict.Kind == VerdictKind.Accepted ||
+                _decisionFilter == 2 && d.Verdict.Kind == VerdictKind.Modified ||
+                _decisionFilter == 3 && d.Verdict.Kind == VerdictKind.Rejected) &&
+            (_sourceFilter == 0 || _sourceFilter == 1 && d.Verdict.Source == MessageSource.Ai ||
+                _sourceFilter == 2 && d.Verdict.Source == MessageSource.Operator)))
+        {
+            if (y + 90 > UiH - 20) break;
+            var v = d.Verdict;
+            var color = v.Kind == VerdictKind.Rejected ? Ui.Bad : v.Kind == VerdictKind.Modified ? Ui.Warn : Ui.Good;
+            Ui.Text($"{v.Time:0.00}s  #{d.Id}  {v.Source}/{v.Sequence}  {d.MessageType}  {v.Kind}", x, y, 14, color);
+            y += 19;
+            y += Ui.Wrapped($"{d.ModeBefore} → {d.ModeAfter} | {v.Constraints} / {v.Reject} {v.Detail}", x, y, w, 13, Ui.Fg, 2);
+            string request = d.Request switch
+            {
+                ObjectiveMessage o => $"Requested pos {o.Objective.Position} vel {o.Objective.Velocity}",
+                CommandMessage c => $"Requested {c.Command.Type} ({c.Command.Param:0.##})",
+                CameraMessage c => $"Camera: {c.Settings}",
+                _ => d.MessageType
+            };
+            y += Ui.Wrapped(request, x, y, w, 13, Ui.Dim, 2);
+            if (d.AppliedTarget is { } a)
+                y += Ui.Wrapped($"FBW target pos {a.Position} vel {a.Velocity}; limit {a.SpeedLimit:0.0} m/s", x, y, w, 13, Ui.Fg, 2);
+            y += 10;
+        }
+        Ui.EndClip();
     }
 
     internal static Color ModeColor(FlightMode m) => m switch
@@ -1022,6 +1116,7 @@ internal sealed partial class SandboxApp : IDisposable
 
     public void Dispose()
     {
+        CloseArchive();
         _bridge?.Dispose();
         _briefModel?.Dispose();
     }

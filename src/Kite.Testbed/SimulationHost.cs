@@ -170,7 +170,13 @@ public sealed class SimulationHost
             var tel = Fbw.Telemetry;
             Recorder.Add(new FlightLogRow(now, World.Truth, Fbw.EstimatedState, tel.ReferencePosition, tel.ReferenceVelocity,
                 tel.ActiveTarget, Fbw.Mode, _armedOutput, tel.Failsafes, _motorCommands, World.Gimbal,
-                World.Battery.RemainingFraction, World.Battery.Voltage, World.WindAtVehicle));
+                World.Battery.RemainingFraction, World.Battery.Voltage, World.WindAtVehicle)
+            {
+                BatteryCurrentA = World.Battery.CurrentA, ConsumedWh = World.Battery.ConsumedWh,
+                FbwTelemetry = tel, Track = Laptop.LastTrack, Mission = Laptop.Shot?.Plan.Name,
+                Segment = Laptop.Shot?.SegmentIndex, ShotStatus = Laptop.Shot?.Status,
+                UplinkDropped = Uplink.Dropped, DownlinkDropped = Downlink.Dropped
+            });
         }
     }
 
@@ -185,9 +191,11 @@ public sealed class SimulationHost
             {
                 case ObjectiveMessage o:
                 {
+                    var previousMode = Fbw.Mode;
                     var v = Fbw.OnObjective(o, now);
                     Safety.OnVerdict(v, Fbw.Mode, isObjective: true);
-                    Recorder.Add(v);
+                    Recorder.ObserveArmed(Fbw.Armed);
+                    Recorder.AddDecision(o, v, previousMode, Fbw.Mode, v.Kind == VerdictKind.Rejected ? null : Fbw.ActiveObjective);
                     Downlink.Send(v, now);
                     break;
                 }
@@ -196,7 +204,8 @@ public sealed class SimulationHost
                     var previousMode = Fbw.Mode;
                     var v = Fbw.OnCommand(c, now);
                     Safety.OnVerdict(v, previousMode, isObjective: false);
-                    Recorder.Add(v);
+                    Recorder.ObserveArmed(Fbw.Armed);
+                    Recorder.AddDecision(c, v, previousMode, Fbw.Mode);
                     Downlink.Send(v, now);
                     break;
                 }
@@ -205,8 +214,10 @@ public sealed class SimulationHost
                     break;
                 case CameraMessage cm:
                 {
+                    var previousMode = Fbw.Mode;
                     var v = Fbw.OnCamera(cm, now);
-                    Recorder.Add(v);
+                    Recorder.ObserveArmed(Fbw.Armed);
+                    Recorder.AddDecision(cm, v, previousMode, Fbw.Mode);
                     Downlink.Send(v, now);
                     break;
                 }
@@ -229,6 +240,7 @@ public sealed class SimulationHost
         var outputs = Fbw.Step(now, sensors, rc);
         _motorCommands = outputs.Motors;
         _armedOutput = outputs.Armed;
+        Recorder.ObserveArmed(Fbw.Armed);
         _gimbalCommand = outputs.Gimbal;
         if (outputs.Camera is { } cameraSettings) World.Camera.Apply(cameraSettings);
 
@@ -237,6 +249,7 @@ public sealed class SimulationHost
         {
             foreach (var e in _eventBuffer)
             {
+                Recorder.ObserveArmed(Fbw.Armed);
                 Recorder.Add(e);
                 Downlink.Send(e, now);
             }
