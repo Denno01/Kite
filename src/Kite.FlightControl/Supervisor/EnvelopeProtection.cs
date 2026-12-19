@@ -55,7 +55,8 @@ public sealed class EnvelopeProtection
     {
         ExpireBystanders(time);
         if (bystanders is null) return;
-        double r = BystanderDistance(altitudeAgl, speedLimit);
+        // Include the same position margin used for static boundaries in projection and braking.
+        double r = BystanderDistance(altitudeAgl, speedLimit) + _lim.GeofenceMargin;
         foreach (var b in bystanders)
             if (b.IsFinite) _dynamicZones.Add((b.Horizontal, r, time + 2.0));
     }

@@ -46,6 +46,7 @@ internal sealed partial class SandboxApp
             {
                 var sample = _sample;
                 if (sample == null || sample.Epoch != _epoch || sample.Track.SubjectId != id ||
+                    !Settings.QualifiedAt(id, time) ||
                     time - sample.Track.Time is < 0 or > .1) return null;
                 _cameraUpdates++;
                 return sample.Track;
@@ -121,7 +122,7 @@ internal sealed partial class SandboxApp
         ObjectClass? target = id != null && _briefClasses.TryGetValue(id, out var cls) ? cls : null;
         var frame = new VideoFrame(_host.Time, Stopwatch.GetTimestamp(), Settings.Width, Settings.Height, true)
         {
-            Request = new(id, target, op?.DesiredX ?? 0, op?.DesiredY ?? 0, shot?.UntilPoint),
+            Request = new(id, target, op?.DesiredX ?? 0, op?.DesiredY ?? 0, shot?.UntilPoint, _host.Laptop.LastTrack),
             Telemetry = _host.Laptop.LastTelemetry,
             Epoch = _epoch,
             Camera = _host.World.Config.Camera,
@@ -154,7 +155,7 @@ internal sealed partial class SandboxApp
             else _sample = null;
         }
         _gpu.Sample();
-        _metrics.Add(frame.Time, frame.Started, result.InferenceMs, result.TotalMs, result.Predictions, truth.Labels, result.Observation);
+        _metrics.Add(frame.Time, frame.Started, result.InferenceMs, result.TotalMs, result.Predictions, truth.Labels, result.Observation, frame.Request.SubjectId);
         if (result.Observation.Events.Length > 0) _latestEvent = string.Join(", ", result.Observation.Events);
         if (!_visionDebug) return;
         byte[] copy = ArrayPool<byte>.Shared.Rent(frame.Pixels.Length);

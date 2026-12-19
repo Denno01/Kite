@@ -14,6 +14,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\Kite.Testbed\Kite.Testbed.csproj" />
+    <ProjectReference Include="..\..\src\Kite.Sandbox\Kite.Sandbox.csproj" />
     <ProjectReference Include="..\..\src\Kite.Vision\Kite.Vision.csproj" />
   </ItemGroup>
 </Project>

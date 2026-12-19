@@ -54,7 +54,7 @@ public sealed class OnnxDetector : IObjectDetector
                 detector.FallbackReason = reason;
                 return detector;
             }
-            catch (Exception ex) when (ex is OnnxRuntimeException or SEHException && i + 1 < devices.Count)
+            catch (Exception ex) when (ex is OnnxRuntimeException or SEHException or EntryPointNotFoundException && i + 1 < devices.Count)
             {
                 detector?.Dispose();
                 reason ??= ex.Message.Trim();
