@@ -273,7 +273,7 @@ internal sealed partial class MissionPlanner
         try
         {
             if (!File.Exists(MissionFile)) { Toast($"No saved mission (missions/{EnvironmentId}.json)"); return; }
-            var plan = ShotPlanJson.Deserialize(File.ReadAllText(MissionFile));
+            var plan = ShotPlanJson.ReadFile(MissionFile);
             Load(plan);
             Toast($"Loaded missions/{EnvironmentId}.json");
         }

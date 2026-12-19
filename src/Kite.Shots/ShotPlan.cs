@@ -380,18 +380,31 @@ public static class ShotPlanJson
     public static ShotPlan Deserialize(string json) =>
         JsonSerializer.Deserialize<ShotPlan>(json, Options) ?? throw new JsonException("empty shot plan");
 
+    /// <summary>Read a saved mission before any editor or executor traverses its segments.</summary>
+    public static ShotPlan ReadFile(string file)
+    {
+        var plan = Deserialize(File.ReadAllText(file));
+        var errors = Validate(plan);
+        if (errors.Count != 0) throw new JsonException(string.Join("; ", errors));
+        return plan;
+    }
+
     /// <summary>Returns human-readable problems; empty = valid.</summary>
     public static List<string> Validate(ShotPlan plan, double maxHeightM = 115)
     {
         var errors = new List<string>();
+        if (!Enum.IsDefined(plan.Category)) errors.Add("unknown operating category");
         if (plan.Segments is null || plan.Segments.Length == 0) errors.Add("the plan has no segments");
         else
         {
             for (int i = 0; i < plan.Segments.Length; i++)
             {
                 var s = plan.Segments[i];
+                if (s is null) { errors.Add($"segment {i + 1}: missing"); continue; }
                 var p = s.Parameters;
                 string at = $"segment {i + 1} ({s.Preset})";
+                if (s.TransitHeightM is double transit && (!(transit > 0) || transit > maxHeightM))
+                    errors.Add($"{at}: invalid transit height");
                 if (!Enum.IsDefined(s.Preset)) errors.Add($"{at}: unknown preset");
                 if (p is null) { errors.Add($"{at}: missing parameters"); continue; }
                 if (s.DurationS < 0 || !double.IsFinite(s.DurationS)) errors.Add($"{at}: duration must be >= 0");
@@ -458,11 +471,12 @@ public static class ShotPlanJson
         ValidateCamera(plan.CameraSetup, "plan", errors);
         for (int i = 0; i < (plan.Segments?.Length ?? 0); i++)
         {
-            ValidateCamera(plan.Segments![i].CameraSetup, $"segment {i + 1}", errors);
+            if (plan.Segments![i] is null) continue;
+            ValidateCamera(plan.Segments[i].CameraSetup, $"segment {i + 1}", errors);
             for (int k = 0; k < (plan.Segments[i].Waypoints?.Length ?? 0); k++)
                 ValidateCamera(plan.Segments[i].Waypoints![k]?.CameraSetup, $"segment {i + 1} waypoint {k + 1}", errors);
         }
-        if (plan.Segments is { Length: > 0 } && plan.Segments.Any(s => s.Preset is not (ShotPreset.Hold or ShotPreset.Route)) && string.IsNullOrWhiteSpace(plan.SubjectId))
+        if (plan.Segments is { Length: > 0 } && plan.Segments.Any(s => s is not null && s.Preset is not (ShotPreset.Hold or ShotPreset.Route)) && string.IsNullOrWhiteSpace(plan.SubjectId))
             errors.Add("subjectId is required for presets that track a subject");
         return errors;
     }

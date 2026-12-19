@@ -21,6 +21,7 @@ public struct ShaperInput
     /// <summary>When set, the yaw reference moves at this rate instead of tracking <see cref="YawTarget"/>.</summary>
     public double? YawRateCommand;
     public bool ApplyEnvelope;
+    public double? FloorAgl;
 }
 
 /// <summary>
@@ -72,6 +73,13 @@ public sealed class TrajectoryShaper
 
         double vZ = input.VerticalVelocityOnly ? ff.Z : ff.Z + MathUtil.SqrtController(input.Target.Z - _p.Z, 1.0, aV * 0.5, dt);
         vZ = MathUtil.Clamp(vZ, -input.MaxClimbRate, input.MaxDescentRate);
+        if (input.FloorAgl is double floor)
+        {
+            // Reserve a metre for tracking and height uncertainty. Slow before the floor,
+            // even when a downward feed-forward accompanies a valid position target.
+            double available = System.Math.Min(-_p.Z, actual.AltitudeAgl) - floor - 1.0;
+            vZ = System.Math.Min(vZ, MathUtil.Clamp(available * 0.7, -input.MaxClimbRate, input.MaxDescentRate));
+        }
         var vCmd = new Vec3(vH.X, vH.Y, vZ);
 
         if (input.ApplyEnvelope) vCmd = env.LimitVelocity(_p, vCmd, aH * 0.6, aV * 0.6);
@@ -187,8 +195,7 @@ public static class PathPlanner
             for (int i = 0; i <= n; i++)
             {
                 var p = a + (b - a) * ((double)i / n);
-                var e = env.Site.Geofence.Evaluate(Frames.FromAltitude(p, altitudeAgl));
-                if (e.NoFlyMargin < margin * 0.8) return false;
+                if (!env.IsInside(Frames.FromAltitude(p, altitudeAgl), margin * 0.8)) return false;
             }
             return true;
         }
@@ -244,7 +251,7 @@ public static class PathPlanner
                 if (d < dist[w] && Clear(valid[u], valid[w])) { dist[w] = d; prev[w] = u; }
             }
         }
-        if (prev[1] < 0) return [goal];
+        if (prev[1] < 0) return []; // No route. Never return the edge that failed Clear.
         var path = new List<Vec2>();
         for (int at = 1; at != 0; at = prev[at]) path.Add(valid[at]);
         path.Reverse();

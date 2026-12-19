@@ -128,6 +128,18 @@ stateDiagram-v2
 
 ## 6. Failsafe matrix
 
+A held kill switch blocks arming and cuts armed outputs at the base rate. Arm with centred sticks.
+For manual launch, select Manual and raise throttle past half travel after arming.
+Flight limits use the lower site and aircraft ceiling. When the planner finds no valid return route,
+the aircraft holds and reports the problem. A normal landing may briefly brake near touchdown
+for up to four seconds during excessive drift. Forced landings continue descending.
+The controller cannot guarantee a ground-speed cap in winds beyond its available thrust and tilt.
+
+At the end of a shot the laptop sends the selected action directly. Until confirmed by a verdict or telemetry,
+it retries with the same sequence for up to one second. Pilot input or a failsafe cancels the retries.
+The laptop logs missing confirmation. Camera setup and recording changes also have bounded retries.
+
+
 | Condition | Detection | Action | Pilot can override |
 |---|---|---|---|
 | Laptop link lost | no valid message for 1 s | Shot: brake and hold; after 10 s return home. Manual: no change | yes |

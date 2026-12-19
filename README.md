@@ -102,7 +102,7 @@ dotnet run --project src/Kite.Sandbox -- --env citylife --mission example   # lo
 dotnet run --project src/Kite.Sandbox -- --scenario S50           # the CityLife tour as a validation scenario
 dotnet run --project src/Kite.Sandbox -- --env default --open plan.json   # open a plan (e.g. from kite-brief) to edit and fly
 dotnet run --project src/Kite.Sandbox -- --external-ai            # let an external AI process fly it over UDP
-python tools/python/kite_client.py --takeoff                     # ...for example this Python client
+python tools/python/kite_client.py                               # then T, wait for Hold, 3 and F5 in the sandbox
 ```
 
 ## From a written brief (local model)

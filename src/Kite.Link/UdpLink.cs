@@ -17,14 +17,24 @@ public sealed class UdpLink : IDisposable
     private readonly UdpClient _udp;
     private readonly LinkSecurity? _security;
     private readonly Func<double> _clock;
+    private readonly bool _uplink;
+    private readonly LinkSecurity? _operatorSecurity;
     private readonly ConcurrentQueue<ReceivedMessage> _queue = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly Thread _thread;
     private IPEndPoint? _remote;
 
-    public UdpLink(int localPort, IPEndPoint? defaultRemote, LinkSecurity? security, Func<double> clock)
+    public UdpLink(int localPort, IPEndPoint? defaultRemote, LinkSecurity? security, Func<double> clock,
+        bool uplink = false, LinkSecurity? operatorSecurity = null, IPAddress? bindAddress = null)
     {
-        _udp = new UdpClient(new IPEndPoint(IPAddress.Any, localPort));
+        var address = bindAddress ?? IPAddress.Loopback;
+        if (!IPAddress.IsLoopback(address) && security is null)
+            throw new ArgumentException("Remote UDP requires authentication", nameof(security));
+        if (operatorSecurity is not null && (!uplink || security is null || security.Matches(operatorSecurity)))
+            throw new ArgumentException("Operator access requires separate AI and operator keys", nameof(operatorSecurity));
+        _uplink = uplink;
+        _operatorSecurity = operatorSecurity;
+        _udp = new UdpClient(new IPEndPoint(address, localPort));
         if (OperatingSystem.IsWindows())
         {
             // ignore ICMP "port unreachable" resets when the peer is not running yet
@@ -68,7 +78,10 @@ public sealed class UdpLink : IDisposable
             {
                 var from = any;
                 var data = _udp.Receive(ref from);
-                if (WireCodec.TryDecode(data, _security, out var msg, out var error) && msg is not null)
+                bool decoded = _uplink
+                    ? WireCodec.TryDecodeUplink(data, _security, _operatorSecurity, out var msg, out var error)
+                    : WireCodec.TryDecode(data, _security, out msg, out error);
+                if (decoded && msg is not null)
                 {
                     Received++;
                     _remote = from;

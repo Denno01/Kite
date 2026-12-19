@@ -39,6 +39,8 @@ public sealed class LinkSecurity
         _key = (byte[])key.Clone();
     }
 
+    internal bool Matches(LinkSecurity other) => CryptographicOperations.FixedTimeEquals(_key, other._key);
+
     public static LinkSecurity FromHex(string hex) => new(Convert.FromHexString(hex));
 
     public byte[] Mac(ReadOnlySpan<byte> data) => HMACSHA256.HashData(_key, data);
@@ -116,6 +118,20 @@ public static class WireCodec
         if (security is null) return json;
         var mac = Encoding.ASCII.GetBytes("\n" + Convert.ToBase64String(security.Mac(json)));
         return [.. json, .. mac];
+    }
+
+    /// <summary>Authorize the sender before the receiver changes its reply endpoint.</summary>
+    public static bool TryDecodeUplink(ReadOnlySpan<byte> data, LinkSecurity? ai, LinkSecurity? op,
+        out DecodedMessage? message, out string? error)
+    {
+        if (TryDecode(data, ai, out message, out error) && message?.Source == "ai"
+            && message.Type is WireType.Command or WireType.Objective or WireType.Camera or WireType.Heartbeat) return true;
+        if (op is not null && ai is not null && !ai.Matches(op)
+            && TryDecode(data, op, out message, out error) && message?.Source == "operator"
+            && message.Type is WireType.Command or WireType.Objective or WireType.Camera or WireType.Heartbeat) return true;
+        message = null;
+        error ??= "unauthorized uplink role or type";
+        return false;
     }
 
     /// <summary>Validates and decodes a datagram. Returns false with a reason for anything malformed or unauthenticated.</summary>

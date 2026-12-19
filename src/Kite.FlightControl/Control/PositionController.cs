@@ -109,7 +109,8 @@ public sealed class PositionController
     /// <param name="reference">Smoothed reference from guidance (NED). Non-finite fields are ignored (treated as inactive / zero).</param>
     /// <param name="state">Current vehicle state estimate.</param>
     /// <param name="dt">Time since the previous call (s).</param>
-    public AttitudeThrustSetpoint Update(in PositionReference reference, in VehicleState state, double dt)
+    /// <param name="holding">Reserve tilt in a settled position hold.</param>
+    public AttitudeThrustSetpoint Update(in PositionReference reference, in VehicleState state, double dt, bool holding = false)
     {
         if (!state.Position.IsFinite || !state.Velocity.IsFinite)
             return LevelFallback(reference.Yaw, state);
@@ -158,7 +159,15 @@ public sealed class PositionController
         if (!accelerationSp.IsFinite) accelerationSp = Vec3.Zero;
 
         // ---- thrust vector with vertical priority and tilt limit --------------------------------------------------
-        Vec3 thrust = LimitThrustVector(accelerationSp, out bool saturatedUp, out bool saturatedDown, out bool horizontalLimited);
+        // In a settled hover keep some tilt in reserve. Release it smoothly when drift
+        // or position error grows, and keep the full envelope for braking and landing.
+        double tilt = _tanMaxTilt;
+        if (holding && horizontalActive)
+        {
+            double drift = System.Math.Max(velocity.HorizontalLength, (referencePosition - position).HorizontalLength);
+            tilt = System.Math.Tan(_maxTiltRad * (1 - 0.15 * MathUtil.Clamp01(1 - drift)));
+        }
+        Vec3 thrust = LimitThrustVector(accelerationSp, tilt, out bool saturatedUp, out bool saturatedDown, out bool horizontalLimited);
         Vec3 achievedAcceleration = thrust + Frames.GravityNed;
 
         // ---- integrators with anti-windup -------------------------------------------------------------------------
@@ -296,7 +305,7 @@ public sealed class PositionController
     /// Converts an acceleration setpoint into the achievable specific-thrust vector t (NED, m/s^2, pointing up for hover),
     /// satisfying the vertical component first, then shortening the horizontal part to respect tilt and collective limits.
     /// </summary>
-    private Vec3 LimitThrustVector(Vec3 accelerationSp, out bool saturatedUp, out bool saturatedDown, out bool horizontalLimited)
+    private Vec3 LimitThrustVector(Vec3 accelerationSp, double tanTilt, out bool saturatedUp, out bool saturatedDown, out bool horizontalLimited)
     {
         double tx = accelerationSp.X;
         double ty = accelerationSp.Y;
@@ -312,7 +321,7 @@ public sealed class PositionController
         else if (up <= _minSpecificThrust) { up = _minSpecificThrust; saturatedDown = true; }
 
         // Horizontal: within the tilt cone and within what is left of the collective.
-        double xyMax = System.Math.Min(up * _tanMaxTilt, MathUtil.SafeSqrt(_maxSpecificThrust * _maxSpecificThrust - up * up));
+        double xyMax = System.Math.Min(up * tanTilt, MathUtil.SafeSqrt(_maxSpecificThrust * _maxSpecificThrust - up * up));
         horizontalLimited = false;
         if (xyNorm > xyMax)
         {
