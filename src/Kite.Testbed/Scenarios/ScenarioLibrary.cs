@@ -824,7 +824,7 @@ public static class ScenarioLibrary
                 s.At(12, "ai kill", h => h.Laptop.SendCommand(CommandType.Terminate, source: MessageSource.Ai));
                 s.At(13, "ai kill result", h =>
                 {
-                    s.Metrics["AI kill refused"] = h.Laptop.Verdicts.Any(v => v.Source == MessageSource.Ai && v.Kind == VerdictKind.Rejected && v.Reject == RejectReason.NotAuthorized) ? 1 : 0;
+                    s.Metrics["AI kill refused"] = h.Recorder.Verdicts.Any(v => v.Source == MessageSource.Ai && v.Kind == VerdictKind.Rejected && v.Reject == RejectReason.NotAuthorized) ? 1 : 0;
                     s.Metrics["armed after the AI's kill"] = h.Fbw.Armed ? 1 : 0;
                 });
                 s.At(15, "kill", h => h.Laptop.Kill());

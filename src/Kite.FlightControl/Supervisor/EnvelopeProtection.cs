@@ -30,7 +30,7 @@ public sealed class EnvelopeProtection
 
     public EnvelopeProtection(OperationalLimits limits, SiteConfig site)
     {
-        _lim = limits;
+        _lim = limits.AtSite(site);
         _site = site;
     }
 
@@ -53,12 +53,14 @@ public sealed class EnvelopeProtection
     /// <summary>Registers uninvolved people as temporary keep-out circles (they expire unless refreshed).</summary>
     public void UpdateBystanders(Vec3[]? bystanders, double time, double altitudeAgl, double speedLimit)
     {
-        _dynamicZones.RemoveAll(z => z.Expiry < time);
+        ExpireBystanders(time);
         if (bystanders is null) return;
         double r = BystanderDistance(altitudeAgl, speedLimit);
         foreach (var b in bystanders)
             if (b.IsFinite) _dynamicZones.Add((b.Horizontal, r, time + 2.0));
     }
+
+    public void ExpireBystanders(double time) => _dynamicZones.RemoveAll(z => z.Expiry <= time);
 
     public int ActiveBystanderZones => _dynamicZones.Count;
 
@@ -119,7 +121,7 @@ public sealed class EnvelopeProtection
     public Vec3 ProjectInside(Vec3 p, double floorAgl, ref ConstraintFlags flags, Vec3 fallback)
     {
         double margin = _lim.GeofenceMargin;
-        double ceiling = System.Math.Min(_lim.EffectiveCeilingAgl, _site.Geofence.MaxAltitudeAgl - _lim.CeilingMargin);
+        double ceiling = _lim.EffectiveCeilingAgl;
         for (int iter = 0; iter < 4; iter++)
         {
             double alt = -p.Z;
@@ -257,7 +259,7 @@ public sealed class EnvelopeProtection
         }
 
         double vz = velocity.Z;
-        double ceilingDist = (_lim.MaxAltitudeAgl - _lim.CeilingMargin * 0.5) - (-position.Z);
+        double ceilingDist = _lim.EffectiveCeilingAgl + position.Z;
         double maxUp = MathUtil.SafeSqrt(2 * verticalBrakeAccel * System.Math.Max(0, ceilingDist));
         if (-vz > maxUp) vz = -maxUp;
         return new Vec3(v.X, v.Y, vz);

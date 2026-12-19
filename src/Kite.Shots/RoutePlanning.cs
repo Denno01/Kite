@@ -35,6 +35,7 @@ public static class RoutePlanning
         if (waypoints.Count == 0) { issues.Add(new(RouteIssueLevel.Error, -1, false, "the route has no waypoints")); return issues; }
         var fence = site.Geofence;
         double margin = limits.GeofenceMargin;
+        double top = limits.AtSite(site).EffectiveCeilingAgl;
 
         for (int i = 0; i < waypoints.Count; i++)
         {
@@ -44,7 +45,10 @@ public static class RoutePlanning
             string at = $"WP{i + 1}";
             if (e.KeepInMargin < 0) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is outside the operating area"));
             else if (e.KeepInMargin < margin) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is {e.KeepInMargin:F0} m from the edge of the area: the drone keeps {margin:F0} m, so it cannot reach it (move it inwards)"));
-            if (e.CeilingMargin < 0) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is above the {fence.MaxAltitudeAgl:F0} m ceiling"));
+            if (w.HeightM > top)
+                issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} exceeds the usable ceiling after the altitude margin"));
+            if (w.HeightM < limits.MinShotAltitudeAgl)
+                issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is below the shot floor"));
             if (e.ViolatedNoFlyZone is string z) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is inside no-fly zone '{z}'"));
             else if (e.NoFlyMargin < margin) issues.Add(new(RouteIssueLevel.Error, i, false, $"{at} is {e.NoFlyMargin:F0} m from a no-fly zone: the drone keeps {margin:F0} m, so it cannot reach it (move it away)"));
             double dp = (p.Horizontal - site.PilotPosition.Horizontal).Length;
@@ -82,7 +86,7 @@ public static class RoutePlanning
             {
                 fenceLegs.Add(i);
                 string why = e.ViolatedNoFlyZone is string z ? $"crosses no-fly zone '{z}'" : e.CeilingMargin < 0 ? "goes above the ceiling" : "leaves the operating area";
-                issues.Add(new(i == 0 ? RouteIssueLevel.Warning : RouteIssueLevel.Error, i, true, $"{leg} {why}"));
+                issues.Add(new(RouteIssueLevel.Error, i, true, $"{leg} {why}"));
             }
             if (!obstacleLegs.Contains(i) && obstacleAt?.Invoke(p) is string ob)
             {

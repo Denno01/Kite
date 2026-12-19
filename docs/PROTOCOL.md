@@ -11,11 +11,15 @@ A runnable example is in [tools/python/kite_client.py](../tools/python/kite_clie
 | | |
 |---|---|
 | Transport | UDP, one message per datagram, keep datagrams under ~1200 bytes |
-| Drone listens on | port **14550** |
+| Drone listens on | **127.0.0.1:14550** by default. Remote use requires an explicit IPv4 bind address and a key. |
 | Laptop listens on | port **14551** (the drone replies to the address of the last valid sender) |
 | Encoding | compact UTF-8 JSON |
-| Authentication | optional but recommended: `JSON + "\n" + base64(HMAC-SHA256(key, JSON bytes))` |
+| Authentication | required off loopback: `JSON + "\n" + base64(HMAC-SHA256(key, JSON bytes))` |
 
+In the simulator, `--key HEX` authenticates AI requests and replies from the drone.
+Use `--bind ADDRESS` to select another interface. The default local bridge accepts only the AI role.
+Operator messages over UDP require both keys and a distinct `--operator-key HEX` for the operator role.
+The operator key belongs only on the trusted dashboard. Keep it out of the tracker.
 When a key is configured on the drone, unsigned or wrongly signed datagrams are dropped. The key is a shared secret
 of at least 16 bytes, given as hex. HMAC gives authentication and integrity, not confidentiality. Use an encrypted
 radio link or add AEAD encryption before real operations.
@@ -90,12 +94,16 @@ drone brakes to a hover. It stays in Shot mode, so the stream can resume.
 | `startShot` | yes | no | only in flight, from Hold, with the pilot's RC switch in SHOT |
 | `stopShot` | yes | yes | back to Hold |
 | `resumeShot` | yes | no | clear warnings and go back to Shot after a failsafe, pilot or operator hold: in flight, from Hold (or a return home not caused by the pilot's switch), RC switch in SHOT, no blocking failsafe active. The laptop then continues its paused plan |
-| `hold`, `land`, `returnHome` | yes | yes | not while the pilot is flying manually (`hold`), not during a forced landing; `hold` and `returnHome` during a landing follow the `abortLanding` rule |
+| `hold`, `land`, `returnHome` | yes | yes | Blocked in manual flight and forced landing. During a normal landing, `hold` and `returnHome` follow the `abortLanding` rule. |
 | `abortLanding` | yes | no | call off a landing before touchdown and hold, at least 3 m above the ground. Only for a landing the operator or the AI asked for (`land`, or the end of a `returnHome` they asked for) while no failsafe that requires it (RC loss, battery low/critical, GNSS or estimator failure, attitude upset) is active. A failsafe, pilot or forced landing cannot be aborted from the laptop |
 | `forceLand` | yes | no | forced landing in place whatever the wind: descends at the landing rates, accepts wind drift. Afterwards no laptop command can change the mode; only the pilot can take over |
 | `trafficAvoid` | yes | yes | manned aircraft seen: abort the shot, descend to 10 m, hold |
 | `arm`, `disarm` | only if `AllowOperatorArm` | no | arming is from the RC by default |
 | `terminate` | yes | no | emergency kill: motors off at once, the drone falls. The dashboard sends it after the KILL button is held 1 s, three copies against a lost packet. Refused when `AllowOperatorTerminate` is off; the pilot's RC kill switch always works |
+
+The AI may send the permitted flight commands only during an active shot with RC authority.
+The operator cannot command motion from Manual or ManualAltitude. A pilot or failsafe return rejects
+hold, ordinary landing and traffic-avoidance diversions. Traffic avoidance cannot interrupt a landing.
 
 ### 4.3 Heartbeat (`type: "heartbeat"`, `body: {}`)
 

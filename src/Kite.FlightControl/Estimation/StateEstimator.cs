@@ -120,6 +120,9 @@ public sealed class StateEstimator
         _kz.X[3] -= _kz.X[0];
         _kz.X[0] = 0;
         _kz.X[1] = 0;
+        // The pad defines the height datum. Condition the covariance as well as the mean,
+        // otherwise correlated GNSS height errors move this datum immediately after launch.
+        _kz.Update(0, 1.0, 0, 0.05 * 0.05, double.PositiveInfinity);
         _vPrevValid = false;
     }
 

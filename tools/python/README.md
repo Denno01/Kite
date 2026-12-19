@@ -1,20 +1,18 @@
 # Python example client
 
-`kite_client.py` shows the AI side of the protocol with the Python standard library only. It sends heartbeats,
-takes off, starts a shot and streams an orbit objective at 10 Hz, then prints telemetry, verdicts and events.
+Start the local simulator and the tracker in separate terminals.
 
 ```powershell
-# terminal 1: sandbox with the UDP bridge; the pilot is armed automatically with the RC switch in SHOT
-dotnet run --project src/Kite.Sandbox -- --external-ai --auto-arm shot
-
-# terminal 2
-python tools/python/kite_client.py --takeoff --orbit-centre 60 40 --radius 20 --height 15
+dotnet run --project src/Kite.Sandbox -- --external-ai
+python tools/python/kite_client.py --orbit-centre 60 40 --radius 20 --height 15
 ```
 
-Without `--auto-arm`, arm in the sandbox yourself: press Enter (arm switch), then 3 (RC switch to SHOT).
+In the sandbox press **T** and wait for Hold. Press **3** to enable AI authority, then **F5**
+to start accepting external objectives. The client sends AI heartbeats at 5 Hz and orbit objectives at 10 Hz.
 
-With authentication, start the sandbox with `--key <hex>` and pass the same `--key <hex>` to the client.
-
-To plug in a real tracker, replace `orbit_objective(...)` with objectives built from your detections, for example
-the Follow geometry in `src/Kite.Shots/ShotExecutor.cs`. Always fill `subjectPosition`, and `bystanders` when you
-detect uninvolved people. See [docs/PROTOCOL.md](../../docs/PROTOCOL.md).
+For a remote simulator, bind the sandbox with `--bind ADDRESS --key HEX` and set
+`--drone ADDRESS --key HEX` on the client. Keys must be at least 16 random bytes encoded as hex.
+By default only the local sandbox controls can issue operator commands.
+For an operator-controlled test client, pass a separate `--operator-key HEX` to both ends as well as
+`--key HEX`. This enables the client's optional `--takeoff` command and automatic shot start.
+Keep the operator key separate from untrusted AI processes. See [the protocol](../../docs/PROTOCOL.md).

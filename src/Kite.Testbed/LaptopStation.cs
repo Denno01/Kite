@@ -1,3 +1,5 @@
+using Kite.Core.Camera;
+using Kite.Core.Hal;
 using Kite.Core.Math;
 using Kite.Core.Messages;
 using Kite.Shots;
@@ -19,6 +21,14 @@ public sealed class LaptopStation
     private uint _operatorSeq;
     private uint _aiSeq;
     private double _nextHeartbeat;
+    private CommandMessage? _pendingEnd;
+    private double _nextEndRetry;
+    private CameraMessage? _pendingCamera;
+    private double _nextCameraRetry;
+    private int _cameraRetries;
+
+    public bool EndActionPending => _pendingEnd is not null;
+    public string? EndActionError { get; private set; }
 
     internal LaptopStation(SimulationHost host, SimulatedTracker tracker)
     {
@@ -132,11 +142,12 @@ public sealed class LaptopStation
     private double _resumeDeadline;
 
     /// <summary>Human-readable state of the laptop side (for the HUD).</summary>
-    public string ShotStatus => Shot is null ? "no shot"
+    public string ShotStatus => EndActionError ?? (_pendingEnd is { } pending ? $"confirming {pending.Command.Type}"
+        : Shot is null ? "no shot"
         : StartPending ? (LastTelemetry?.Mode == FlightMode.Hold ? "starting the shot..." : $"waiting: the drone must be holding in flight (now {LastTelemetry?.Mode})")
         : ResumePending ? "resuming..."
         : Shot.UntilStatus is string u ? $"{Shot.Status} · {u}"
-        : Shot.Status;
+        : Shot.Status);
 
     /// <summary>Subject the tracker is following (the plan's subject, or the current route target).</summary>
     public string? TrackedSubjectId { get; private set; }
@@ -168,7 +179,60 @@ public sealed class LaptopStation
 
     /// <summary>Operator (dashboard button) or AI command.</summary>
     public void SendCommand(CommandType type, double param = 0, MessageSource source = MessageSource.Operator)
-        => _host.Uplink.Send(new CommandMessage(Header(source, 1.0), new VehicleCommand(type, param)), _host.Time);
+    {
+        if (source == MessageSource.Operator && EndActionPending) CancelEnd("superseded by operator");
+        _host.Uplink.Send(new CommandMessage(Header(source, 1.0), new VehicleCommand(type, param)), _host.Time);
+    }
+
+    private void CancelEnd(string reason)
+    {
+        EndActionError = $"{_pendingEnd?.Command.Type} unconfirmed: {reason}";
+        _events.Add(new FlightEvent(_host.Time, EventSeverity.Warning, "mission", EndActionError));
+        _pendingEnd = null;
+    }
+
+    private void CheckDelivery(double time)
+    {
+        if (_pendingEnd is { } end)
+        {
+            var pilot = _host.Pilot;
+            var t = LastTelemetry;
+            bool confirmed = t is not null && t.Time >= end.Header.SentTime && end.Command.Type switch
+            {
+                CommandType.ReturnHome => t.Mode is FlightMode.ReturnHome or FlightMode.Land,
+                CommandType.Land => t.Mode == FlightMode.Land,
+                _ => t.Mode == FlightMode.Hold,
+            };
+            if (confirmed) _pendingEnd = null;
+            else if (pilot.ModeSwitch != RcModeSwitch.Shot || pilot.ReturnSwitch || pilot.KillSwitch
+                || pilot.Frame(time).MaxStickDeflection > _host.FlightControlConfig.Limits.StickOverrideThreshold
+                || t is null || !t.Armed || !t.RcLinkOk || t.Mode is not (FlightMode.Hold or FlightMode.Shot)
+                || (t.Failsafes & ~FailsafeFlags.ObjectiveTimeout) != 0)
+                CancelEnd("pilot or failsafe took control");
+            else if (time - end.Header.SentTime >= end.Header.TimeToLive) CancelEnd("no acknowledgement");
+            else if (time >= _nextEndRetry)
+            {
+                // Keep the original sequence so a lost acknowledgement cannot repeat a manoeuvre.
+                _host.Uplink.Send(end, time);
+                _nextEndRetry = time + 0.25;
+            }
+        }
+
+        if (_pendingCamera is { } camera && time >= _nextCameraRetry)
+        {
+            if (_cameraRetries == 0)
+            {
+                _events.Add(new FlightEvent(time, EventSeverity.Warning, "camera", "camera settings unconfirmed"));
+                _pendingCamera = null;
+            }
+            else if (camera.Header.Source == MessageSource.Operator || LastTelemetry?.Mode == FlightMode.Shot)
+            {
+                _cameraRetries--;
+                // Zoom and focus may have advanced since the original packet. Retry only the setup.
+                QueueCamera(camera.Settings, camera.Header.Source);
+            }
+        }
+    }
 
     /// <summary>Sends one objective now.</summary>
     public void SendObjective(MotionObjective objective, MessageSource source = MessageSource.Ai, double? ttl = null)
@@ -181,7 +245,21 @@ public sealed class LaptopStation
     public void SendCamera(Kite.Core.Camera.CameraSettings settings, MessageSource source = MessageSource.Ai)
     {
         LastCameraSent = settings;
-        _host.Uplink.Send(new CameraMessage(Header(source, 1.0), settings), _host.Time);
+        if (settings.Record is not null || settings.Resolution is not null || settings.FrameRate is not null
+            || settings.Profile is not null || settings.Nd is not null || settings.Exposure is not null)
+        {
+            _cameraRetries = 3;
+            QueueCamera(settings, source);
+        }
+        else _host.Uplink.Send(new CameraMessage(Header(source, 1.0), settings), _host.Time);
+    }
+
+    private void QueueCamera(CameraSettings settings, MessageSource source)
+    {
+        var message = new CameraMessage(Header(source, 1.0), settings);
+        _host.Uplink.Send(message, _host.Time);
+        _pendingCamera = message with { Settings = settings with { FocalLengthMm = null, ZoomTimeS = null, FocusDistanceM = null } };
+        _nextCameraRetry = _host.Time + 0.35;
     }
 
     /// <summary>Sends an arbitrary pre-built message (used by robustness tests to send stale, replayed or malformed traffic).</summary>
@@ -190,6 +268,9 @@ public sealed class LaptopStation
     /// <summary>Loads a shot plan into the executor and asks the drone to enter Shot mode.</summary>
     public void StartShot(ShotPlan plan, bool sendStartCommand = true)
     {
+        _pendingEnd = null;
+        EndActionError = null;
+        _pendingCamera = null;
         ActivePlan = plan;
         // a new plan: its director has the zoom again
         if (OperatorHoldsZoom || _opZoomDir != 0) ReleaseZoom();
@@ -224,6 +305,8 @@ public sealed class LaptopStation
     /// <summary>Stops the executor and asks the drone to leave Shot mode.</summary>
     public void StopShot(bool sendStopCommand = true)
     {
+        _pendingEnd = null;
+        _pendingCamera = null;
         // stop recording (as the operator: the AI loses its authority as soon as the shot ends)
         if (CameraOp is not null && LastTelemetry?.Camera?.Recording == true)
             SendCamera(new Kite.Core.Camera.CameraSettings { Record = false }, MessageSource.Operator);
@@ -247,6 +330,13 @@ public sealed class LaptopStation
             {
                 case Telemetry t: LastTelemetry = t; break;
                 case ObjectiveVerdict v:
+                    if (_pendingEnd is { } end && v.Source == end.Header.Source && v.Sequence == end.Header.Sequence)
+                    {
+                        if (v.Kind != VerdictKind.Rejected) _pendingEnd = null;
+                        else if (v.Reject != RejectReason.OutOfSequence) CancelEnd(v.Detail ?? v.Reject.ToString());
+                    }
+                    if (_pendingCamera is { } camera && v.Source == camera.Header.Source && v.Sequence == camera.Header.Sequence
+                        && v.Kind != VerdictKind.Rejected) _pendingCamera = null;
                     LastVerdict = v;
                     _verdicts.Add(v);
                     if (_verdicts.Count > 5000) _verdicts.RemoveRange(0, 1000);
@@ -262,6 +352,7 @@ public sealed class LaptopStation
         TickOperatorZoom(time);
 
         if (ExternalAi) return;
+        CheckDelivery(time);
 
         if (HeartbeatEnabled && time >= _nextHeartbeat)
         {
@@ -349,9 +440,16 @@ public sealed class LaptopStation
         if (Shot.IsFinished)
         {
             var end = ActivePlan?.EndAction ?? PlanEndAction.Hold;
-            StopShot();
-            if (end == PlanEndAction.ReturnHome) SendCommand(CommandType.ReturnHome);
-            else if (end == PlanEndAction.Land) SendCommand(CommandType.Land);
+            StopShot(sendStopCommand: false);
+            var action = end switch
+            {
+                PlanEndAction.ReturnHome => CommandType.ReturnHome,
+                PlanEndAction.Land => CommandType.Land,
+                _ => CommandType.StopShot,
+            };
+            _pendingEnd = new CommandMessage(Header(MessageSource.Operator, 1.0), new VehicleCommand(action));
+            _nextEndRetry = time;
+            CheckDelivery(time);
         }
     }
 }

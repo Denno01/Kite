@@ -18,6 +18,7 @@ public static class MonteCarlo
         double inertiaScale = U(0.8, 1.2);
         sim = sim with
         {
+            Seed = seed,
             Airframe = af with
             {
                 MassKg = af.MassKg * massScale,

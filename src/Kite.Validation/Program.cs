@@ -46,6 +46,12 @@ foreach (var s in scenarios)
     if (s.MonteCarlo) for (int k = 0; k < monteCarlo; k++) jobs.Add((s, 1000 + k, true));
 }
 
+if (jobs.Count == 0 || seeds < 0 || monteCarlo < 0)
+{
+    Console.Error.WriteLine("Select at least one scenario and run with non-negative seed counts.");
+    return 2;
+}
+
 Console.WriteLine($"Kite validation: {jobs.Count} runs ({scenarios.Count} scenarios, {seeds} nominal seed(s), {monteCarlo} Monte Carlo runs per eligible scenario)");
 var sw = Stopwatch.StartNew();
 var results = new ScenarioResult[jobs.Count];

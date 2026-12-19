@@ -296,6 +296,8 @@ public sealed class IntentCompiler(MapKnowledge map, OperationalLimits limits, S
             if (i != lastStep && env is not null && (at - cur.Horizontal).Length > 5)
             {
                 var path = Kite.FlightControl.Supervisor.PathPlanner.Plan(cur.Horizontal, at, System.Math.Max(h, -cur.Z), env);
+                if (path.Count == 0)
+                    problems.Add(new(i, "no safe route to the next step within the operating area, pilot range and no-fly zones"));
                 if (path.Count > 1)
                 {
                     foreach (var p in path.Take(path.Count - 1))

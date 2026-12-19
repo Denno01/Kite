@@ -3,16 +3,16 @@
 Kite AI-side example client (Python 3, standard library only).
 
 It plays the role of the AI service on the field laptop:
-  * sends a heartbeat at 5 Hz (as "operator"),
-  * asks the drone to take off and to enter Shot mode (operator commands),
+  * sends a heartbeat at 5 Hz (as "ai"),
+  * optionally requests takeoff and Shot mode with separate operator credentials,
   * streams an ORBIT objective around a point at 10 Hz (as "ai"),
   * prints telemetry, verdicts and events coming back from the drone.
 
 Run the 3D sandbox with the external-AI bridge first:
     dotnet run --project src/Kite.Sandbox -- --external-ai
-then, in the sandbox, ARM with the RC arm switch (Enter) and put the RC mode switch in SHOT (key 3).
+then take off in the sandbox (T), select SHOT (3) and request external objectives (F5).
 Finally:
-    python tools/python/kite_client.py --takeoff --orbit-centre 60 40 --radius 20 --height 15
+    python tools/python/kite_client.py --orbit-centre 60 40 --radius 20 --height 15
 
 Protocol: docs/PROTOCOL.md. Frames: NED metres relative to home (x north, y east, z DOWN), radians.
 """
@@ -27,12 +27,17 @@ import time
 
 
 class KiteLink:
-    def __init__(self, drone_host="127.0.0.1", drone_port=14550, local_port=14551, key_hex=None):
-        self.addr = (drone_host, drone_port)
+    def __init__(self, drone_host="127.0.0.1", drone_port=14550, local_port=14551, key_hex=None, operator_key_hex=None):
+        self.addr = (socket.gethostbyname(drone_host), drone_port)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("0.0.0.0", local_port))
+        self.sock.bind(("127.0.0.1" if self.addr[0].startswith("127.") else "0.0.0.0", local_port))
         self.sock.setblocking(False)
         self.key = bytes.fromhex(key_hex) if key_hex else None
+        self.operator_key = bytes.fromhex(operator_key_hex) if operator_key_hex else None
+        if self.operator_key and (not self.key or self.operator_key == self.key):
+            raise ValueError("use distinct AI and operator keys")
+        if not self.key and not self.addr[0].startswith("127."):
+            raise ValueError("remote simulation requires --key")
         self.seq = {"operator": 0, "ai": 0}
         self.t0 = time.monotonic()
 
@@ -41,13 +46,16 @@ class KiteLink:
         envelope = {"v": 1, "type": msg_type, "src": src, "seq": self.seq[src],
                     "t": round(time.monotonic() - self.t0, 4), "ttl": ttl, "body": body}
         data = json.dumps(envelope, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        if self.key:
-            mac = hmac.new(self.key, data, hashlib.sha256).digest()
+        key = self.operator_key if src == "operator" else self.key
+        if src == "operator" and not key:
+            raise ValueError("operator commands require --operator-key")
+        if key:
+            mac = hmac.new(key, data, hashlib.sha256).digest()
             data = data + b"\n" + base64.b64encode(mac)
         self.sock.sendto(data, self.addr)
 
     def heartbeat(self):
-        self._send("heartbeat", "operator", {}, 1.0)
+        self._send("heartbeat", "ai", {}, 1.0)
 
     def command(self, command_type, param=0.0, src="operator"):
         self._send("command", src, {"type": command_type, "param": param}, 1.0)
@@ -60,7 +68,9 @@ class KiteLink:
         out = []
         while True:
             try:
-                data, _ = self.sock.recvfrom(65535)
+                data, peer = self.sock.recvfrom(65535)
+                if peer != self.addr:
+                    continue
             except BlockingIOError:
                 return out
             except ConnectionResetError:
@@ -68,11 +78,16 @@ class KiteLink:
             if self.key:
                 payload, _, mac_b64 = data.rpartition(b"\n")
                 expected = hmac.new(self.key, payload, hashlib.sha256).digest()
-                if not hmac.compare_digest(expected, base64.b64decode(mac_b64)):
+                if not hmac.compare_digest(base64.b64encode(expected), mac_b64):
                     print("!! dropped datagram with a bad MAC")
                     continue
                 data = payload
-            out.append(json.loads(data))
+            try:
+                message = json.loads(data)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(message, dict) and isinstance(message.get("body"), dict):
+                out.append(message)
 
 
 def orbit_objective(centre_n, centre_e, radius, height, angle, angular_speed):
@@ -98,6 +113,7 @@ def main():
     ap.add_argument("--port", type=int, default=14550)
     ap.add_argument("--local-port", type=int, default=14551)
     ap.add_argument("--key", help="hex HMAC key (must match the drone)")
+    ap.add_argument("--operator-key", help="separate hex key for an authorized operator")
     ap.add_argument("--takeoff", action="store_true", help="send a Takeoff command first (vehicle must be armed by the pilot)")
     ap.add_argument("--orbit-centre", nargs=2, type=float, default=[60.0, 40.0], metavar=("N", "E"))
     ap.add_argument("--radius", type=float, default=20.0)
@@ -106,7 +122,9 @@ def main():
     ap.add_argument("--duration", type=float, default=120.0)
     args = ap.parse_args()
 
-    link = KiteLink(args.drone, args.port, args.local_port, args.key)
+    if args.takeoff and not args.operator_key:
+        ap.error("--takeoff requires --key and --operator-key")
+    link = KiteLink(args.drone, args.port, args.local_port, args.key, args.operator_key)
     w = math.radians(args.deg_per_s)
     angle = 0.0
     started_shot = False
@@ -123,7 +141,7 @@ def main():
             if now - last_hb >= 0.2:
                 link.heartbeat()
                 last_hb = now
-            if mode.lower() == "hold" and not started_shot:
+            if link.operator_key and mode.lower() == "hold" and not started_shot:
                 link.command("StartShot")
                 started_shot = True
             if mode.lower() == "shot" and now - last_obj >= 0.1:
@@ -145,7 +163,7 @@ def main():
     except KeyboardInterrupt:
         pass
     print("\nStopping shot.")
-    link.command("StopShot")
+    link.command("StopShot", src="ai")
 
 
 if __name__ == "__main__":

@@ -187,8 +187,9 @@ public sealed class SimulationHost
                 }
                 case CommandMessage c:
                 {
+                    var previousMode = Fbw.Mode;
                     var v = Fbw.OnCommand(c, now);
-                    Safety.OnVerdict(v, Fbw.Mode, isObjective: false);
+                    Safety.OnVerdict(v, previousMode, isObjective: false);
                     Recorder.Add(v);
                     Downlink.Send(v, now);
                     break;

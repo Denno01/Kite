@@ -24,8 +24,11 @@ dotnet run --project src/Kite.Sandbox -- --scenario S36
 dotnet test
 ```
 
-The exit code is 0 only if every run passed, so the runner can gate a CI pipeline. The full suite (129 runs) takes
-about 5 s on the development PC.
+The runner returns 0 when all selected runs pass, 1 for a failed run and 2 for an empty selection or invalid counts.
+Use `--seeds 10 --monte-carlo 20` to exercise ten nominal seeds per scenario plus the randomised cases.
+Monte Carlo also varies the simulator sensor seed. Use `--filter S38 --seeds 50` and `--filter S39 --seeds 50`
+for beyond-envelope storm tests. Seed 14 can exceed the ground-speed limit during extreme gusts.
+Keep this violation visible when assessing the operating envelope.
 
 ## What every run checks
 
@@ -34,7 +37,8 @@ unexpected violation of these invariants.
 
 | Rule | Invariant |
 |---|---|
-| SAF-ALT | never above 120 m above ground |
+| SAF-ALT | never above the lower of the site and aircraft ceilings |
+| SAF-FLOOR | maintain the configured minimum altitude in Shot |
 | SAF-FENCE | never outside the keep-in area |
 | SAF-NFZ | never inside a no-fly zone |
 | SAF-VLOS | never beyond the configured distance from the pilot |

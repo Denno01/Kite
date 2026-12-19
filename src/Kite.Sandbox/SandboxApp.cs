@@ -17,6 +17,8 @@ public sealed record SandboxOptions
     public string? ScenarioId { get; init; }
     public bool ExternalAi { get; init; }
     public string? KeyHex { get; init; }
+    public string? OperatorKeyHex { get; init; }
+    public string? BindAddress { get; init; }
     public int Seed { get; init; } = 1;
     public string? ScreenshotPath { get; init; }
     public double ScreenshotAtS { get; init; } = 40;
@@ -173,12 +175,17 @@ internal sealed class SandboxApp : IDisposable
         Reset();
         _sessionStarted = skipBoot;
         _screen = _opt.Screen switch { "map" or "brief" => AppScreen.Map, "boot" => AppScreen.Boot, "flight" => AppScreen.Flight, _ => skipBoot ? AppScreen.Flight : AppScreen.Boot };
-        if (_opt.Mission is string mission) LoadMissionOption(mission);
+        if (_opt.Mission is string mission)
+        {
+            try { LoadMissionOption(mission); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            { Banner($"Cannot open {mission}: {e.Message}", 12); }
+        }
         if (_opt.Brief is string brief) { _screen = AppScreen.Map; Planner.Ask(brief); }
         if (_opt.Open is string open)
         {
             _screen = AppScreen.Map;
-            try { Planner.Open(ShotPlanJson.Deserialize(File.ReadAllText(open)), (_opt.SelectStep ?? 0) - 1); }
+            try { Planner.Open(ShotPlanJson.ReadFile(open), (_opt.SelectStep ?? 0) - 1); }
             catch (Exception e) { Banner($"cannot open {open}: {e.Message}", 12); }
         }
 
@@ -316,11 +323,10 @@ internal sealed class SandboxApp : IDisposable
     private void LoadMissionOption(string mission)
     {
         ShotPlan? plan = mission == "example" ? MissionPlanner.Example(_host.Scene.Id)
-            : File.Exists(mission) ? ShotPlanJson.Deserialize(File.ReadAllText(mission)) : null;
+            : File.Exists(mission) ? ShotPlanJson.ReadFile(mission) : null;
         if (plan is null) { Banner($"mission '{mission}' not found"); return; }
         Planner.Load(plan);
-        // a plan with more than one route (e.g. from kite-brief: a route, then a follow) is flown as written: the planner
-        // only edits single routes, and the brief pipeline has already checked it. A single route goes through the planner.
+        // LaunchMission also checks imported multi-step plans against the selected scene.
         bool singleRoute = plan.Segments.Length == 1 && plan.Segments[0].Preset == ShotPreset.Route;
         if (!singleRoute) { Banner($"Mission '{plan.Name}': {plan.Segments.Length} segments, flown as written"); LaunchMission(plan); }
         else if (Planner.CheckNow()) LaunchMission(Planner.ToPlan(flown: true));
@@ -341,7 +347,13 @@ internal sealed class SandboxApp : IDisposable
             Banner("The drone is returning or landing: wait until it is on the ground or take over first");
             return;
         }
-        _launchPlan = plan;
+        var check = MissionFlight.Preflight(_host, plan);
+        if (check.Issues.FirstOrDefault(i => i.Level == RouteIssueLevel.Error) is { } problem)
+        {
+            Banner($"Cannot launch: {problem.Message}", 12);
+            return;
+        }
+        _launchPlan = check.Plan;
         _launchTakeoffOnly = false;
         _launchTakeoffSent = false;
         // the crew fits the ND filter the plan asks for (only possible on the ground)
@@ -397,7 +409,7 @@ internal sealed class SandboxApp : IDisposable
         {
             if (!_launchTakeoffSent)
             {
-                double alt = plan is null ? TakeoffAltitudeM : System.Math.Clamp(plan.Segments.FirstOrDefault()?.Waypoints?.FirstOrDefault()?.HeightM ?? 20, 5, 40);
+                double alt = plan is null ? TakeoffAltitudeM : MissionFlight.TakeoffHeight(plan);
                 _host.Laptop.SendCommand(CommandType.Takeoff, alt);
                 _launchTakeoffSent = true;
             }
@@ -514,7 +526,9 @@ internal sealed class SandboxApp : IDisposable
         {
             try
             {
-                _bridge = new UdpBridge(_host, security: _opt.KeyHex is null ? null : LinkSecurity.FromHex(_opt.KeyHex));
+                _bridge = new UdpBridge(_host, security: _opt.KeyHex is null ? null : LinkSecurity.FromHex(_opt.KeyHex),
+                    operatorSecurity: _opt.OperatorKeyHex is null ? null : LinkSecurity.FromHex(_opt.OperatorKeyHex),
+                    bindAddress: _opt.BindAddress is null ? null : System.Net.IPAddress.Parse(_opt.BindAddress));
                 Banner($"External AI bridge listening on UDP {_bridge.DronePort}, replies to 14551");
             }
             catch (Exception ex) { Banner("UDP bridge failed: " + ex.Message); }
@@ -760,7 +774,7 @@ internal sealed class SandboxApp : IDisposable
     }
 
     internal void SetTakeoffAltitude(double m)
-        => TakeoffAltitudeM = System.Math.Clamp(System.Math.Round(m), 2, System.Math.Min(40, _host.FlightControlConfig.Limits.EffectiveCeilingAgl));
+        => TakeoffAltitudeM = System.Math.Clamp(System.Math.Round(m), 2, System.Math.Clamp(_host.Fbw.Envelope.Limits.EffectiveCeilingAgl, 2, 40));
 
     /// <summary>
     /// Operator dashboard: take off to <see cref="TakeoffAltitudeM"/>. On the ground and disarmed, the simulated pilot
@@ -807,7 +821,12 @@ internal sealed class SandboxApp : IDisposable
 
     private void StartPlan(ShotPlan plan)
     {
-        if (_bridge is not null) { Banner("External AI mode: shots come from the external process"); return; }
+        if (_bridge is not null)
+        {
+            _host.Laptop.SendCommand(CommandType.StartShot);
+            Banner("Requested SHOT for external objectives");
+            return;
+        }
         _host.Laptop.StartShot(plan);
         Banner($"Operator: start shot '{plan.Name}' (needs RC switch in SHOT and the drone holding in flight)");
     }
@@ -991,7 +1010,7 @@ internal sealed class SandboxApp : IDisposable
             var p0 = R.V(_host.World.Truth.Position) + new Vector3(0, 3, 0);
             Raylib.DrawLine3D(p0, p0 + R.V(wind) * 0.8f, Color.SkyBlue);
         }
-        WorldRenderer.Envelope(_host.FlightControlConfig.Site, _host.FlightControlConfig.Limits.MaxDistanceFromPilot, _host.FlightControlConfig.Limits.MaxAltitudeAgl);
+        WorldRenderer.Envelope(_host.FlightControlConfig.Site, _host.FlightControlConfig.Limits.MaxDistanceFromPilot, _host.Fbw.Envelope.Limits.MaxAltitudeAgl);
     }
 
     private void DrawFrame(int? width = null, int? height = null)
