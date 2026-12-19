@@ -107,12 +107,7 @@ internal sealed partial class SandboxApp : IDisposable
     /// <summary>The local model for the written brief (one connection for every environment).</summary>
     internal BriefModel BriefModel => _briefModel ??= new BriefModel();
     private bool _sessionStarted;
-    private ShotPlan? _launchPlan;
-    private bool _launchTakeoffSent;
-    private bool _launchTakeoffOnly;
-    private double _launchWaitSince = double.NaN;
-    private const double LaunchTimeoutS = 10;
-    private double _armOffUntil = double.NaN;
+    private MissionLaunch? _launch;
     private readonly Dictionary<string, Texture2D?> _aerial = new();
     /// <summary>Seconds each record target has been in frame while its leg was recording.</summary>
     internal Dictionary<string, double> RecordedS { get; } = new();
@@ -345,12 +340,13 @@ internal sealed partial class SandboxApp : IDisposable
 
     // ---- mission launch: the simulated pilot and operator do the steps a crew would do -----------------------------
 
-    internal bool LaunchPending => _launchPlan is not null || _launchTakeoffOnly;
-    internal string LaunchStatus { get; private set; } = "";
+    internal bool LaunchPending => _launch != null;
+    internal string LaunchStatus => _launch?.Status ?? "";
 
     /// <summary>Arms (pilot), takes off (operator), enables AI authority (pilot switch to SHOT) and starts the route.</summary>
     internal void LaunchMission(ShotPlan plan)
     {
+        if (LaunchPending) return;
         if (_bridge is not null) { Banner("External AI mode: missions come from the external process"); return; }
         if (_host.Fbw.Mode is FlightMode.ReturnHome or FlightMode.Land or FlightMode.EmergencyLand)
         {
@@ -363,88 +359,33 @@ internal sealed partial class SandboxApp : IDisposable
             Banner($"Cannot launch: {problem.Message}", 12);
             return;
         }
-        _launchPlan = check.Plan;
-        _launchTakeoffOnly = false;
-        _launchTakeoffSent = false;
+        _launch = new MissionLaunch(_host, check.Plan, MissionFlight.TakeoffHeight(check.Plan));
         // the crew fits the ND filter the plan asks for (only possible on the ground)
         if (plan.CameraSetup?.Settings?.Nd is double nd && _host.World.OnGround)
         {
             _host.Laptop.SendCamera(new Kite.Core.Camera.CameraSettings { Nd = nd }, MessageSource.Operator);
             Banner($"Crew: ND{nd:0} filter fitted. Mission: the pilot arms and switches to SHOT, the operator takes off and starts the route");
         }
-        _launchWaitSince = double.NaN;
         RecordedS.Clear();
-        LaunchStatus = "launching...";
         Banner("Mission: the pilot arms and switches to SHOT, the operator takes off and starts the route");
     }
 
     private void UpdateLaunch()
     {
-        if (_launchPlan is null && !_launchTakeoffOnly) return;
-        var plan = _launchPlan;
-        var fbw = _host.Fbw;
-        var pilot = _host.Pilot;
-        string what = plan is null ? "Take-off" : "Mission launch";
-        if (fbw.Mode is FlightMode.ReturnHome or FlightMode.Land or FlightMode.EmergencyLand or FlightMode.Terminated)
-        {
-            _launchPlan = null; _launchTakeoffOnly = false;
-            Banner($"{what} cancelled: the drone is in {fbw.Mode}");
-            return;
-        }
-        if (!fbw.Armed)
-        {
-            var notReady = fbw.PreArmChecks().FirstOrDefault();
-            if (notReady is not null)
-            {
-                if (double.IsNaN(_launchWaitSince)) _launchWaitSince = _host.Time;
-                LaunchStatus = $"waiting for pre-arm checks: {notReady}";
-                if (_host.Time - _launchWaitSince > LaunchTimeoutS)
-                {
-                    _launchPlan = null; _launchTakeoffOnly = false;
-                    Banner($"{what} stopped after {LaunchTimeoutS:F0} s: {notReady}. Fix it or arm by hand (Enter), then try again.", 12);
-                }
-                return;
-            }
-            _launchWaitSince = double.NaN;
-            LaunchStatus = "pilot arming...";
-            pilot.ModeSwitch = RcModeSwitch.Hold;
-            // the arm switch acts on its edge: if it is already on (auto-disarmed after a landing), cycle it
-            if (pilot.ArmSwitch && double.IsNaN(_armOffUntil)) { pilot.ArmSwitch = false; _armOffUntil = _host.Time + 0.2; }
-            else if (!double.IsNaN(_armOffUntil) && _host.Time >= _armOffUntil) { pilot.ArmSwitch = true; _armOffUntil = double.NaN; }
-            else if (double.IsNaN(_armOffUntil)) pilot.ArmSwitch = true;
-            return;
-        }
-        _armOffUntil = double.NaN;
-        if (fbw.Mode == FlightMode.Idle)
-        {
-            if (!_launchTakeoffSent)
-            {
-                double alt = plan is null ? TakeoffAltitudeM : MissionFlight.TakeoffHeight(plan);
-                _host.Laptop.SendCommand(CommandType.Takeoff, alt);
-                _launchTakeoffSent = true;
-            }
-            LaunchStatus = "taking off...";
-            return;
-        }
-        if (fbw.Mode is FlightMode.Manual or FlightMode.ManualAltitude) { pilot.ModeSwitch = RcModeSwitch.Hold; LaunchStatus = "pilot hands over (HOLD)..."; return; }
-        if (fbw.Mode == FlightMode.Takeoff) { LaunchStatus = "climbing..."; return; }
-        if (plan is null)
-        {
-            _launchTakeoffOnly = false;
-            Banner($"Take-off complete: holding at {_host.World.Truth.AltitudeAgl:F0} m");
-            return;
-        }
-        pilot.ModeSwitch = RcModeSwitch.Shot;
-        // start only once the drone has actually received the SHOT switch position over the RC link
-        if (_host.LastRcFrameSeen.ModeSwitch != RcModeSwitch.Shot) { LaunchStatus = "pilot enables AI authority (SHOT)..."; return; }
-        _host.Laptop.StartShot(plan);
-        _launchPlan = null;
-        Banner($"Mission started: {plan.Segments.Sum(sg => sg.Waypoints?.Length ?? 0)} waypoints, then {plan.EndAction}");
+        if (_launch?.Update() is not string message) return;
+        CancelLaunch();
+        Banner(message);
+    }
+
+    private void CancelLaunch()
+    {
+        _launch?.Cancel();
+        _launch = null;
     }
 
     internal void StopMission()
     {
-        _launchPlan = null; _launchTakeoffOnly = false;
+        CancelLaunch();
         _host.Laptop.StopShot();
         Banner("Operator: mission stopped, holding");
     }
@@ -454,7 +395,7 @@ internal sealed partial class SandboxApp : IDisposable
     /// <summary>Operator emergency kill (dashboard button held 1 s): motors off, the drone falls.</summary>
     internal void Kill()
     {
-        _launchPlan = null; _launchTakeoffOnly = false;
+        CancelLaunch();
         _host.Laptop.Kill();
         Banner("Operator: EMERGENCY KILL - motors stopped");
     }
@@ -517,7 +458,7 @@ internal sealed partial class SandboxApp : IDisposable
         _logSeen = 0;
         _scenarioChecks = null;
         _trackedId = null;
-        _launchPlan = null;
+        _launch = null;
         RecordedS.Clear();
         _lastRecTime = double.NaN;
         if (_opt.ScenarioId is string id && ScenarioLibrary.Find(id) is Scenario sc)
@@ -673,10 +614,13 @@ internal sealed partial class SandboxApp : IDisposable
 
         // manual override: any pilot input cancels the automatic launch sequence (the pilot always wins)
         if (LaunchPending && !ctrl && (P(KeyboardKey.One) || P(KeyboardKey.Two) || P(KeyboardKey.Three) || P(KeyboardKey.Enter) || P(KeyboardKey.R)
+            || P(KeyboardKey.H) || P(KeyboardKey.Space) || P(KeyboardKey.F10) || (shift && P(KeyboardKey.K))
             || Raylib.IsKeyDown(KeyboardKey.W) || Raylib.IsKeyDown(KeyboardKey.S) || Raylib.IsKeyDown(KeyboardKey.A) || Raylib.IsKeyDown(KeyboardKey.D)
             || Raylib.IsKeyDown(KeyboardKey.Up) || Raylib.IsKeyDown(KeyboardKey.Down) || Raylib.IsKeyDown(KeyboardKey.Left) || Raylib.IsKeyDown(KeyboardKey.Right)))
         {
-            _launchPlan = null; _launchTakeoffOnly = false;
+            // Enter below toggles the existing switch position itself.
+            if (P(KeyboardKey.Enter)) _launch = null;
+            else CancelLaunch();
             Banner("Pilot input: automatic launch cancelled, you have control");
         }
 
@@ -802,6 +746,7 @@ internal sealed partial class SandboxApp : IDisposable
     /// </summary>
     internal void Takeoff()
     {
+        if (LaunchPending) return;
         var fbw = _host.Fbw;
         if (fbw.Mode != FlightMode.Idle || !_host.World.OnGround) { Banner($"Already flying ({fbw.Mode})"); return; }
         if (fbw.Armed)
@@ -810,17 +755,14 @@ internal sealed partial class SandboxApp : IDisposable
             Banner($"Operator: take off to {TakeoffAltitudeM:F0} m");
             return;
         }
-        _launchPlan = null;
-        _launchTakeoffOnly = true;
-        _launchTakeoffSent = false;
-        _launchWaitSince = double.NaN;
-        LaunchStatus = "take-off...";
+        _launch = new MissionLaunch(_host, null, TakeoffAltitudeM);
         Banner($"Take-off to {TakeoffAltitudeM:F0} m: the pilot arms, the operator takes off (any pilot input cancels)");
     }
 
     /// <summary>Operator dashboard: land; while an ordinary landing is in progress, abort it (hold, at least 3 m up).</summary>
     internal void LandOrAbort()
     {
+        CancelLaunch();
         if (_host.Fbw.Mode == FlightMode.Land && !_host.World.OnGround)
         {
             _host.Laptop.SendCommand(CommandType.AbortLanding);
@@ -834,6 +776,7 @@ internal sealed partial class SandboxApp : IDisposable
     /// <summary>Operator dashboard: forced landing in place, whatever the wind. Only the pilot can take over afterwards.</summary>
     private void ForceLand()
     {
+        CancelLaunch();
         _host.Laptop.SendCommand(CommandType.ForceLand);
         Banner("Operator: FORCED LANDING - descending in place, drifting with the wind if needed (pilot sticks take over)");
     }
