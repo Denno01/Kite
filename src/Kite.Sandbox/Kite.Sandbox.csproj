@@ -5,6 +5,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Kite.Testbed.Tests" />
     <Content Include="..\..\assets\vision\sandbox.onnx" Link="assets\vision\sandbox.onnx" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Raylib-cs" Version="8.1.0" />
   </ItemGroup>

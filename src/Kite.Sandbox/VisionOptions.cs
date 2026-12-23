@@ -42,9 +42,16 @@ public sealed class VisionOptions
     public string? Scenario { get; private set; }
     public int Seed { get; private set; }
     public double Start { get; private set; }
+    public string? RunProfile { get; private set; }
+    private readonly HashSet<string> _qualifiedSubjects = new();
+    private double _qualifiedUntil;
+    public bool QualifiedAt(string id, double time) =>
+        Mode == VisionMode.Control && time >= Start && time < _qualifiedUntil && _qualifiedSubjects.Contains(id);
 
     public void Validate(SandboxOptions sandbox)
     {
+        _qualifiedSubjects.Clear();
+        _qualifiedUntil = 0;
         Scenario = sandbox.ScenarioId;
         Seed = sandbox.Seed;
         Start = sandbox.ScreenshotAtS;
@@ -55,7 +62,9 @@ public sealed class VisionOptions
         if (Scenario != null && (Mode != VisionMode.Simulated || Dataset != null) &&
             Kite.Testbed.Scenarios.ScenarioLibrary.Find(Scenario) == null)
             throw new ArgumentException($"Unknown scenario: {Scenario}");
-        if (Events.PersistS < 0 || Events.LostS <= 0 || Events.MinConfidence is < 0 or > 1 || Events.MaxSigmaM <= 0 ||
+        double[] thresholds = [Events.PersistS, Events.LostS, Events.MinConfidence, Events.MaxSigmaM,
+            Events.StopMps, Events.TurnDegrees, Events.FramingTolerance];
+        if (!thresholds.All(double.IsFinite) || Events.PersistS < 0 || Events.LostS <= 0 || Events.MinConfidence is < 0 or > 1 || Events.MaxSigmaM <= 0 ||
             Events.StopMps < 0 || Events.TurnDegrees is <= 0 or > 180 || Events.FramingTolerance <= 0)
             throw new ArgumentException("Invalid event thresholds.");
         if (!Enum.IsDefined(Mode)) throw new ArgumentException("Unknown vision mode.");
@@ -73,6 +82,21 @@ public sealed class VisionOptions
             throw new ArgumentException("Offline export requires simulated mode and --vision-seconds.");
         if (RandomViews && Dataset == null) throw new ArgumentException("--vision-random-views needs --vision-dataset.");
         if (Duration > 0 && Mode == VisionMode.Simulated && Dataset == null) throw new ArgumentException("Use --vision shadow with --vision-seconds.");
+        if (Mode != VisionMode.Simulated && Video == null)
+        {
+            // Include custom mission contents, not just a filename that can be reused.
+            string? mission = sandbox.Mission;
+            if (mission != null && mission != "example" && File.Exists(mission))
+            {
+                using var file = File.OpenRead(mission);
+                mission = Convert.ToHexString(SHA256.HashData(file));
+            }
+            RunProfile = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                sandbox.Env, sandbox.WindMps, sandbox.AutoArmMode, sandbox.ExternalAi, mission,
+                sandbox.Brief, sandbox.Open
+            })));
+        }
         if (Mode == VisionMode.Control)
         {
             if (sandbox.ExternalAi || Video != null || Oracle || ValidatedShadow == null)
@@ -96,11 +120,21 @@ public sealed class VisionOptions
         using var report = JsonDocument.Parse(File.ReadAllText(ValidatedShadow!));
         var options = report.RootElement.GetProperty("options");
         var metrics = report.RootElement.GetProperty("metrics");
-        // Automatic selection must not move control to a device that the report did not measure.
+        if (!metrics.TryGetProperty("targets", out var targets))
+            throw new ArgumentException("Repeat Shadow with target scoring before using camera control.");
+        double window = options.GetProperty("Duration").GetDouble();
+        int frames = metrics.GetProperty("frames").GetInt32();
+        int dropped = metrics.GetProperty("dropped").GetInt32();
+        // Pin control to the measured device. Interactive use stays inside the measured window.
         Adapter ??= options.GetProperty("Adapter").GetInt32();
         if (options.GetProperty("Mode").GetInt32() != (int)VisionMode.Shadow ||
             options.GetProperty("ModelHash").GetString() != ModelHash ||
             options.GetProperty("Scenario").GetString() != Scenario ||
+            options.GetProperty("Seed").GetInt32() != Seed || options.GetProperty("Start").GetDouble() != Start ||
+            options.GetProperty("Stress").GetBoolean() != Stress || options.GetProperty("RunProfile").GetString() != RunProfile ||
+            window is not (> 0 and <= 86400) || (Duration > 0 && window != Duration) ||
+            frames < .9 * Fps * window || dropped < 0 || frames < .9 * (frames + (double)dropped) ||
+            metrics.GetProperty("fps").GetDouble() < .9 * Fps ||
             options.GetProperty("Adapter").GetInt32() != Adapter ||
             options.GetProperty("Width").GetInt32() != Width || options.GetProperty("Height").GetInt32() != Height ||
             options.GetProperty("Threshold").GetDouble() != Threshold || options.GetProperty("Fps").GetDouble() != Fps ||
@@ -111,6 +145,20 @@ public sealed class VisionOptions
             metrics.GetProperty("endToEndMs").GetProperty("P95").GetDouble() > 100 ||
             !metrics.GetProperty("events").EnumerateArray().Any(e => e.GetProperty("Name").GetString() == "SubjectAcquired"))
             throw new ArgumentException("Shadow report does not qualify for this scenario and configuration.");
+
+        foreach (var target in targets.EnumerateArray())
+        {
+            var id = target.GetProperty("id").GetString();
+            int correct = target.GetProperty("Correct").GetInt32();
+            int visible = target.GetProperty("Visible").GetInt32();
+            if (string.IsNullOrWhiteSpace(id) || !target.GetProperty("Acquired").GetBoolean() ||
+                target.GetProperty("Wrong").GetInt32() != 0 || correct < 60 || correct < .9 * visible ||
+                correct > visible || visible > frames)
+                throw new ArgumentException($"Shadow did not reliably identify the requested subject '{id}'.");
+            _qualifiedSubjects.Add(id);
+        }
+        if (_qualifiedSubjects.Count == 0) throw new ArgumentException("Shadow did not measure a designated subject.");
+        _qualifiedUntil = Start + window;
     }
 
     internal void WriteReport(VisionMetrics metrics, int dropped, GpuMonitor gpu, int cameraUpdates = 0)

@@ -213,7 +213,6 @@ public sealed class SubjectPerception
         {
             if (!tr.Confirmed || tr.Class != ObjectClass.Person || tr.Id == _locked || _subjectTracks.Contains(tr.Id)) continue;
             if (time - tr.LastSeen > BystanderMemoryS) continue;
-            if (_looks.Values.Any(l => Appearance.Similarity(l, tr.Look) >= ReidSimilarity)) continue;   // a subject seen before
             var p = tr.PositionAt(System.Math.Min(time, tr.LastSeen + 2));
             if (drone is Vec3 d)
             {

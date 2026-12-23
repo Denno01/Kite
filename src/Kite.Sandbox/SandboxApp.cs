@@ -8,6 +8,7 @@ using Kite.Shots;
 using Kite.Simulation;
 using Kite.Testbed;
 using Kite.Testbed.Scenarios;
+using Kite.Testbed.Recording;
 using Raylib_cs;
 
 namespace Kite.Sandbox;
@@ -18,6 +19,8 @@ public sealed record SandboxOptions
     public string? ScenarioId { get; init; }
     public bool ExternalAi { get; init; }
     public string? KeyHex { get; init; }
+    public string? OperatorKeyHex { get; init; }
+    public string? BindAddress { get; init; }
     public int Seed { get; init; } = 1;
     public string? ScreenshotPath { get; init; }
     public double ScreenshotAtS { get; init; } = 40;
@@ -60,6 +63,19 @@ internal sealed partial class SandboxApp : IDisposable
 {
     private readonly SandboxOptions _opt;
     private SimulationHost _host = null!;
+    private FlightArchive? _archive;
+    private bool _inspector;
+    private int _decisionFilter;
+    private int _sourceFilter;
+
+    private void CloseArchive()
+    {
+        if (_archive is null) return;
+        _archive.Dispose();
+        if (_archive.Error is string error) Console.Error.WriteLine("Flight archive: " + error);
+        else Console.WriteLine($"Flight archive: {_archive.DirectoryPath}; dropped {_archive.Dropped}");
+        _archive = null;
+    }
     private ScenarioExecutor? _scenario;
     private UdpBridge? _bridge;
     private bool _paused;
@@ -105,12 +121,7 @@ internal sealed partial class SandboxApp : IDisposable
     /// <summary>The local model for the written brief (one connection for every environment).</summary>
     internal BriefModel BriefModel => _briefModel ??= new BriefModel();
     private bool _sessionStarted;
-    private ShotPlan? _launchPlan;
-    private bool _launchTakeoffSent;
-    private bool _launchTakeoffOnly;
-    private double _launchWaitSince = double.NaN;
-    private const double LaunchTimeoutS = 10;
-    private double _armOffUntil = double.NaN;
+    private MissionLaunch? _launch;
     private readonly Dictionary<string, Texture2D?> _aerial = new();
     /// <summary>Seconds each record target has been in frame while its leg was recording.</summary>
     internal Dictionary<string, double> RecordedS { get; } = new();
@@ -175,12 +186,17 @@ internal sealed partial class SandboxApp : IDisposable
         Reset();
         _sessionStarted = skipBoot;
         _screen = _opt.Screen switch { "map" or "brief" => AppScreen.Map, "boot" => AppScreen.Boot, "flight" => AppScreen.Flight, _ => skipBoot ? AppScreen.Flight : AppScreen.Boot };
-        if (_opt.Mission is string mission) LoadMissionOption(mission);
+        if (_opt.Mission is string mission)
+        {
+            try { LoadMissionOption(mission); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            { Banner($"Cannot open {mission}: {e.Message}", 12); }
+        }
         if (_opt.Brief is string brief) { _screen = AppScreen.Map; Planner.Ask(brief); }
         if (_opt.Open is string open)
         {
             _screen = AppScreen.Map;
-            try { Planner.Open(ShotPlanJson.Deserialize(File.ReadAllText(open)), (_opt.SelectStep ?? 0) - 1); }
+            try { Planner.Open(ShotPlanJson.ReadFile(open), (_opt.SelectStep ?? 0) - 1); }
             catch (Exception e) { Banner($"cannot open {open}: {e.Message}", 12); }
         }
 
@@ -229,6 +245,7 @@ internal sealed partial class SandboxApp : IDisposable
             }
         }
         CloseVision();
+        CloseArchive();
         _boot?.Dispose();
         foreach (var t in _aerial.Values) if (t is Texture2D tex) Raylib.UnloadTexture(tex);
         Raylib.UnloadRenderTexture(_pipTex);
@@ -326,11 +343,10 @@ internal sealed partial class SandboxApp : IDisposable
     private void LoadMissionOption(string mission)
     {
         ShotPlan? plan = mission == "example" ? MissionPlanner.Example(_host.Scene.Id)
-            : File.Exists(mission) ? ShotPlanJson.Deserialize(File.ReadAllText(mission)) : null;
+            : File.Exists(mission) ? ShotPlanJson.ReadFile(mission) : null;
         if (plan is null) { Banner($"mission '{mission}' not found"); return; }
         Planner.Load(plan);
-        // a plan with more than one route (e.g. from kite-brief: a route, then a follow) is flown as written: the planner
-        // only edits single routes, and the brief pipeline has already checked it. A single route goes through the planner.
+        // LaunchMission also checks imported multi-step plans against the selected scene.
         bool singleRoute = plan.Segments.Length == 1 && plan.Segments[0].Preset == ShotPreset.Route;
         if (!singleRoute) { Banner($"Mission '{plan.Name}': {plan.Segments.Length} segments, flown as written"); LaunchMission(plan); }
         else if (Planner.CheckNow()) LaunchMission(Planner.ToPlan(flown: true));
@@ -339,100 +355,59 @@ internal sealed partial class SandboxApp : IDisposable
 
     // ---- mission launch: the simulated pilot and operator do the steps a crew would do -----------------------------
 
-    internal bool LaunchPending => _launchPlan is not null || _launchTakeoffOnly;
-    internal string LaunchStatus { get; private set; } = "";
+    internal bool LaunchPending => _launch != null;
+    internal string LaunchStatus => _launch?.Status ?? "";
 
     /// <summary>Arms (pilot), takes off (operator), enables AI authority (pilot switch to SHOT) and starts the route.</summary>
     internal void LaunchMission(ShotPlan plan)
     {
+        if (LaunchPending) return;
         if (_bridge is not null) { Banner("External AI mode: missions come from the external process"); return; }
         if (_host.Fbw.Mode is FlightMode.ReturnHome or FlightMode.Land or FlightMode.EmergencyLand)
         {
             Banner("The drone is returning or landing: wait until it is on the ground or take over first");
             return;
         }
-        _launchPlan = plan;
-        _launchTakeoffOnly = false;
-        _launchTakeoffSent = false;
+        var check = MissionFlight.Preflight(_host, plan);
+        if (check.Issues.FirstOrDefault(i => i.Level == RouteIssueLevel.Error) is { } problem)
+        {
+            Banner($"Cannot launch: {problem.Message}", 12);
+            return;
+        }
+        var feasibility = MissionFeasibility.Analyze(_host, check.Plan);
+        _host.Recorder.AddMission(_host.Time, check.Plan, feasibility);
+        if (feasibility.Status == FeasibilityStatus.InsufficientBattery)
+        {
+            Banner("Cannot launch: estimated mission and recovery exceed the battery reserve", 12);
+            return;
+        }
+        _launch = new MissionLaunch(_host, check.Plan, MissionFlight.TakeoffHeight(check.Plan));
         // the crew fits the ND filter the plan asks for (only possible on the ground)
         if (plan.CameraSetup?.Settings?.Nd is double nd && _host.World.OnGround)
         {
             _host.Laptop.SendCamera(new Kite.Core.Camera.CameraSettings { Nd = nd }, MessageSource.Operator);
             Banner($"Crew: ND{nd:0} filter fitted. Mission: the pilot arms and switches to SHOT, the operator takes off and starts the route");
         }
-        _launchWaitSince = double.NaN;
         RecordedS.Clear();
-        LaunchStatus = "launching...";
         Banner("Mission: the pilot arms and switches to SHOT, the operator takes off and starts the route");
     }
 
     private void UpdateLaunch()
     {
-        if (_launchPlan is null && !_launchTakeoffOnly) return;
-        var plan = _launchPlan;
-        var fbw = _host.Fbw;
-        var pilot = _host.Pilot;
-        string what = plan is null ? "Take-off" : "Mission launch";
-        if (fbw.Mode is FlightMode.ReturnHome or FlightMode.Land or FlightMode.EmergencyLand or FlightMode.Terminated)
-        {
-            _launchPlan = null; _launchTakeoffOnly = false;
-            Banner($"{what} cancelled: the drone is in {fbw.Mode}");
-            return;
-        }
-        if (!fbw.Armed)
-        {
-            var notReady = fbw.PreArmChecks().FirstOrDefault();
-            if (notReady is not null)
-            {
-                if (double.IsNaN(_launchWaitSince)) _launchWaitSince = _host.Time;
-                LaunchStatus = $"waiting for pre-arm checks: {notReady}";
-                if (_host.Time - _launchWaitSince > LaunchTimeoutS)
-                {
-                    _launchPlan = null; _launchTakeoffOnly = false;
-                    Banner($"{what} stopped after {LaunchTimeoutS:F0} s: {notReady}. Fix it or arm by hand (Enter), then try again.", 12);
-                }
-                return;
-            }
-            _launchWaitSince = double.NaN;
-            LaunchStatus = "pilot arming...";
-            pilot.ModeSwitch = RcModeSwitch.Hold;
-            // the arm switch acts on its edge: if it is already on (auto-disarmed after a landing), cycle it
-            if (pilot.ArmSwitch && double.IsNaN(_armOffUntil)) { pilot.ArmSwitch = false; _armOffUntil = _host.Time + 0.2; }
-            else if (!double.IsNaN(_armOffUntil) && _host.Time >= _armOffUntil) { pilot.ArmSwitch = true; _armOffUntil = double.NaN; }
-            else if (double.IsNaN(_armOffUntil)) pilot.ArmSwitch = true;
-            return;
-        }
-        _armOffUntil = double.NaN;
-        if (fbw.Mode == FlightMode.Idle)
-        {
-            if (!_launchTakeoffSent)
-            {
-                double alt = plan is null ? TakeoffAltitudeM : System.Math.Clamp(plan.Segments.FirstOrDefault()?.Waypoints?.FirstOrDefault()?.HeightM ?? 20, 5, 40);
-                _host.Laptop.SendCommand(CommandType.Takeoff, alt);
-                _launchTakeoffSent = true;
-            }
-            LaunchStatus = "taking off...";
-            return;
-        }
-        if (fbw.Mode is FlightMode.Manual or FlightMode.ManualAltitude) { pilot.ModeSwitch = RcModeSwitch.Hold; LaunchStatus = "pilot hands over (HOLD)..."; return; }
-        if (fbw.Mode == FlightMode.Takeoff) { LaunchStatus = "climbing..."; return; }
-        if (plan is null)
-        {
-            _launchTakeoffOnly = false;
-            Banner($"Take-off complete: holding at {_host.World.Truth.AltitudeAgl:F0} m");
-            return;
-        }
-        pilot.ModeSwitch = RcModeSwitch.Shot;
-        // start only once the drone has actually received the SHOT switch position over the RC link
-        if (_host.LastRcFrameSeen.ModeSwitch != RcModeSwitch.Shot) { LaunchStatus = "pilot enables AI authority (SHOT)..."; return; }
-        _host.Laptop.StartShot(plan);
-        _launchPlan = null;
-        Banner($"Mission started: {plan.Segments.Sum(sg => sg.Waypoints?.Length ?? 0)} waypoints, then {plan.EndAction}");
+        if (_launch?.Update() is not string message) return;
+        CancelLaunch();
+        Banner(message);
+    }
+
+    private void CancelLaunch()
+    {
+        _launch?.Cancel();
+        _launch = null;
     }
 
     internal void StopMission()
     {
-        _launchPlan = null; _launchTakeoffOnly = false;
+        CancelLaunch();
         _host.Laptop.StopShot();
         Banner("Operator: mission stopped, holding");
     }
@@ -442,7 +417,7 @@ internal sealed partial class SandboxApp : IDisposable
     /// <summary>Operator emergency kill (dashboard button held 1 s): motors off, the drone falls.</summary>
     internal void Kill()
     {
-        _launchPlan = null; _launchTakeoffOnly = false;
+        CancelLaunch();
         _host.Laptop.Kill();
         Banner("Operator: EMERGENCY KILL - motors stopped");
     }
@@ -496,6 +471,7 @@ internal sealed partial class SandboxApp : IDisposable
 
     private void Reset()
     {
+        CloseArchive();
         _autoArmed = false;
         _bridge?.Dispose();
         _bridge = null;
@@ -505,7 +481,7 @@ internal sealed partial class SandboxApp : IDisposable
         _logSeen = 0;
         _scenarioChecks = null;
         _trackedId = null;
-        _launchPlan = null;
+        _launch = null;
         RecordedS.Clear();
         _lastRecTime = double.NaN;
         if (_opt.ScenarioId is string id && ScenarioLibrary.Find(id) is Scenario sc)
@@ -527,12 +503,21 @@ internal sealed partial class SandboxApp : IDisposable
             _scenario = null;
             Banner($"{env.Title}. F1 = help, Tab = map planner, F3 = tell the drone in words, Esc = menu. Enter = arm, T = take off, 3 = AI authority, F5..F9 = shots.");
         }
+        if (_opt.ScreenshotPath is null)
+        {
+            _archive = new FlightArchive(Path.GetFullPath(Path.Combine("flightlogs",
+                $"{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}")));
+            _host.Recorder.Archive = _archive;
+            _host.Recorder.AddSession(_host);
+        }
         ResetVision();
         if (_opt.ExternalAi)
         {
             try
             {
-                _bridge = new UdpBridge(_host, security: _opt.KeyHex is null ? null : LinkSecurity.FromHex(_opt.KeyHex));
+                _bridge = new UdpBridge(_host, security: _opt.KeyHex is null ? null : LinkSecurity.FromHex(_opt.KeyHex),
+                    operatorSecurity: _opt.OperatorKeyHex is null ? null : LinkSecurity.FromHex(_opt.OperatorKeyHex),
+                    bindAddress: _opt.BindAddress is null ? null : System.Net.IPAddress.Parse(_opt.BindAddress));
                 Banner($"External AI bridge listening on UDP {_bridge.DronePort}, replies to 14551");
             }
             catch (Exception ex) { Banner("UDP bridge failed: " + ex.Message); }
@@ -647,6 +632,7 @@ internal sealed partial class SandboxApp : IDisposable
 
         // ---- simulation -----------------------------------------------------------------------------------------
         if (P(KeyboardKey.F1)) _help = !_help;
+        if (P(KeyboardKey.I) && !ctrl) _inspector = !_inspector;
         if (P(KeyboardKey.N) && !ctrl) _visionDebug = !_visionDebug;
         if (P(KeyboardKey.P)) _paused = !_paused;
         if (P(KeyboardKey.Equal) || P(KeyboardKey.KpAdd)) _timeScale = System.Math.Min(16, _timeScale * 2);
@@ -659,10 +645,13 @@ internal sealed partial class SandboxApp : IDisposable
 
         // manual override: any pilot input cancels the automatic launch sequence (the pilot always wins)
         if (LaunchPending && !ctrl && (P(KeyboardKey.One) || P(KeyboardKey.Two) || P(KeyboardKey.Three) || P(KeyboardKey.Enter) || P(KeyboardKey.R)
+            || P(KeyboardKey.H) || P(KeyboardKey.Space) || P(KeyboardKey.F10) || (shift && P(KeyboardKey.K))
             || Raylib.IsKeyDown(KeyboardKey.W) || Raylib.IsKeyDown(KeyboardKey.S) || Raylib.IsKeyDown(KeyboardKey.A) || Raylib.IsKeyDown(KeyboardKey.D)
             || Raylib.IsKeyDown(KeyboardKey.Up) || Raylib.IsKeyDown(KeyboardKey.Down) || Raylib.IsKeyDown(KeyboardKey.Left) || Raylib.IsKeyDown(KeyboardKey.Right)))
         {
-            _launchPlan = null; _launchTakeoffOnly = false;
+            // Enter below toggles the existing switch position itself.
+            if (P(KeyboardKey.Enter)) _launch = null;
+            else CancelLaunch();
             Banner("Pilot input: automatic launch cancelled, you have control");
         }
 
@@ -779,7 +768,7 @@ internal sealed partial class SandboxApp : IDisposable
     }
 
     internal void SetTakeoffAltitude(double m)
-        => TakeoffAltitudeM = System.Math.Clamp(System.Math.Round(m), 2, System.Math.Min(40, _host.FlightControlConfig.Limits.EffectiveCeilingAgl));
+        => TakeoffAltitudeM = System.Math.Clamp(System.Math.Round(m), 2, System.Math.Clamp(_host.Fbw.Envelope.Limits.EffectiveCeilingAgl, 2, 40));
 
     /// <summary>
     /// Operator dashboard: take off to <see cref="TakeoffAltitudeM"/>. On the ground and disarmed, the simulated pilot
@@ -788,6 +777,7 @@ internal sealed partial class SandboxApp : IDisposable
     /// </summary>
     internal void Takeoff()
     {
+        if (LaunchPending) return;
         var fbw = _host.Fbw;
         if (fbw.Mode != FlightMode.Idle || !_host.World.OnGround) { Banner($"Already flying ({fbw.Mode})"); return; }
         if (fbw.Armed)
@@ -796,17 +786,14 @@ internal sealed partial class SandboxApp : IDisposable
             Banner($"Operator: take off to {TakeoffAltitudeM:F0} m");
             return;
         }
-        _launchPlan = null;
-        _launchTakeoffOnly = true;
-        _launchTakeoffSent = false;
-        _launchWaitSince = double.NaN;
-        LaunchStatus = "take-off...";
+        _launch = new MissionLaunch(_host, null, TakeoffAltitudeM);
         Banner($"Take-off to {TakeoffAltitudeM:F0} m: the pilot arms, the operator takes off (any pilot input cancels)");
     }
 
     /// <summary>Operator dashboard: land; while an ordinary landing is in progress, abort it (hold, at least 3 m up).</summary>
     internal void LandOrAbort()
     {
+        CancelLaunch();
         if (_host.Fbw.Mode == FlightMode.Land && !_host.World.OnGround)
         {
             _host.Laptop.SendCommand(CommandType.AbortLanding);
@@ -820,13 +807,19 @@ internal sealed partial class SandboxApp : IDisposable
     /// <summary>Operator dashboard: forced landing in place, whatever the wind. Only the pilot can take over afterwards.</summary>
     private void ForceLand()
     {
+        CancelLaunch();
         _host.Laptop.SendCommand(CommandType.ForceLand);
         Banner("Operator: FORCED LANDING - descending in place, drifting with the wind if needed (pilot sticks take over)");
     }
 
     private void StartPlan(ShotPlan plan)
     {
-        if (_bridge is not null) { Banner("External AI mode: shots come from the external process"); return; }
+        if (_bridge is not null)
+        {
+            _host.Laptop.SendCommand(CommandType.StartShot);
+            Banner("Requested SHOT for external objectives");
+            return;
+        }
         _host.Laptop.StartShot(plan);
         Banner($"Operator: start shot '{plan.Name}' (needs RC switch in SHOT and the drone holding in flight)");
     }
@@ -1015,7 +1008,7 @@ internal sealed partial class SandboxApp : IDisposable
             var p0 = R.V(_host.World.Truth.Position) + new Vector3(0, 3, 0);
             Raylib.DrawLine3D(p0, p0 + R.V(wind) * 0.8f, Color.SkyBlue);
         }
-        WorldRenderer.Envelope(_host.FlightControlConfig.Site, _host.FlightControlConfig.Limits.MaxDistanceFromPilot, _host.FlightControlConfig.Limits.MaxAltitudeAgl);
+        WorldRenderer.Envelope(_host.FlightControlConfig.Site, _host.FlightControlConfig.Limits.MaxDistanceFromPilot, _host.Fbw.Envelope.Limits.MaxAltitudeAgl);
     }
 
     private void DrawFrame(int? width = null, int? height = null)
@@ -1028,7 +1021,70 @@ internal sealed partial class SandboxApp : IDisposable
         BeginUi();
         Hud.Draw(this, UiW, UiH);
         DrawVision();
+        if (_inspector) DrawDecisionInspector();
         EndUi();
+    }
+
+    private void DrawDecisionInspector()
+    {
+        // Keep the FBW/RC HUD, critical-battery banner and right-side flight/kill controls unobscured.
+        int x = 350, y = 170;
+        var w = System.Math.Min(660, UiW - x - 512);
+        if (w < 340) { x = 12; y = 530; w = System.Math.Min(660, UiW - x - 512); }
+        if (w < 310 || UiH - y < 180) return;
+        Ui.Box(new Rectangle(x, y, w, UiH - y - 16), Ui.Panel2);
+        x += 12; y += 12; w -= 24;
+        Ui.Text("AI Decision Inspector   (I to close)", x, y, 19, Ui.Fg); y += 29;
+        _decisionFilter = Ui.Segmented(new Rectangle(x, y, w, 28), ["All", "Accepted", "Modified", "Rejected", "Events"], _decisionFilter, 13);
+        y += 34;
+        _sourceFilter = Ui.Segmented(new Rectangle(x, y, w, 28), ["All sources", "AI", "Operator"], _sourceFilter, 13);
+        y += 34;
+        Ui.Text(_archive is null ? "Archive disabled" : _archive.Error is string err ? $"Archive error: {err}" :
+            $"Recording • {_archive.Dropped} dropped • exports on reset/exit", x, y, 13, _archive?.Error is null ? Ui.Dim : Ui.Bad);
+        y += 23;
+        if (_archive is not null)
+        {
+            Ui.Text(Ui.Clip("flightlogs/" + Path.GetFileName(_archive.DirectoryPath), w, 12), x, y, 12, Ui.Dim);
+            y += 20;
+        }
+        Ui.BeginClip(new Rectangle(x, y, w, System.Math.Max(1, UiH - y - 28)));
+        if (_decisionFilter == 4)
+        {
+            foreach (var e in _host.Recorder.Events.Reverse().Take(12))
+            {
+                if (y + 40 > UiH - 20) break;
+                y += Ui.Wrapped($"{e.Time:0.00}s  {e.Severity} / {e.Category}: {e.Message}", x, y, w, 14,
+                    e.Severity >= EventSeverity.Warning ? Ui.Warn : Ui.Fg, 2) + 8;
+            }
+            Ui.EndClip();
+            return;
+        }
+        foreach (var d in _host.Recorder.RecentDecisions.Reverse().Where(d =>
+            (_decisionFilter == 0 || _decisionFilter == 1 && d.Verdict.Kind == VerdictKind.Accepted ||
+                _decisionFilter == 2 && d.Verdict.Kind == VerdictKind.Modified ||
+                _decisionFilter == 3 && d.Verdict.Kind == VerdictKind.Rejected) &&
+            (_sourceFilter == 0 || _sourceFilter == 1 && d.Verdict.Source == MessageSource.Ai ||
+                _sourceFilter == 2 && d.Verdict.Source == MessageSource.Operator)))
+        {
+            if (y + 90 > UiH - 20) break;
+            var v = d.Verdict;
+            var color = v.Kind == VerdictKind.Rejected ? Ui.Bad : v.Kind == VerdictKind.Modified ? Ui.Warn : Ui.Good;
+            Ui.Text($"{v.Time:0.00}s  #{d.Id}  {v.Source}/{v.Sequence}  {d.MessageType}  {v.Kind}", x, y, 14, color);
+            y += 19;
+            y += Ui.Wrapped($"{d.ModeBefore} → {d.ModeAfter} | {v.Constraints} / {v.Reject} {v.Detail}", x, y, w, 13, Ui.Fg, 2);
+            string request = d.Request switch
+            {
+                ObjectiveMessage o => $"Requested pos {o.Objective.Position} vel {o.Objective.Velocity}",
+                CommandMessage c => $"Requested {c.Command.Type} ({c.Command.Param:0.##})",
+                CameraMessage c => $"Camera: {c.Settings}",
+                _ => d.MessageType
+            };
+            y += Ui.Wrapped(request, x, y, w, 13, Ui.Dim, 2);
+            if (d.AppliedTarget is { } a)
+                y += Ui.Wrapped($"FBW target pos {a.Position} vel {a.Velocity}; limit {a.SpeedLimit:0.0} m/s", x, y, w, 13, Ui.Fg, 2);
+            y += 10;
+        }
+        Ui.EndClip();
     }
 
     internal static Color ModeColor(FlightMode m) => m switch
@@ -1060,6 +1116,7 @@ internal sealed partial class SandboxApp : IDisposable
 
     public void Dispose()
     {
+        CloseArchive();
         _bridge?.Dispose();
         _briefModel?.Dispose();
     }

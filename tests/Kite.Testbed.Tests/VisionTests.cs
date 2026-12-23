@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Kite.Core.Math;
+using Kite.Core.Messages;
+using Kite.Sandbox;
 using Kite.Core.Vision;
 using Kite.Vision;
 using Kite.Vision.Capture;
@@ -13,7 +15,8 @@ namespace Kite.Testbed.Tests;
 public sealed class VisionTests
 {
     private static readonly Detection Box = new(ObjectClass.Car, 0, 0, .1, .2, .95);
-    private static readonly FramingRequest Plan = new("car", ObjectClass.Car, 0, 0, null);
+    private static FramingRequest PlanAt(double time) => new("car", ObjectClass.Car, 0, 0, null,
+        new SubjectTrack(time, "car", Vec3.Zero, Vec3.Zero, .95, true, .6, 0, .2));
 
     [Fact]
     public void ReadbackRowsStartAtTheBottom()
@@ -89,11 +92,74 @@ public sealed class VisionTests
     {
         var engine = new VisionEventEngine(new());
         var car = new Prediction(Box, 1, .5, Vec3.Zero, Vec3.UnitX, true);
-        Assert.Contains("SubjectAcquired", engine.Update(0, Plan, [car]).Events);
-        Assert.Contains("FramingAchieved", engine.Update(.3, Plan, [car]).Events);
-        Assert.Null(engine.Update(.4, Plan, [car with { SigmaM = 5 }]).Subject);
-        Assert.Contains("SubjectLost", engine.Update(.9, Plan, []).Events);
-        Assert.Null(engine.Update(1, Plan, [car with { TrackId = 2 }, car with { TrackId = 3 }]).Subject);
-        Assert.Contains("SubjectReacquired", engine.Update(1.2, Plan, [car]).Events);
+        Assert.Contains("SubjectAcquired", engine.Update(0, PlanAt(0), [car]).Events);
+        Assert.Contains("FramingAchieved", engine.Update(.3, PlanAt(.3), [car]).Events);
+        Assert.Null(engine.Update(.4, PlanAt(.4), [car with { SigmaM = 5 }]).Subject);
+        Assert.Contains("SubjectLost", engine.Update(.9, PlanAt(.9), []).Events);
+        Assert.Null(engine.Update(1, PlanAt(1), [car with { TrackId = 2 }, car with { TrackId = 3 }]).Subject);
+        Assert.Contains("SubjectReacquired", engine.Update(1.2, PlanAt(1.2), [car]).Events);
+    }
+
+    [Fact]
+    public void DesignationOutweighsCompositionAndMissingEvidenceWithholdsFeedback()
+    {
+        var requested = new Prediction(Box with { X = .6 }, 2, .5, Vec3.Zero, Vec3.Zero, true);
+        var other = new Prediction(Box, 1, .5, new Vec3(20, 0, 0), Vec3.Zero, true);
+        var engine = new VisionEventEngine(new());
+        var none = engine.Update(0, new(null, null, 0, 0, null), [other]);
+        Assert.Null(none.Subject);
+        Assert.Empty(none.Events);
+        Assert.Null(engine.Update(0, PlanAt(0), [other]).Subject);
+        Assert.Same(requested, engine.Update(.1, PlanAt(.1), [other, requested]).Subject);
+        Assert.Null(engine.Update(.2, PlanAt(.2), [other with { Position = Vec3.UnitX }, requested]).Subject);
+        Assert.Null(engine.Update(.6, PlanAt(0), [requested]).Subject);
+        Assert.Null(engine.Update(.7, PlanAt(.7) with { SubjectId = "other" }, [requested]).Subject);
+    }
+
+    [Fact]
+    public void ControlRequiresCorrectTargetAndMatchingMeasuredWindow()
+    {
+        var sandbox = new SandboxOptions { ScenarioId = "S58", ScreenshotAtS = 45 };
+        var shadow = new VisionOptions { Mode = VisionMode.Shadow, Duration = 2, Adapter = -1 };
+        shadow.Validate(sandbox);
+        string file = Path.GetTempFileName();
+        var control = new VisionOptions { Mode = VisionMode.Control, Duration = 2, ValidatedShadow = file };
+        void Report(bool wrong = false, int dropped = 0, int elapsedSeconds = 1)
+        {
+            var metrics = new VisionMetrics();
+            var a = new Prediction(Box with { X = .6 }, 2, .5, Vec3.Zero, Vec3.Zero, true);
+            var b = new Prediction(Box, 1, .5, new Vec3(20, 0, 0), Vec3.Zero, true);
+            long start = Stopwatch.GetTimestamp() - elapsedSeconds * Stopwatch.Frequency;
+            for (int i = 0; i < 80; i++)
+            {
+                var observation = new Observation("track", wrong ? b : a, 0, i == 0 ? ["SubjectAcquired"] : []);
+                metrics.Add(45 + i / 40d, start, 2, 20, [a, b], [new("car", a.Box), new("other", b.Box)], observation, "car");
+            }
+            File.WriteAllText(file, JsonSerializer.Serialize(new { options = shadow, metrics = metrics.Report(dropped) }));
+        }
+        try
+        {
+            Report(wrong: true); // Both boxes match perfectly but every selection is wrong.
+            Assert.Throws<ArgumentException>(() => control.Validate(sandbox));
+            Report(dropped: 20);
+            Assert.Throws<ArgumentException>(() => control.Validate(sandbox));
+            Report(elapsedSeconds: 4);
+            Assert.Throws<ArgumentException>(() => control.Validate(sandbox));
+            Report();
+            control.Validate(sandbox);
+            Assert.True(control.QualifiedAt("car", 45));
+            Assert.False(control.QualifiedAt("other", 45));
+            Assert.False(control.QualifiedAt("car", 47));
+            Assert.Throws<ArgumentException>(() => control.Validate(sandbox with { Seed = 2 }));
+            Assert.False(control.QualifiedAt("car", 45));
+            Assert.Throws<ArgumentException>(() => control.Validate(sandbox with { ScreenshotAtS = 46 }));
+            Assert.Throws<ArgumentException>(() => control.Validate(sandbox with { Env = "citylife" }));
+            control.Duration = 3;
+            Assert.Throws<ArgumentException>(() => control.Validate(sandbox));
+            control.Duration = 2;
+            control.Stress = true;
+            Assert.Throws<ArgumentException>(() => control.Validate(sandbox));
+        }
+        finally { File.Delete(file); }
     }
 }

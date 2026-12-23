@@ -92,33 +92,26 @@ switch (opts.Command)
         Console.WriteLine(new BriefPipeline(new ScriptedLlmClient(), Context()).SystemPrompt);
         return 0;
     case "check":
-    {
-        // the map planner's pre-flight check of every route in a saved plan (what the sandbox shows as errors)
-        string? file = opts.Get("plan");
-        if (file is null || !File.Exists(file)) { Console.Error.WriteLine("--plan FILE (a ShotPlan JSON) is required"); return 2; }
-        var plan = ShotPlanJson.Deserialize(File.ReadAllText(file));
-        var ctx = Context();
-        string? ObstacleAt(Kite.Core.Math.Vec3 p) => scene.ObstacleNear(p);
-        int errors = 0;
-        foreach (var (seg, k) in plan.Segments.Select((sg, k) => (sg, k)).Where(x => x.sg.Waypoints is { Length: > 0 }))
-        {
-            var start = new Kite.Core.Math.Vec3(0, 0, -System.Math.Min(seg.Waypoints![0].HeightM, 30));
-            foreach (var i in RoutePlanning.Check(seg.Waypoints, plan.Targets, ctx.Site, ctx.Limits, start, ObstacleAt, scene.LandUse, ctx.Category))
-            {
-                if (i.Level == RouteIssueLevel.Error) errors++;
-                Console.WriteLine($"  segment {k + 1} {i.Level.ToString().ToUpperInvariant()} {(i.IsLeg ? "leg to " : "")}WP{i.Waypoint + 1}: {i.Message}");
-            }
-        }
-        Console.WriteLine(errors == 0 ? "no errors" : $"{errors} error(s)");
-        return errors == 0 ? 0 : 1;
-    }
     case "fly":
     {
         string? file = opts.Get("plan");
         if (file is null || !File.Exists(file)) { Console.Error.WriteLine("--plan FILE (a ShotPlan JSON) is required"); return 2; }
-        var plan = ShotPlanJson.Deserialize(File.ReadAllText(file));
-        PrintFlight(MissionFlight.Fly(scene, plan, opts.Int("seed", 1), progress: s => Console.WriteLine($"  .. {s}")));
-        return 0;
+        ShotPlan plan;
+        try { plan = ShotPlanJson.ReadFile(file); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            Console.Error.WriteLine($"Invalid plan: {ex.Message}");
+            return 1;
+        }
+        if (opts.Has("category")) plan = plan with { Category = Context().Category };
+        var check = MissionFlight.Preflight(new SimulationHost(new HostConfig { Scene = scene }), plan);
+        foreach (var issue in check.Issues) Console.WriteLine($"{issue.Level}: {issue.Message}");
+        if (check.Issues.Any(i => i.Level == RouteIssueLevel.Error)) return 1;
+        if (opts.Command == "check") { Console.WriteLine("no errors"); return 0; }
+        var report = MissionFlight.Fly(scene, check.Plan, opts.Int("seed", 1), progress: s => Console.WriteLine($"  .. {s}"));
+        PrintFlight(report);
+        return report.Completed && !report.Crashed && report.SafetyViolations.Count == 0
+            && (plan.EndAction == PlanEndAction.Hold || report.Landed) ? 0 : 1;
     }
     case "plan":
     {

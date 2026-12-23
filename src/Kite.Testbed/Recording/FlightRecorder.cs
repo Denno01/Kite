@@ -23,7 +23,18 @@ public readonly record struct FlightLogRow(
     GimbalState Gimbal,
     double BatteryRemaining,
     double BatteryVoltage,
-    Vec3 Wind);
+    Vec3 Wind)
+{
+    public double BatteryCurrentA { get; init; }
+    public double ConsumedWh { get; init; }
+    public Telemetry? FbwTelemetry { get; init; }
+    public SubjectTrack? Track { get; init; }
+    public string? Mission { get; init; }
+    public int? Segment { get; init; }
+    public string? ShotStatus { get; init; }
+    public long UplinkDropped { get; init; }
+    public long DownlinkDropped { get; init; }
+}
 
 /// <summary>
 /// In-memory flight data recorder. Keeps every sampled row plus all events and verdicts so a run can be analysed,
@@ -34,6 +45,37 @@ public sealed class FlightRecorder
     private readonly List<FlightLogRow> _rows = new();
     private readonly List<FlightEvent> _events = new();
     private readonly List<ObjectiveVerdict> _verdicts = new();
+
+    private readonly Queue<DecisionRecord> _decisions = new();
+    private long _decisionId;
+    private bool _armed;
+    private int _flight;
+    public FlightArchive? Archive { get; set; }
+    public IReadOnlyCollection<DecisionRecord> RecentDecisions => _decisions;
+
+    public void ObserveArmed(bool armed)
+    {
+        if (armed && !_armed) _flight++;
+        _armed = armed;
+    }
+
+    public void AddSession(SimulationHost host) =>
+        Archive?.Record(0, host.Time, "session", new { host.Config.Seed, Scene = host.Scene.Title,
+            host.Config.RecordRateHz, host.Config.Perception, host.World.Config.Airframe, host.World.Config.Battery,
+            host.World.Wind, host.FlightControlConfig.Limits });
+
+    public void AddMission(double time, Kite.Shots.ShotPlan plan, FeasibilityReport report) =>
+        Archive?.Record(_flight, time, "mission", new { Plan = plan, Feasibility = report });
+
+    public void AddDecision(object request, ObjectiveVerdict verdict, FlightMode before, FlightMode after,
+        Kite.FlightControl.Supervisor.ConstrainedTarget? applied = null)
+    {
+        Add(verdict);
+        var decision = new DecisionRecord(++_decisionId, request.GetType().Name, request, verdict, before, after, applied);
+        if (_decisions.Count >= 512) _decisions.Dequeue();
+        _decisions.Enqueue(decision);
+        Archive?.Record(_flight, verdict.Time, "decision", decision);
+    }
 
     public IReadOnlyList<FlightLogRow> Rows => _rows;
     public IReadOnlyList<FlightEvent> Events => _events;
@@ -46,9 +88,10 @@ public sealed class FlightRecorder
     {
         if (_rows.Count >= Capacity) _rows.RemoveRange(0, _rows.Count / 10);
         _rows.Add(row);
+        Archive?.Record(_flight, row.Time, "telemetry", row);
     }
 
-    public void Add(in FlightEvent e) => _events.Add(e);
+    public void Add(in FlightEvent e) { _events.Add(e); Archive?.Record(_flight, e.Time, "event", e); }
     public void Add(in ObjectiveVerdict v) => _verdicts.Add(v);
 
     public void Clear()
@@ -56,6 +99,7 @@ public sealed class FlightRecorder
         _rows.Clear();
         _events.Clear();
         _verdicts.Clear();
+        _decisions.Clear();
     }
 
     /// <summary>Writes the time series as CSV (invariant culture, one header line).</summary>

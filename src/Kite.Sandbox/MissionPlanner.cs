@@ -1,3 +1,4 @@
+using Kite.Testbed;
 using System.Numerics;
 using Kite.Core;
 using Kite.Core.Geo;
@@ -50,7 +51,8 @@ internal sealed partial class MissionPlanner
     private Draft? _pressSnapshot;
     private readonly Stack<Draft> _undo = new();
     private List<RouteIssue> _issues = new();
-    private RouteEstimate _est = new(0, 0, 0, 0);
+    private FeasibilityReport? _feasibility;
+    private double _nextFeasibility;
     private string _checkKey = "";
     private bool _fitted;
     private int _listScroll;
@@ -273,7 +275,7 @@ internal sealed partial class MissionPlanner
         try
         {
             if (!File.Exists(MissionFile)) { Toast($"No saved mission (missions/{EnvironmentId}.json)"); return; }
-            var plan = ShotPlanJson.Deserialize(File.ReadAllText(MissionFile));
+            var plan = ShotPlanJson.ReadFile(MissionFile);
             Load(plan);
             Toast($"Loaded missions/{EnvironmentId}.json");
         }
@@ -315,7 +317,7 @@ internal sealed partial class MissionPlanner
         if (Waypoints.Count > 0)
             foreach (var e in ShotPlanJson.Validate(ToPlan()))
                 _issues.Add(new RouteIssue(RouteIssueLevel.Error, -1, false, e));
-        _est = RoutePlanning.Estimate(Waypoints, host.FlightControlConfig.Limits, RouteStart(), EndAction);
+
     }
 
     // ==================================================================================================================
@@ -1069,19 +1071,24 @@ internal sealed partial class MissionPlanner
         }
         y += 8;
 
-        // ---- estimate and end action ----
-        if (Waypoints.Count > 0)
+        // ---- feasibility and end action ----
+        if (Waypoints.Count > 0 || AsWritten is not null)
         {
-            var e = _est;
-            string dur = e.DurationS >= 60 ? $"{(int)(e.DurationS / 60)} min {e.DurationS % 60:00} s" : $"{e.DurationS:F0} s";
-            Ui.Text($"{(e.DistanceM >= 1000 ? $"{e.DistanceM / 1000:F2} km" : $"{e.DistanceM:F0} m")}   ·   {dur}   ·   ~{e.BatteryFraction * 100:F0} % battery", x, y, 14, e.BatteryFraction > 0.6 ? Ui.Warn : Ui.Fg);
-            y += 24;
+            if (_feasibility is null || Raylib.GetTime() >= _nextFeasibility)
+            {
+                var draft = (AsWritten is { } aw ? (_planCheck?.Fitted ?? aw) : ToPlan(flown: true))
+                    with { EndAction = EndAction, Category = Category, Targets = Targets.ToArray() };
+                _feasibility = MissionFeasibility.Analyze(_app.Host, draft);
+                _nextFeasibility = Raylib.GetTime() + 1;
+            }
+            var e = _feasibility;
+            var color = e.Status == FeasibilityStatus.EstimatedFeasible ? Ui.Good : Ui.Warn;
+            Ui.Text($"Feasibility: {e.Status}", x, y, 14, color); y += 20;
+            y += Ui.Wrapped($"Mission {e.MissionSeconds / 60:0.0} min + recovery {e.RecoverySeconds / 60:0.0} min; route {e.DistanceM:0} m", x, y, cw, 13, Ui.Fg, 2) + 3;
+            y += Ui.Wrapped($"Charge {e.RemainingFraction:P0}; estimated use {e.RequiredFraction:P0}; reserve {e.ReserveFraction:P0}; wind {e.WindMps:0.0} m/s", x, y, cw, 13, Ui.Fg, 3) + 3;
+            foreach (var warning in e.Warnings.Take(3)) y += Ui.Wrapped(warning, x, y, cw, 12, Ui.Warn, 3) + 3;
         }
-        else if (AsWritten is not null && (_planEdited ? _planCheck?.DurationS : _loaded?.Result?.EstimatedDurationS) is double planS)
-        {
-            Ui.Text($"about {planS / 60:0.0} min of flight ({(_planEdited ? "the edited plan" : "estimate from the brief")})", x, y, 14, Ui.Fg);
-            y += 24;
-        }
+        else _feasibility = null;
         Ui.Text("At the end", x, y + 6, 14, Ui.Dim);
         int end = Ui.Segmented(new Rectangle(x + 90, y, cw - 90, 28), ["Hold", "Return home", "Land"], (int)EndAction, 13);
         if (end != (int)EndAction) { PushUndo(); EndAction = (PlanEndAction)end; }

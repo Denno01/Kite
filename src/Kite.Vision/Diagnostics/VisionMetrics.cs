@@ -32,12 +32,19 @@ public sealed class VisionMetrics
     private readonly Dictionary<string, int> _ids = new();
     private readonly Dictionary<string, double> _lost = new();
     private readonly Dictionary<string, (double X, double Y)> _lastResidual = new();
+    private sealed class TargetScore
+    {
+        public int Visible, Correct, Wrong;
+        public bool Acquired;
+    }
+
+    private readonly Dictionary<string, TargetScore> _targets = new();
     private int _tp, _fp, _fn, _switches, _pairs;
     private double _iou, _error, _jitter;
     private long _first, _end;
 
     public void Add(double time, long started, double inferenceMs, double totalMs, IReadOnlyList<Prediction> predictions,
-        IReadOnlyList<Label>? truth, Observation? observation = null)
+        IReadOnlyList<Label>? truth, Observation? observation = null, string? requestedId = null)
     {
         if (observation?.Error is double error) _framing.Add(error);
         if (observation != null)
@@ -48,12 +55,14 @@ public sealed class VisionMetrics
         _total.Add(totalMs);
         if (truth is null) return;
         var unmatched = truth.ToList();
+        string? selectedId = null;
         foreach (var prediction in predictions.OrderByDescending(p => p.Box.Confidence))
         {
             var box = prediction.Box;
             var label = unmatched.Where(l => l.Box.Class == box.Class).MaxBy(l => Boxes.IoU(l.Box, box));
             if (label is null || Boxes.IoU(label.Box, box) < .5) { _fp++; continue; }
             unmatched.Remove(label);
+            if (ReferenceEquals(observation?.Subject, prediction)) selectedId = label.Id;
             _tp++;
             _iou += Boxes.IoU(label.Box, box);
             if (prediction.Position is Vec3 p && label.Ground is Vec3 ground && prediction.SigmaM is double sigma)
@@ -77,6 +86,23 @@ public sealed class VisionMetrics
             }
             _lastResidual[id] = (x, y);
         }
+        // Score the chosen track against the very same one-to-one assignment as detection.
+        // A missing label, duplicate box or matched bystander cannot qualify camera feedback.
+        if (!string.IsNullOrWhiteSpace(requestedId))
+        {
+            if (!_targets.TryGetValue(requestedId, out var score))
+                _targets.Add(requestedId, score = new());
+            if (truth.Any(l => l.Id == requestedId)) score.Visible++;
+            if (observation?.Subject != null)
+            {
+                if (selectedId != requestedId) score.Wrong++;
+                else
+                {
+                    score.Correct++;
+                    score.Acquired |= observation.Events.Contains("SubjectAcquired");
+                }
+            }
+        }
         _fn += unmatched.Count;
         foreach (string id in _lastResidual.Keys.ToArray())
         {
@@ -91,6 +117,7 @@ public sealed class VisionMetrics
     public object Report(int dropped) => new
     {
         frames = _total.Count, dropped,
+        targets = _targets.Select(t => new { id = t.Key, t.Value.Visible, t.Value.Correct, t.Value.Wrong, t.Value.Acquired }),
         fps = _total.Count == 0 ? 0 : _total.Count / Stopwatch.GetElapsedTime(_first, _end).TotalSeconds,
         inferenceMs = Distribution.Of(_inference), endToEndMs = Distribution.Of(_total),
         positionErrorM = Distribution.Of(_positionError), sigmaM = Distribution.Of(_sigma),

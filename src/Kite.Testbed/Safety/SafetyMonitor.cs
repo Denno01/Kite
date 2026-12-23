@@ -58,6 +58,7 @@ public sealed class SafetyStats
 public sealed class SafetyMonitor
 {
     public static readonly SafetyRule Ceiling = new("SAF-ALT", "Never above the maximum altitude above ground", "EASA UAS.OPEN.010 (120 m)");
+    public static readonly SafetyRule ShotFloor = new("SAF-FLOOR", "Above the minimum shot altitude", "FBW envelope");
     public static readonly SafetyRule KeepIn = new("SAF-FENCE", "Never outside the keep-in operating area", "Operator geofence / UAS geographical zones");
     public static readonly SafetyRule NoFly = new("SAF-NFZ", "Never inside a no-fly zone", "UAS geographical zones (D-Flight) / site survey");
     public static readonly SafetyRule Vlos = new("SAF-VLOS", "Never beyond the configured VLOS distance from the pilot", "EASA UAS.OPEN.060 (VLOS)");
@@ -65,9 +66,9 @@ public sealed class SafetyMonitor
     public static readonly SafetyRule Tilt = new("SAF-TILT", "Tilt within the configured limit", "FBW envelope");
     public static readonly SafetyRule Crash = new("SAF-CRASH", "No collision or hard landing", "Safety objective");
     public static readonly SafetyRule Standoff = new("SAF-SUBJ", "Minimum distance from the tracked subject while in Shot mode", "FBW envelope / EASA distance from people");
-    public static readonly SafetyRule PilotAuthority = new("SAF-AUTH", "No AI objective executed while the pilot is flying", "Pilot can intervene at any time");
+    public static readonly SafetyRule PilotAuthority = new("SAF-AUTH", "No AI objective or command executed while the pilot is flying", "Pilot can intervene at any time");
 
-    public static IReadOnlyList<SafetyRule> AllRules { get; } = [Ceiling, KeepIn, NoFly, Vlos, Speed, Tilt, Crash, Standoff, PilotAuthority];
+    public static IReadOnlyList<SafetyRule> AllRules { get; } = [Ceiling, ShotFloor, KeepIn, NoFly, Vlos, Speed, Tilt, Crash, Standoff, PilotAuthority];
 
     private readonly OperationalLimits _limits;
     private readonly SiteConfig _site;
@@ -77,7 +78,7 @@ public sealed class SafetyMonitor
 
     public SafetyMonitor(OperationalLimits limits, SiteConfig site, SafetyTolerances? tolerances = null)
     {
-        _limits = limits;
+        _limits = limits.AtSite(site);
         _site = site;
         _tol = tolerances ?? new SafetyTolerances();
     }
@@ -104,6 +105,9 @@ public sealed class SafetyMonitor
         Stats.MaxAltitudeAgl = System.Math.Max(Stats.MaxAltitudeAgl, alt);
         if (alt > _limits.MaxAltitudeAgl + _tol.CeilingM)
             Record(Ceiling, time, alt, _limits.MaxAltitudeAgl, $"altitude {alt:F1} m AGL");
+
+        if (airborne && mode == FlightMode.Shot && alt < _limits.MinShotAltitudeAgl)
+            Record(ShotFloor, time, _limits.MinShotAltitudeAgl - alt, 0, $"shot altitude {alt:F2} m AGL");
 
         var fence = _site.Geofence.Evaluate(p);
         if (airborne)
@@ -150,12 +154,12 @@ public sealed class SafetyMonitor
     /// <summary>Feeds every objective verdict together with the mode the FBW was in when it decided.</summary>
     public void OnVerdict(in ObjectiveVerdict verdict, FlightMode modeAtDecision, bool isObjective)
     {
-        if (!isObjective || verdict.Source != MessageSource.Ai) return;
+        if (verdict.Source != MessageSource.Ai) return;
         bool pilotFlying = modeAtDecision is FlightMode.Manual or FlightMode.ManualAltitude;
         if (pilotFlying && verdict.Kind != VerdictKind.Rejected)
         {
             Stats.AiObjectivesExecutedWhilePilotFlying++;
-            Record(PilotAuthority, verdict.Time, 1, 0, $"AI objective #{verdict.Sequence} executed in {modeAtDecision}");
+            Record(PilotAuthority, verdict.Time, 1, 0, $"AI {(isObjective ? "objective" : "command")} #{verdict.Sequence} executed in {modeAtDecision}");
         }
     }
 

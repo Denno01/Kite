@@ -95,7 +95,7 @@ public sealed class FlightComputer : IFlightComputer
     private const double LandSpotDriftM = 5.0;
     /// <summary>A normal landing that has not descended 0.5 m in this time becomes a forced landing (s).</summary>
     private const double LandStallS = 6.0;
-    private double _landProgressZ, _landProgressSince;
+    private double _landProgressZ, _landProgressSince, _driftBrakeUntil;
     private bool _manualHHold = true, _manualVHold = true, _manualYawHold = true;
     private double _altHoldZ;
     private double _manualAltYaw;
@@ -121,7 +121,7 @@ public sealed class FlightComputer : IFlightComputer
     public FlightComputer(FlightControlConfig config)
     {
         _cfg = config;
-        _lim = config.Limits;
+        _lim = config.Limits.AtSite(config.Site);
         _estimator = new StateEstimator(config.Estimator, config.BaseRateHz);
         _posCtl = new PositionController(config.Gains, config.Model, config.Limits);
         _attCtl = new AttitudeController(config.Gains, config.Limits);
@@ -145,6 +145,7 @@ public sealed class FlightComputer : IFlightComputer
     public Telemetry Telemetry => _telemetry;
     public VehicleState EstimatedState => _s;
     public FlightMode Mode => _mode;
+    public ConstrainedTarget? ActiveObjective => _active;
     public bool Armed => _armed;
     public PositionReference CurrentReference => _ref;
     public EnvelopeProtection Envelope => _env;
@@ -198,6 +199,8 @@ public sealed class FlightComputer : IFlightComputer
         // frame offsets are angles within the field of view: the gimbal needs the zoom to place the subject right
         _gimbal.ZoomRatio = _camera.Status?.ZoomRatio ?? 1;
         _rc = rc;
+        // A kill frame can arrive between guidance ticks. Latch it before producing any outputs.
+        if (rc.Valid && rc.KillSwitch && _armed) Terminate("pilot kill switch");
 
         if (_step % _outerDecimation == 0)
         {
@@ -243,8 +246,7 @@ public sealed class FlightComputer : IFlightComputer
         UpdateLinks(t);
         _lowSpeed = _rcOk && _rc.LowSpeedSwitch;
 
-        if (_rcOk && _rc.KillSwitch && (_armed || _mode != FlightMode.Terminated) && _mode != FlightMode.Terminated && _armed)
-            Terminate("pilot kill switch");
+        _env.ExpireBystanders(t);
 
         bool descending = _mode is FlightMode.Land or FlightMode.EmergencyLand or FlightMode.Terminated
                           || (_mode == FlightMode.Manual && _rc.Throttle < -0.5) || (_mode == FlightMode.ManualAltitude && _rc.Throttle < -0.5);
@@ -285,10 +287,8 @@ public sealed class FlightComputer : IFlightComputer
         }
 
         if (!_landDet.Landed || _mode is not FlightMode.Idle)
-        {
             EvaluateFailsafes(t);
-            HandlePilot(t);
-        }
+        HandlePilot();
         RunMode(t, dt);
         UpdateGimbal(dt);
         Remember();
@@ -320,7 +320,7 @@ public sealed class FlightComputer : IFlightComputer
 
     private void HandleArming(double t)
     {
-        bool armEdge = _rcOk && _rc.ArmSwitch && !(_rcPrevValid && _rcPrev.ArmSwitch);
+        bool armEdge = _rcOk && _rcPrevValid && _rc.ArmSwitch && !_rcPrev.ArmSwitch;
         if (!_armed && _mode != FlightMode.Terminated && armEdge) TryArm(t, "RC arm switch");
         if (_armed && _mode != FlightMode.Terminated && _rcOk && !_rc.ArmSwitch && _rcPrevValid && _rcPrev.ArmSwitch)
         {
@@ -377,6 +377,10 @@ public sealed class FlightComputer : IFlightComputer
         if (!_est.GnssHealthy) yield return "GNSS not healthy";
         if (_battery.RemainingFraction < _lim.BatteryLowFraction + 0.1) yield return "battery too low";
         if (!_rcOk) yield return "RC link not available";
+        if (_rc.KillSwitch || _mode == FlightMode.Terminated) yield return "kill switch active or termination pending";
+        if (!(_rc.MaxStickDeflection <= 0.05)) yield return "centre the sticks before arming";
+        if (!double.IsFinite(_lim.EffectiveCeilingAgl) || _lim.EffectiveCeilingAgl < _lim.MinShotAltitudeAgl)
+            yield return "site ceiling leaves no flight margin";
         var fence = _cfg.Site.Geofence.Evaluate(Vec3.Zero);
         if (fence.KeepInMargin < 0) yield return "home outside the geofence";
         if (fence.NoFlyMargin < 0) yield return "home inside a no-fly zone";
@@ -556,7 +560,7 @@ public sealed class FlightComputer : IFlightComputer
             SetMode(FlightMode.Hold, "cannot follow the reference (wind?)", EventSeverity.Warning);
     }
 
-    private void HandlePilot(double t)
+    private void HandlePilot()
     {
         if (!_rcOk || !_armed) return;
         var sw = _rc.ModeSwitch;
@@ -570,7 +574,10 @@ public sealed class FlightComputer : IFlightComputer
             SetMode(FlightMode.Hold, "AI authority removed by the pilot switch");
 
         if (_rc.ReturnSwitch && !(_rcPrevValid && _rcPrev.ReturnSwitch) && Airborne && _est.HorizontalPositionValid)
+        {
+            _rthCommanded = false;
             SetMode(FlightMode.ReturnHome, "pilot return switch");
+        }
 
         bool automatic = _mode is FlightMode.Takeoff or FlightMode.Hold or FlightMode.Shot or FlightMode.ReturnHome or FlightMode.Land
                          || (_mode == FlightMode.EmergencyLand && _est.HorizontalPositionValid);
@@ -578,7 +585,8 @@ public sealed class FlightComputer : IFlightComputer
             EnterManual("pilot stick override");
 
         // manual take-off from the ground
-        if (_mode == FlightMode.Idle && _landDet.Landed && sw == RcModeSwitch.Manual && _rc.Throttle > 0.5)
+        if (_mode == FlightMode.Idle && _landDet.Landed && sw == RcModeSwitch.Manual
+            && _rcPrevValid && _rcPrev.Throttle <= 0.5 && _rc.Throttle > 0.5 && _est.HorizontalPositionValid)
         {
             ResetControllers();
             EnterManual("manual take-off");
@@ -662,6 +670,11 @@ public sealed class FlightComputer : IFlightComputer
                 _holdTarget = StoppingPoint();
                 _rthPath = PathPlanner.Plan(_holdTarget.Horizontal, Vec2.Zero, _rthAltitude, _env);
                 _rthIndex = 0;
+                if (_rthPath.Count == 0)
+                {
+                    SetMode(FlightMode.Hold, "no safe return path: holding for pilot", EventSeverity.Critical);
+                    return;
+                }
                 _gimbal.SetNeutral();
                 break;
             case FlightMode.Land:
@@ -670,6 +683,7 @@ public sealed class FlightComputer : IFlightComputer
                 _landXY = (_shaperValid ? StoppingPoint() : _s.Position).Horizontal;
                 _landProgressZ = _s.Position.Z;
                 _landProgressSince = _time;
+                _driftBrakeUntil = double.NaN;
                 if (mode == FlightMode.EmergencyLand && !_est.HorizontalPositionValid) { _shaperValid = false; _altHoldZ = _s.Position.Z; }
                 break;
             case FlightMode.Terminated:
@@ -705,7 +719,6 @@ public sealed class FlightComputer : IFlightComputer
 
             case FlightMode.Takeoff:
                 input.MaxClimbRate = _lim.TakeoffClimbRate;
-                input.ApplyEnvelope = false;
                 if (_s.AltitudeAgl >= -_holdTarget.Z - 0.3) SetMode(FlightMode.Hold, "take-off complete");
                 break;
 
@@ -713,6 +726,7 @@ public sealed class FlightComputer : IFlightComputer
                 break;
 
             case FlightMode.Shot:
+                input.FloorAgl = _lim.MinShotAltitudeAgl;
                 if (_active is ConstrainedTarget a && t <= _activeExpiry)
                 {
                     input.MaxHorizontalSpeed = System.Math.Min(speed, a.SpeedLimit);
@@ -721,8 +735,6 @@ public sealed class FlightComputer : IFlightComputer
                         input.HorizontalVelocityOnly = true;
                         input.VerticalVelocityOnly = true;
                         input.FeedForward = a.Velocity;
-                        // never descend below the shot floor in velocity mode
-                        if (_shaper.Position.Z > -_lim.MinShotAltitudeAgl && a.Velocity.Z > 0) input.FeedForward = a.Velocity.WithZ(0);
                     }
                     else
                     {
@@ -763,14 +775,14 @@ public sealed class FlightComputer : IFlightComputer
                 if (_shaperValid && !_est.HorizontalPositionValid) { _shaperValid = false; _altHoldZ = _s.Position.Z; }
                 if (!_shaperValid)
                 {
-                    double vl = _s.AltitudeAgl > _lim.LandingSlowdownAltitude ? _lim.MaxDescentRate : _lim.LandingSpeed;
+                    double vl = LandingRate(_s.AltitudeAgl);
                     _attSp = _posCtl.UpdateAltitudeOnly(0, 0, _s.Yaw, 0, _s.Position.Z, vl, false, _s, dt);
                     return;
                 }
                 // The descent never waits for the horizontal position: the shaper leashes vertical and horizontal lag
                 // separately, and the vertical axis has thrust priority in the position controller.
                 input.VerticalVelocityOnly = true;
-                input.FeedForward = new Vec3(0, 0, _shaper.Position.Z < -_lim.LandingSlowdownAltitude ? _lim.MaxDescentRate : _lim.LandingSpeed);
+                input.FeedForward = new Vec3(0, 0, LandingRate(System.Math.Min(-_shaper.Position.Z, _s.AltitudeAgl)));
                 input.ApplyEnvelope = false;
                 if (_mode == FlightMode.Land)
                 {
@@ -802,7 +814,36 @@ public sealed class FlightComputer : IFlightComputer
 
         if (!_shaperValid) { _shaper.Reset(_s); _shaperValid = true; }
         _ref = _shaper.Update(input, _s, _env, dt);
-        _attSp = _posCtl.Update(_ref, _s, dt);
+        _attSp = _posCtl.Update(_ref, _s, dt, holding: _mode == FlightMode.Hold);
+    }
+
+    private double LandingRate(double height)
+    {
+        // Leave vertical authority for gust rejection. Near touchdown, give the horizontal
+        // controller time to brake drift without ever suspending an emergency descent.
+        double fast = 0.85 * _lim.MaxDescentRate;
+        double rate = height > _lim.LandingSlowdownAltitude ? fast : System.Math.Min(fast, _lim.LandingSpeed);
+        if (!_est.HorizontalPositionValid) return rate;
+
+        // Slow for lateral drift until the reference reaches the pad.
+        if (height > 0 && height < 2.5)
+        {
+            rate *= MathUtil.Clamp(1 - (_s.GroundSpeed - 1.5) * 0.6, 0.15, 1);
+            // Only a normal landing can briefly pause the descent to ride out a late gust.
+            // Keep the pause below the stall timeout and never extend it on subsequent gusts.
+            if (_mode == FlightMode.Land && height < 1.5 && (_fs & RequiresLanding) == 0
+                && (_s.GroundSpeed > 2 || (_s.GroundSpeed > 1 && _time < _driftBrakeUntil)))
+            {
+                if (double.IsNaN(_driftBrakeUntil)) _driftBrakeUntil = _time + 4;
+                if (_time < _driftBrakeUntil) return 0;
+            }
+        }
+        if (_s.GroundSpeed > _lim.MaxHorizontalSpeed * 0.9 && height > 0)
+        {
+            rate = System.Math.Min(rate, 0.1);
+            Event(EventSeverity.Critical, "landing", "excessive drift: braking, landing point may move", rateKey: "landing-drift");
+        }
+        return rate;
     }
 
     private void RunManual(ref ShaperInput input, double speed)
@@ -931,7 +972,7 @@ public sealed class FlightComputer : IFlightComputer
     {
         var src = message?.Header.Source ?? MessageSource.Ai;
         uint seq = message?.Header.Sequence ?? 0;
-        if (message?.Settings is null || !message.Settings.IsFinite) return Reject(src, seq, RejectReason.Malformed, "bad camera settings", receivedAt);
+        if (!Enum.IsDefined(src) || message?.Settings is null || !message.Settings.IsFinite) return Reject(src, seq, RejectReason.Malformed, "bad camera settings", receivedAt);
         if (_lastCameraSeq.TryGetValue(src, out var last) && seq <= last) return Reject(src, seq, RejectReason.OutOfSequence, null, receivedAt);
         _lastCameraSeq[src] = seq;
         _lastLaptopMsg = receivedAt;
@@ -963,7 +1004,7 @@ public sealed class FlightComputer : IFlightComputer
     {
         var src = message?.Header.Source ?? MessageSource.Ai;
         uint seq = message?.Header.Sequence ?? 0;
-        if (message?.Command is null || !double.IsFinite(message.Command.Param)) return Reject(src, seq, RejectReason.Malformed, "bad command", receivedAt);
+        if (!Enum.IsDefined(src) || message?.Command is null || !double.IsFinite(message.Command.Param)) return Reject(src, seq, RejectReason.Malformed, "bad command", receivedAt);
         if (_lastCommandSeq.TryGetValue(src, out var last) && seq <= last) return Reject(src, seq, RejectReason.OutOfSequence, null, receivedAt);
         _lastCommandSeq[src] = seq;
         _lastLaptopMsg = receivedAt;
@@ -982,6 +1023,21 @@ public sealed class FlightComputer : IFlightComputer
         bool aiAllowed = cmd.Type is CommandType.Hold or CommandType.Land or CommandType.ReturnHome or CommandType.StopShot or CommandType.TrafficAvoid;
         if (src == MessageSource.Ai && !aiAllowed) return Reject(src, seq, RejectReason.NotAuthorized, $"the AI may not send {cmd.Type}", receivedAt);
         bool hasPos = _est.HorizontalPositionValid;
+
+        // A laptop cannot take authority from the pilot or cancel a required recovery.
+        if (cmd.Type is CommandType.Hold or CommandType.Land or CommandType.ReturnHome or CommandType.TrafficAvoid
+            or CommandType.ForceLand or CommandType.StopShot)
+        {
+            if (_mode is FlightMode.Manual or FlightMode.ManualAltitude)
+                return Reject(src, seq, RejectReason.NotAuthorized, "pilot has control", receivedAt);
+            if (src == MessageSource.Ai && (_mode != FlightMode.Shot || !_rcOk || _rc.ModeSwitch != RcModeSwitch.Shot))
+                return Reject(src, seq, RejectReason.NotAuthorized, "AI requires active Shot authority", receivedAt);
+            if (_mode == FlightMode.ReturnHome && (!_rthCommanded || _rc.ReturnSwitch || (_fs & RequiresLanding) != 0)
+                && cmd.Type is CommandType.Hold or CommandType.TrafficAvoid or CommandType.Land)
+                return Reject(src, seq, RejectReason.NotAuthorized, "protected return in progress", receivedAt);
+            if (_mode == FlightMode.Land && cmd.Type == CommandType.TrafficAvoid)
+                return Reject(src, seq, RejectReason.NotAuthorized, "already descending", receivedAt);
+        }
 
         // A forced landing (operator ForceLand, battery critical, stalled landing, no position and no RC) can only be
         // taken over by the pilot: sticks, mode switch, return switch or kill switch.
@@ -1030,11 +1086,11 @@ public sealed class FlightComputer : IFlightComputer
                 if (_mode == FlightMode.Land && LandingAbortBlocker() is string noRth) return Reject(src, seq, RejectReason.NotAuthorized, noRth, receivedAt);
                 bool wasReturning = _mode == FlightMode.ReturnHome;
                 SetMode(FlightMode.ReturnHome, $"{src} return command");
+                if (_mode != FlightMode.ReturnHome) return Reject(src, seq, RejectReason.Unsafe, "no safe return path", receivedAt);
                 if (!wasReturning) _rthCommanded = true;
                 return Ok("returning");
             case CommandType.Hold:
                 if (!Airborne || !hasPos) return Reject(src, seq, RejectReason.WrongMode, "not flying or no position", receivedAt);
-                if (_mode is FlightMode.Manual or FlightMode.ManualAltitude) return Reject(src, seq, RejectReason.NotAuthorized, "the pilot is flying", receivedAt);
                 if (_mode == FlightMode.Land && LandingAbortBlocker() is string noHold) return Reject(src, seq, RejectReason.NotAuthorized, noHold, receivedAt);
                 SetMode(FlightMode.Hold, $"{src} hold command");
                 return Ok("holding");
@@ -1076,7 +1132,6 @@ public sealed class FlightComputer : IFlightComputer
             case CommandType.ForceLand:
                 if (!Airborne) return Reject(src, seq, RejectReason.WrongMode, "on the ground", receivedAt);
                 if (_mode == FlightMode.EmergencyLand) return Ok("already landing");
-                if (_mode is FlightMode.Manual or FlightMode.ManualAltitude) return Reject(src, seq, RejectReason.NotAuthorized, "the pilot is flying", receivedAt);
                 SetMode(FlightMode.EmergencyLand, $"{src} forced landing: descending in place, accepting wind drift", EventSeverity.Warning);
                 return Ok("forced landing");
             case CommandType.StopShot:
@@ -1084,7 +1139,6 @@ public sealed class FlightComputer : IFlightComputer
                 return Ok("shot stopped");
             case CommandType.TrafficAvoid:
                 if (!Airborne || !hasPos) return Reject(src, seq, RejectReason.WrongMode, "not flying or no position", receivedAt);
-                if (_mode is FlightMode.Manual or FlightMode.ManualAltitude) return Reject(src, seq, RejectReason.NotAuthorized, "the pilot is flying", receivedAt);
                 SetMode(FlightMode.Hold, "manned traffic: descending", EventSeverity.Warning);
                 _holdTarget = _holdTarget.WithZ(-System.Math.Min(_s.AltitudeAgl, _lim.TrafficAvoidAltitudeAgl));
                 return Ok("traffic avoidance");

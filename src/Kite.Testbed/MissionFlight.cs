@@ -1,5 +1,6 @@
 using Kite.Core.Camera;
 using Kite.Core.Hal;
+using Kite.Core.Math;
 using Kite.Core.Messages;
 using Kite.Shots;
 using Kite.Simulation;
@@ -43,6 +44,36 @@ public sealed record FlightReport
 /// </summary>
 public static class MissionFlight
 {
+    /// <summary>Check every saved route and return the fitted geometry that passed the check.</summary>
+    public static (ShotPlan Plan, List<RouteIssue> Issues) Preflight(SimulationHost host, ShotPlan plan)
+    {
+        var site = host.FlightControlConfig.Site;
+        var limits = host.FlightControlConfig.Limits;
+        var issues = ShotPlanJson.Validate(plan)
+            .Select(e => new RouteIssue(RouteIssueLevel.Error, -1, false, e)).ToList();
+        if (issues.Count != 0) return (plan, issues);
+
+        var segments = plan.Segments.ToArray();
+        var start = host.Airborne ? host.World.Truth.Position : new Vec3(0, 0, -TakeoffHeight(plan));
+        for (int i = 0; i < segments.Length; i++)
+        {
+            var segment = segments[i];
+            if (segment.Waypoints is not { Length: > 0 } route) continue;
+            if (segment.TransitHeightM is double transit && transit > -start.Z)
+                start = start.WithZ(-transit);
+            var fitted = RoutePlanning.FitCorners(route, site, limits, start, host.Scene.ObstacleNear);
+            segments[i] = segment with { Waypoints = fitted };
+            foreach (var issue in RoutePlanning.Check(fitted, plan.Targets, site, limits, start,
+                         host.Scene.ObstacleNear, host.Scene.LandUse, plan.Category))
+                issues.Add(issue with { Message = $"segment {i + 1}: {issue.Message}" });
+            start = RoutePlanning.Pos(fitted[^1]);
+        }
+        return (plan with { Segments = segments }, issues);
+    }
+
+    public static double TakeoffHeight(ShotPlan plan) =>
+        System.Math.Clamp(plan.Segments[0].Waypoints?.FirstOrDefault()?.HeightM ?? plan.Segments[0].Parameters.HeightM, 5, 40);
+
     public static FlightReport Fly(WorldScene scene, ShotPlan plan, int seed = 1, double timeoutS = 900, Action<string>? progress = null)
     {
         var host = new SimulationHost(new HostConfig { Seed = seed, Scene = scene });
@@ -55,9 +86,7 @@ public static class MissionFlight
         pilot.ModeSwitch = RcModeSwitch.Hold;
         pilot.ArmSwitch = true;
         host.Advance(0.5);
-        double firstHeight = plan.Segments.FirstOrDefault(s => s.Waypoints is { Length: > 0 })?.Waypoints![0].HeightM
-                             ?? plan.Segments.FirstOrDefault()?.Parameters.HeightM ?? 15;
-        laptop.SendCommand(CommandType.Takeoff, System.Math.Clamp(firstHeight, 5, 40));
+        laptop.SendCommand(CommandType.Takeoff, TakeoffHeight(plan));
         progress?.Invoke("taking off");
         host.RunUntil(h => h.Fbw.Mode == FlightMode.Hold && h.Airborne, 90);
         pilot.ModeSwitch = RcModeSwitch.Shot;
@@ -71,7 +100,7 @@ public static class MissionFlight
         bool completed = started && host.RunUntil(h =>
         {
             if (h.Laptop.Shot is { } sh) { lastStatus = sh.Status; unreachable = sh.UnreachableWaypoints; }
-            return h.Laptop.Shot is null || h.World.Crashed;
+            return (h.Laptop.Shot is null && !h.Laptop.EndActionPending) || h.World.Crashed;
         }, timeoutS);
         double shotTime = host.Time - t0;
         if (!completed && laptop.Shot is not null && !host.World.Crashed)
@@ -91,7 +120,7 @@ public static class MissionFlight
         return new FlightReport
         {
             Started = started,
-            Completed = completed && !host.World.Crashed,
+            Completed = completed && !host.World.Crashed && laptop.EndActionError is null,
             Landed = !host.Fbw.Armed && host.World.OnGround && !host.World.Crashed,
             Crashed = host.World.Crashed,
             CrashReason = host.World.CrashReason,
@@ -108,7 +137,7 @@ public static class MissionFlight
             SharpFraction = c.SharpFraction,
             ExposureOkFraction = c.ExposureOkFraction,
             Events = events,
-            LastShotStatus = completed ? null : lastStatus,
+            LastShotStatus = laptop.EndActionError ?? (completed ? null : lastStatus),
             UnreachableWaypoints = unreachable,
             ClipReasons = laptop.Verdicts.Where(v => v.Kind == VerdictKind.Modified)
                 .SelectMany(v => v.Constraints.ToString().Split(", "))

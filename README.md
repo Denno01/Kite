@@ -102,7 +102,7 @@ dotnet run --project src/Kite.Sandbox -- --env citylife --mission example   # lo
 dotnet run --project src/Kite.Sandbox -- --scenario S50           # the CityLife tour as a validation scenario
 dotnet run --project src/Kite.Sandbox -- --env default --open plan.json   # open a plan (e.g. from kite-brief) to edit and fly
 dotnet run --project src/Kite.Sandbox -- --external-ai            # let an external AI process fly it over UDP
-python tools/python/kite_client.py --takeoff                     # ...for example this Python client
+python tools/python/kite_client.py                               # then T, wait for Hold, 3 and F5 in the sandbox
 ```
 
 ## From a written brief (local model)
@@ -144,6 +144,7 @@ See [docs/BRIEF.md](docs/BRIEF.md).
 | `assets/maps` | optional aerial images for the environments (not shipped, see its README) |
 | `missions/` | routes saved from the map planner |
 | `docs/` | [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [validation](docs/VALIDATION.md), [EASA/ENAC notes](docs/REGULATORY.md) |
+| Flight analysis | [Recorder, feasibility and decision inspector](docs/FLIGHT_ANALYSIS.md) |
 
 ## Design decisions
 

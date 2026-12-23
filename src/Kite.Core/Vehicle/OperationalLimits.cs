@@ -134,6 +134,10 @@ public sealed record OperationalLimits
     /// <summary>Altitude above ground the FBW actually allows targets up to.</summary>
     public double EffectiveCeilingAgl => MaxAltitudeAgl - CeilingMargin;
 
+    /// <summary>Apply the stricter ceiling before computing margins or return altitudes.</summary>
+    public OperationalLimits AtSite(SiteConfig site) =>
+        this with { MaxAltitudeAgl = System.Math.Min(MaxAltitudeAgl, site.Geofence.MaxAltitudeAgl) };
+
     public static OperationalLimits Default { get; } = new();
 }
 

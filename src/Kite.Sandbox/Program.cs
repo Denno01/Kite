@@ -55,6 +55,8 @@ for (int i = 0; i < args.Length; i++)
         case "--oracle": vision.Oracle = true; break;
         case "--scenario": opt = opt with { ScenarioId = args[++i] }; break;
         case "--external-ai": opt = opt with { ExternalAi = true }; break;
+        case "--operator-key": opt = opt with { OperatorKeyHex = args[++i] }; break;
+        case "--bind": opt = opt with { BindAddress = args[++i] }; break;
         case "--key": opt = opt with { KeyHex = args[++i] }; break;
         case "--seed": opt = opt with { Seed = int.Parse(args[++i], CultureInfo.InvariantCulture) }; break;
         case "--wind": opt = opt with { WindMps = double.Parse(args[++i], CultureInfo.InvariantCulture) }; break;

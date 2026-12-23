@@ -1,11 +1,13 @@
 using Kite.Core.Math;
+using Kite.Core.Messages;
 using Kite.Core.Vision;
 using Kite.Shots;
 using Kite.Vision.Diagnostics;
 
 namespace Kite.Vision.Events;
 
-public record FramingRequest(string? SubjectId, ObjectClass? Class, double X, double Y, TriggerPoint? Zone);
+public record FramingRequest(string? SubjectId, ObjectClass? Class, double X, double Y, TriggerPoint? Zone,
+    SubjectTrack? Anchor = null);
 public record EventThresholds(double PersistS = .2, double LostS = .5, double MinConfidence = .55,
     double MaxSigmaM = 3, double FramingTolerance = .05, double StopMps = .35, double TurnDegrees = 18);
 
@@ -35,25 +37,32 @@ public sealed class VisionEventEngine(EventThresholds limits)
             _since[name] = double.PositiveInfinity;
         }
         double Error(Prediction p) => Math.Sqrt(Math.Pow(p.Box.X - plan.X, 2) + Math.Pow(p.Box.Y - plan.Y, 2)) / 2;
-        var candidates = predictions.Where(p => p.Confirmed && p.TrackId.HasValue &&
-            (plan.Class == null || p.Box.Class == plan.Class)).OrderBy(Error).ToArray();
-        var match = candidates.FirstOrDefault(p => p.TrackId == _id);
-        bool unclear = false;
-        if (match == null && (_id == null || _lost))
+        // A framing goal describes composition, not identity. Associate against the laptop's
+        // latest measured track, extrapolated to capture time. Never use evaluation labels here.
+        if (string.IsNullOrWhiteSpace(plan.SubjectId) || plan.Class == null)
+            return new("no designated subject", null, null, []);
+        Prediction? match = null;
+        bool unclear = true;
+        if (plan.Anchor is { Visible: true, ImageX: not null, ImageY: not null } anchor &&
+            anchor.SubjectId == plan.SubjectId && time - anchor.Time is >= 0 and <= .3)
         {
-            if (_lost && _look != null)
+            var expected = anchor.Position + anchor.Velocity * (time - anchor.Time);
+            var candidates = predictions.Where(p => p.Confirmed && p.TrackId.HasValue &&
+                p.Box.Class == plan.Class && p.Position is Vec3 position &&
+                (position - expected).HorizontalLength <= 2 * limits.MaxSigmaM).ToArray();
+            // Even a stable ID can drift at a crossing. Fall back while two tracks fit.
+            unclear = candidates.Length > 1;
+            if (candidates.Length == 1)
             {
-                var similar = candidates.Where(p => Appearance.Similarity(_look, p.Box.Appearance) >= .8).ToArray();
-                unclear = candidates.Length > 0 && similar.Length == 0;
-                candidates = similar;
+                var candidate = candidates[0];
+                bool same = _id == null || candidate.TrackId == _id;
+                bool recovered = _lost && _look != null &&
+                    Appearance.Similarity(_look, candidate.Box.Appearance) >= .8;
+                if ((same || recovered) && candidate.Box.Confidence >= limits.MinConfidence &&
+                    candidate.SigmaM >= 0 && candidate.SigmaM <= limits.MaxSigmaM)
+                    match = candidate;
+                else unclear = true;
             }
-            unclear |= candidates.Length > 1 && Error(candidates[1]) - Error(candidates[0]) < limits.FramingTolerance;
-            if (!unclear) match = candidates.FirstOrDefault();
-        }
-        if (match != null && (match.Box.Confidence < limits.MinConfidence || !(match.SigmaM <= limits.MaxSigmaM)))
-        {
-            match = null;
-            unclear = true;
         }
         Rising("IdentityUncertain", unclear);
         if (match != null)

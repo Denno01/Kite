@@ -30,6 +30,7 @@ public sealed class ShotExecutor
     private Vec3? _subject, _subjectVel;
     private double _pausedAt = double.NaN;
     private double _subjectHeading;
+    private bool _seenInFrame;
     private double _lastSeen = double.NegativeInfinity;
     private Vec3? _lostHold;
     private Vec3? _lastOutput;
@@ -249,6 +250,7 @@ public sealed class ShotExecutor
     {
         _fTime = double.NaN;
         _subject = _subjectVel = null;
+        _seenInFrame = false;
         _lastSeen = double.NegativeInfinity;
         _radarStart = double.NaN;
     }
@@ -290,6 +292,7 @@ public sealed class ShotExecutor
             double h = System.Math.Atan2(vel.Y, vel.X);
             _subjectHeading = _lastSeen == double.NegativeInfinity ? h : _subjectHeading + 0.3 * MathUtil.WrapPi(h - _subjectHeading);
         }
+        _seenInFrame |= tr.ImageX.HasValue;
         _lastSeen = time;
     }
 
@@ -634,7 +637,11 @@ public sealed class ShotExecutor
                 bool radar = false;
                 if (look is { SubjectId: not null })
                 {
-                    if (_subject is Vec3 sp && (time - _lastSeen <= SubjectLostAfterS + RadarAfterS || (sp - drone).Length > RadarMaxRangeM))
+                    // A map designation can be outside detection range. After a real detection,
+                    // avoid suppressing reacquisition just because an extrapolated track drifts away.
+                    bool inReach = _seenInFrame && (_fPos - drone).Length <= RadarMaxRangeM;
+                    if (_subject is Vec3 sp && (time - _lastSeen <= SubjectLostAfterS + RadarAfterS
+                        || (!inReach && (sp - drone).Length > RadarMaxRangeM)))
                     {
                         aim = sp + new Vec3(0, 0, -1);
                         subjectForEnvelope = sp;

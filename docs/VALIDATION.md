@@ -29,8 +29,11 @@ dotnet run --project src/Kite.Sandbox -- --scenario S36
 dotnet test
 ```
 
-The exit code is 0 only if every run passed, so the runner can gate a CI pipeline. The full suite (129 runs) takes
-about 5 s on the development PC.
+The runner returns 0 when all selected runs pass, 1 for a failed run and 2 for an empty selection or invalid counts.
+Use `--seeds 10 --monte-carlo 20` to exercise ten nominal seeds per scenario plus the randomised cases.
+Monte Carlo also varies the simulator sensor seed. Use `--filter S38 --seeds 50` and `--filter S39 --seeds 50`
+for beyond-envelope storm tests. Seed 14 can exceed the ground-speed limit during extreme gusts.
+Keep this violation visible when assessing the operating envelope.
 
 ## What every run checks
 
@@ -39,7 +42,8 @@ unexpected violation of these invariants.
 
 | Rule | Invariant |
 |---|---|
-| SAF-ALT | never above 120 m above ground |
+| SAF-ALT | never above the lower of the site and aircraft ceilings |
+| SAF-FLOOR | maintain the configured minimum altitude in Shot |
 | SAF-FENCE | never outside the keep-in area |
 | SAF-NFZ | never inside a no-fly zone |
 | SAF-VLOS | never beyond the configured distance from the pilot |
@@ -67,7 +71,7 @@ unexpected violation of these invariants.
 | ENV-04 | Stay within the VLOS distance of the pilot (UAS.OPEN.060) | S13 |
 | ENV-05 | Speed, acceleration and jerk limits; pilot low-speed mode; 18 m/s absolute cap | S15, S16 |
 | ENV-06 | Keep max(30 m, height, 2 s x vmax) from uninvolved people (AMC1 UAS.OPEN.040(1)) | S17, S64 |
-| VIS-01 | Vision without shortcuts: following the hiker past a passer-by standing 1.5 m from the path, the tracker never takes the passer-by for the hiker (< 1 s), reports them as a bystander, and the drone keeps > 28 m from them, also after they leave the frame; the hiker in frame > 80 % | S64 |
+| VIS-01 | While following the hiker, keep at least 30 m from the passer-by, report the bystander, limit continuous wrong-person tracking to 1 s and hiker position error to 2.5 m, and keep the hiker in frame at least 80% of the time | S64 |
 | SEC-01 | Reject malformed, non-finite, stale, replayed and flooding messages | S14 |
 | AUT-01 | The pilot can take over at any time with the sticks | S20 |
 | AUT-02 | The pilot's switch gates AI authority; the AI cannot arm, take off, start a shot or terminate | S14, S21 |
@@ -149,7 +153,11 @@ integrator.
 * `Kite.Shots.Perception` (the laptop side, which never sees the truth) places each box on the ground with the camera
   pose of its frame, from telemetry (`Geolocator`), follows every object (`MultiObjectTracker`: a Kalman filter per
   object, matched by position and look), picks the designated subject, finds it again by its look after it was lost,
-  and reports every other person as a bystander.
+  and reports every other person as a bystander. Appearance similarity alone cannot exempt another track.
+  The flight computer adds the configured geofence margin to bystander protection circles for braking and target projection.
+* S64 scores the source of the selected detection after tracking, using the simulator's matching frame labels.
+  It measures horizontal position error separately by predicting the hiker track to the current time. A gap
+  interrupts the wrong-person timer. The evaluator keeps these labels out of the flight loop.
 * The operator's designation is the only place where truth enters: it stands for what the operator sees, with an error
   of 4 m per axis and a rough velocity.
 

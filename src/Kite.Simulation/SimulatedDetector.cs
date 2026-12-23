@@ -64,6 +64,9 @@ public sealed class SimulatedDetector
     /// <summary>Ground truth behind the last delivered frame, for metrics only: the subject id of each detection (null = clutter).</summary>
     public IReadOnlyList<string?> LastTruth { get; private set; } = [];
 
+    /// <summary>Frame corresponding to LastTruth. Only for evaluating associations after tracking.</summary>
+    public DetectionFrame? LastDeliveredFrame { get; private set; }
+
     /// <summary>Ids of the subjects hidden by trees or buildings in the last frame taken (metrics and the HUD only).</summary>
     public IReadOnlyCollection<string> LastOccluded => _occluded;
     private readonly HashSet<string> _occluded = new();
@@ -84,7 +87,7 @@ public sealed class SimulatedDetector
             {
                 if (!s.ImageBox(cameraPosition, cameraAttitude, camera, out double x, out double y, out double hw, out double hh)) continue;
                 if (System.Math.Abs(x) > 0.98 || System.Math.Abs(y) > 0.98) continue;
-                double px = 2 * hh * Spec.InputHeightPx;
+                double px = hh * Spec.InputHeightPx;   // ImageBox returns a fraction of the full frame height.
                 double quality = MathUtil.Clamp01((px - Spec.MinPixels) / System.Math.Max(1e-6, Spec.GoodPixels - Spec.MinPixels));
                 if (quality <= 0) continue;
                 double p = Spec.PeakProbability * quality;
@@ -118,6 +121,7 @@ public sealed class SimulatedDetector
         {
             var (f, t) = _pending.Dequeue();
             delivered.Add(f);
+            LastDeliveredFrame = f;
             LastTruth = t;
         }
         return delivered;

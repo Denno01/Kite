@@ -172,4 +172,35 @@ public class PerceptionTests
         Assert.True((next!.Value.Position - new Vec3(105.25, 50, 0)).Length < 0.01);
         Assert.Null(p.Output(13));
     }
+
+    [Fact]
+    public void SixPixelPersonIsBelowEightPixelDetectorThreshold()
+    {
+        var person = Person("small", new Vec2(320, 0));
+        var pos = new Vec3(0, 0, -30);
+        var attitude = Frames.CameraAttitude(0, -.09, 0);
+        var spec = new DetectorSpec { LatencyS = 0, FalsePositivesPerFrame = 0 };
+        var detector = new SimulatedDetector(spec, 1);
+        Assert.True(person.ImageBox(pos, attitude, Cam, out _, out _, out double height));
+        Assert.InRange(height * spec.InputHeightPx, 6, 7);
+        for (int i = 0; i < 100; i++)
+            Assert.Empty(Assert.Single(detector.Detect(i * .05, [person], [], pos, attitude, Cam)).Detections);
+    }
+
+    [Fact]
+    public void SimilarAppearanceDoesNotHideASeparateBystander()
+    {
+        var p = new SubjectPerception(Cam);
+        p.Designate(new("hiker", ObjectClass.Person, new Vec3(39.125, 0, 0), Vec3.Zero, 1, 0));
+        var hiker = new Detection(ObjectClass.Person, 0, 0, .03, .08, .98, [1, 0]);
+        var other = hiker with { X = .65, Appearance = [.85f, .527f] };
+        for (int i = 0; i < 10; i++)
+        {
+            double t = i * .05;
+            p.AddTelemetry(Tel(t, new Vec3(0, 0, -40), 0, -Math.PI / 4));
+            p.Update(new DetectionFrame(t, [hiker, other]));
+        }
+        Assert.NotNull(p.Subject);
+        Assert.True(Assert.Single(p.Bystanders(.5)!).Y > 30);
+    }
 }

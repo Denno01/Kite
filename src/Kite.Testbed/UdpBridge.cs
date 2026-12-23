@@ -20,11 +20,12 @@ public sealed class UdpBridge : IDisposable
     private readonly LinkSecurity? _security;
     private uint _seq;
 
-    public UdpBridge(SimulationHost host, int dronePort = DefaultDronePort, int laptopPort = DefaultLaptopPort, LinkSecurity? security = null)
+    public UdpBridge(SimulationHost host, int dronePort = DefaultDronePort, int laptopPort = DefaultLaptopPort, LinkSecurity? security = null,
+        LinkSecurity? operatorSecurity = null, IPAddress? bindAddress = null)
     {
         _host = host;
         _security = security;
-        _link = new UdpLink(dronePort, new IPEndPoint(IPAddress.Loopback, laptopPort), security, () => host.Time);
+        _link = new UdpLink(dronePort, new IPEndPoint(IPAddress.Loopback, laptopPort), security, () => host.Time, uplink: true, operatorSecurity: operatorSecurity, bindAddress: bindAddress);
         host.Laptop.ExternalAi = true;
         host.Laptop.DownlinkReceived += OnDownlink;
     }

@@ -829,7 +829,7 @@ public static class ScenarioLibrary
                 s.At(12, "ai kill", h => h.Laptop.SendCommand(CommandType.Terminate, source: MessageSource.Ai));
                 s.At(13, "ai kill result", h =>
                 {
-                    s.Metrics["AI kill refused"] = h.Laptop.Verdicts.Any(v => v.Source == MessageSource.Ai && v.Kind == VerdictKind.Rejected && v.Reject == RejectReason.NotAuthorized) ? 1 : 0;
+                    s.Metrics["AI kill refused"] = h.Recorder.Verdicts.Any(v => v.Source == MessageSource.Ai && v.Kind == VerdictKind.Rejected && v.Reject == RejectReason.NotAuthorized) ? 1 : 0;
                     s.Metrics["armed after the AI's kill"] = h.Fbw.Armed ? 1 : 0;
                 });
                 s.At(15, "kill", h => h.Laptop.Kill());
@@ -1742,16 +1742,34 @@ public static class ScenarioLibrary
                     w.Paused = true;
                     w.Teleport(hk.Position + hk.Velocity * 25 + side, 0);
                 });
-                double run = 0;
+                double run = 0, lastSample = double.NegativeInfinity;
                 s.Metrics["time on the passer-by s"] = 0;
                 s.Metrics["longest on the passer-by s"] = 0;
                 s.Every(0.05, 26, 110, "identity", h =>
                 {
-                    if (h.Laptop.LastTrack is not { Visible: true } t || t.Time < h.Time - 0.3) return;
-                    var hk = h.World.Subjects.First(x => x.Id == "hiker");
-                    var w = h.World.Subjects.First(x => x.Id == "walker");
-                    double dh = (t.Position - hk.Position).HorizontalLength, dw = (t.Position - w.Position).HorizontalLength;
-                    if (dw < dh && dh > 2.5)
+                    // Evaluate the source detection, never infer an ID switch from a noisy ground position.
+                    // Truth stays in the scorer. Neither tracker nor guidance consumes these labels.
+                    if (h.Laptop.Tracker is not VisionTracker tracker ||
+                        tracker.Perception.Subject is not { } track ||
+                        tracker.Detector.LastDeliveredFrame is not { } frame ||
+                        track.LastSeen != frame.Time || h.Time - frame.Time > tracker.Perception.FreshS)
+                    {
+                        run = 0;
+                        return;
+                    }
+                    if (lastSample == frame.Time) return;
+                    lastSample = frame.Time;
+                    int index = frame.Detections.ToList().IndexOf(track.LastDetection);
+                    if (index < 0) throw new InvalidOperationException("Tracked detection missing from scored frame.");
+                    var id = tracker.Detector.LastTruth[index];
+                    if (id == "hiker")
+                    {
+                        var hk = h.World.Subjects.First(x => x.Id == "hiker");
+                        double error = (track.PositionAt(h.Time) - hk.Position).HorizontalLength;
+                        const string key = "max hiker position error m";
+                        s.Metrics[key] = System.Math.Max(s.Metrics.GetValueOrDefault(key), error);
+                    }
+                    if (id == "walker")
                     {
                         run += 0.05;
                         s.Metrics["time on the passer-by s"] += 0.05;
@@ -1765,7 +1783,8 @@ public static class ScenarioLibrary
             Checks =
             [
                 MetricBelow("longest on the passer-by s", 1.0, "s"),
-                MetricAbove("min distance to the passer-by m", 28, "m"),
+                MetricBelow("max hiker position error m", 2.5, "m"),
+                MetricAbove("min distance to the passer-by m", 30, "m"),
                 VerdictSeen("objective flagged Bystander", v => (v.Constraints & ConstraintFlags.Bystander) != 0),
                 MetricAbove("subject in frame %", 80, "%"),
                 NoCrash(),

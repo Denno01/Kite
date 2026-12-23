@@ -604,9 +604,21 @@ public class OrbitReachTests
 public class TransitTests
 {
     [Fact]
+    public void EastGarden_IsBeyondTheDefaultPilotRadius()
+    {
+        var city = Fixture.CityLife();
+        var c = new IntentCompiler(Fixture.Map(city), OperationalLimits.Default, city.Site).Compile(Fixture.Intent(
+            new IntentStep { Action = "goto", Place = "west-lawn", HeightM = 30 },
+            new IntentStep { Action = "goto", Place = "east-garden", HeightM = 30 }), new Vec3(0, 0, -30));
+        Assert.Contains(c.Problems, p => p.Message.Contains("no safe route"));
+    }
+
+    [Fact]
     public void HopBetweenSteps_GoesRoundATowerZone()
     {
         var city = Fixture.CityLife();
+        // Both endpoints must be inside the pilot radius to test a feasible detour.
+        city.Site = city.Site with { PilotPosition = new Vec3(110, 110, 0) };
         var map = Fixture.Map(city);
         // from the west lawn straight to the east garden would cut through Torre Generali's zone and the shopping district
         var c = new IntentCompiler(map, OperationalLimits.Default, city.Site).Compile(Fixture.Intent(
