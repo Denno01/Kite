@@ -84,15 +84,30 @@ public static class MissionFlight
         if (plan.CameraSetup?.Settings?.Nd is double nd) laptop.SendCamera(new CameraSettings { Nd = nd }, MessageSource.Operator);
         host.Advance(2.5);
         pilot.ModeSwitch = RcModeSwitch.Hold;
+        double armRequested = host.Time;
         pilot.ArmSwitch = true;
-        host.Advance(0.5);
-        laptop.SendCommand(CommandType.Takeoff, TakeoffHeight(plan));
-        progress?.Invoke("taking off");
-        host.RunUntil(h => h.Fbw.Mode == FlightMode.Hold && h.Airborne, 90);
-        pilot.ModeSwitch = RcModeSwitch.Shot;
-        host.Advance(0.6);
-        laptop.StartShot(plan);
-        bool started = host.RunUntil(h => h.Fbw.Mode == FlightMode.Shot, 15);
+        progress?.Invoke("waiting for ARM confirmation");
+        bool armed = host.RunUntil(h => h.ArmedOutput && h.Fbw.Mode == FlightMode.Idle
+            && h.Laptop.ConfirmsArmedIdle(armRequested), 3);
+        bool started = false;
+        if (armed)
+        {
+            laptop.SendCommand(CommandType.Takeoff, TakeoffHeight(plan));
+            progress?.Invoke("taking off");
+            if (host.RunUntil(h => h.Fbw.Mode == FlightMode.Hold && h.Airborne, 90))
+            {
+                pilot.ModeSwitch = RcModeSwitch.Shot;
+                host.Advance(0.6);
+                laptop.StartShot(plan);
+                started = host.RunUntil(h => h.Fbw.Mode == FlightMode.Shot, 15);
+            }
+            else events.Add("Take-off did not reach airborne HOLD. Plan withheld.");
+        }
+        else
+        {
+            pilot.ArmSwitch = false;
+            events.Add("ARM not confirmed. Take-off withheld.");
+        }
         double t0 = host.Time;
         progress?.Invoke(started ? "flying the plan" : "the drone did not enter Shot mode");
         string? lastStatus = null;

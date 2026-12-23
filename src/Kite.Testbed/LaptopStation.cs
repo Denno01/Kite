@@ -187,11 +187,17 @@ public sealed class LaptopStation
         for (int i = 0; i < 3; i++) SendCommand(CommandType.Terminate);
     }
 
+    /// <summary>Ground launch requires a fresh confirmation from this arming cycle.</summary>
+    public bool ConfirmsArmedIdle(double since) =>
+        LastTelemetry is { Armed: true, Landed: true, RcLinkOk: true, Mode: FlightMode.Idle } t
+        && t.Time >= since && _host.Time - t.Time <= 1.0;
+
     /// <summary>Operator (dashboard button) or AI command.</summary>
-    public void SendCommand(CommandType type, double param = 0, MessageSource source = MessageSource.Operator)
+    public void SendCommand(CommandType type, double param = 0, MessageSource source = MessageSource.Operator,
+        CancellationToken cancellation = default)
     {
         if (source == MessageSource.Operator && EndActionPending) CancelEnd("superseded by operator");
-        _host.Uplink.Send(new CommandMessage(Header(source, 1.0), new VehicleCommand(type, param)), _host.Time);
+        _host.Uplink.Send(new CommandMessage(Header(source, 1.0), new VehicleCommand(type, param)), _host.Time, cancellation);
     }
 
     private void CancelEnd(string reason)

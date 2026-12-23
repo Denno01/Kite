@@ -409,7 +409,9 @@ internal sealed partial class SandboxApp : IDisposable
     {
         CancelLaunch();
         _host.Laptop.StopShot();
-        Banner("Operator: mission stopped, holding");
+        Banner(_host.Fbw.Mode == FlightMode.Takeoff
+            ? "Mission cancelled. Take-off already started, climbing to HOLD."
+            : "Operator: mission stopped");
     }
 
     internal void ForceLandPublic() => ForceLand();
@@ -530,6 +532,7 @@ internal sealed partial class SandboxApp : IDisposable
     {
         if (_opt.AutoArmMode is null || _autoArmed || _host.Time < 2.5) return;
         _autoArmed = true;
+        if (LaunchPending) return; // the launch owns the RC sequence
         _host.Pilot.ModeSwitch = Enum.TryParse<RcModeSwitch>(_opt.AutoArmMode, true, out var m) ? m : RcModeSwitch.Shot;
         _host.Pilot.ArmSwitch = true;
         Banner($"auto-arm, RC mode switch {_host.Pilot.ModeSwitch}");
@@ -644,14 +647,14 @@ internal sealed partial class SandboxApp : IDisposable
         if (P(KeyboardKey.E)) { _host.Stabilizer.Enabled = !_host.Stabilizer.Enabled; Banner("Electronic image stabilisation " + (_host.Stabilizer.Enabled ? "ON" : "OFF")); }
 
         // manual override: any pilot input cancels the automatic launch sequence (the pilot always wins)
-        if (LaunchPending && !ctrl && (P(KeyboardKey.One) || P(KeyboardKey.Two) || P(KeyboardKey.Three) || P(KeyboardKey.Enter) || P(KeyboardKey.R)
+        bool toggleArm = P(KeyboardKey.Enter) && !Raylib.IsKeyDown(KeyboardKey.LeftAlt) && !Raylib.IsKeyDown(KeyboardKey.RightAlt);
+        bool armBeforeCancel = pilot.ArmSwitch;
+        if (LaunchPending && !ctrl && (P(KeyboardKey.One) || P(KeyboardKey.Two) || P(KeyboardKey.Three) || toggleArm || P(KeyboardKey.R)
             || P(KeyboardKey.H) || P(KeyboardKey.Space) || P(KeyboardKey.F10) || (shift && P(KeyboardKey.K))
             || Raylib.IsKeyDown(KeyboardKey.W) || Raylib.IsKeyDown(KeyboardKey.S) || Raylib.IsKeyDown(KeyboardKey.A) || Raylib.IsKeyDown(KeyboardKey.D)
             || Raylib.IsKeyDown(KeyboardKey.Up) || Raylib.IsKeyDown(KeyboardKey.Down) || Raylib.IsKeyDown(KeyboardKey.Left) || Raylib.IsKeyDown(KeyboardKey.Right)))
         {
-            // Enter below toggles the existing switch position itself.
-            if (P(KeyboardKey.Enter)) _launch = null;
-            else CancelLaunch();
+            CancelLaunch();
             Banner("Pilot input: automatic launch cancelled, you have control");
         }
 
@@ -661,7 +664,7 @@ internal sealed partial class SandboxApp : IDisposable
             if (P(KeyboardKey.One)) { pilot.ModeSwitch = RcModeSwitch.Manual; Banner("RC mode switch: MANUAL"); }
             if (P(KeyboardKey.Two)) { pilot.ModeSwitch = RcModeSwitch.Hold; Banner("RC mode switch: HOLD"); }
             if (P(KeyboardKey.Three)) { pilot.ModeSwitch = RcModeSwitch.Shot; Banner("RC mode switch: SHOT (AI authority enabled)"); }
-            if (P(KeyboardKey.Enter) && !Raylib.IsKeyDown(KeyboardKey.LeftAlt) && !Raylib.IsKeyDown(KeyboardKey.RightAlt)) { pilot.ArmSwitch = !pilot.ArmSwitch; Banner("RC arm switch " + (pilot.ArmSwitch ? "ON" : "OFF")); }
+            if (toggleArm) { pilot.ArmSwitch = !armBeforeCancel; Banner("RC arm switch " + (pilot.ArmSwitch ? "ON" : "OFF")); }
             if (P(KeyboardKey.K) && shift) { pilot.KillSwitch = !pilot.KillSwitch; Banner("RC KILL switch " + (pilot.KillSwitch ? "ON" : "OFF")); }
             if (P(KeyboardKey.R)) { pilot.ReturnSwitch = !pilot.ReturnSwitch; Banner("RC return switch " + (pilot.ReturnSwitch ? "ON" : "OFF")); }
             if (P(KeyboardKey.L)) { pilot.LowSpeed = !pilot.LowSpeed; Banner("RC low-speed switch " + (pilot.LowSpeed ? "ON" : "OFF")); }
@@ -770,22 +773,12 @@ internal sealed partial class SandboxApp : IDisposable
     internal void SetTakeoffAltitude(double m)
         => TakeoffAltitudeM = System.Math.Clamp(System.Math.Round(m), 2, System.Math.Clamp(_host.Fbw.Envelope.Limits.EffectiveCeilingAgl, 2, 40));
 
-    /// <summary>
-    /// Operator dashboard: take off to <see cref="TakeoffAltitudeM"/>. On the ground and disarmed, the simulated pilot
-    /// arms first (same steps as a mission launch, cancelled by any pilot input); armed on the ground, the operator
-    /// sends the take-off at once.
-    /// </summary>
+    /// <summary>Both pre-armed and disarmed launches wait for confirmed ARM before TAKEOFF.</summary>
     internal void Takeoff()
     {
         if (LaunchPending) return;
         var fbw = _host.Fbw;
         if (fbw.Mode != FlightMode.Idle || !_host.World.OnGround) { Banner($"Already flying ({fbw.Mode})"); return; }
-        if (fbw.Armed)
-        {
-            _host.Laptop.SendCommand(CommandType.Takeoff, TakeoffAltitudeM);
-            Banner($"Operator: take off to {TakeoffAltitudeM:F0} m");
-            return;
-        }
         _launch = new MissionLaunch(_host, null, TakeoffAltitudeM);
         Banner($"Take-off to {TakeoffAltitudeM:F0} m: the pilot arms, the operator takes off (any pilot input cancels)");
     }

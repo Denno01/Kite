@@ -77,7 +77,15 @@ public sealed class MissionLaunchTests
         h.Advance(.5);
         var launch = Plan(h);
         h.Uplink.Cut = true;
-        Assert.Null(launch.Update());
+        double deadline = h.Time + 1;
+        while (h.Time < deadline)
+        {
+            long dropped = h.Uplink.Dropped;
+            Assert.Null(launch.Update());
+            if (h.Uplink.Dropped > dropped) break;
+            h.Advance(.016);
+        }
+        Assert.True(h.Time < deadline, "Expected the first takeoff request to be dropped");
         h.Advance(.3);
         h.Uplink.Cut = false;
         Assert.StartsWith("Mission started", Run(h, launch));
@@ -128,5 +136,115 @@ public sealed class MissionLaunchTests
         Assert.Contains("RC link", Run(h, Plan(h)));
         Assert.False(h.Pilot.ArmSwitch || h.Fbw.Armed);
         Assert.Null(h.Laptop.Shot);
+    }
+
+    [Fact]
+    public void ManualArmAlreadyInTransitIsNotPulsedLowByLaunch()
+    {
+        var h = new SimulationHost(new HostConfig { RcLink = new() { LatencyS = .25, JitterS = 0, LossProbability = 0 } });
+        h.Advance(3);
+        h.Pilot.ArmSwitch = true;
+        h.Advance(.05); // the RC frame has been sent but has not arrived
+        Assert.False(h.Fbw.Armed);
+        var launch = Plan(h);
+        Assert.Null(launch.Update());
+        Assert.True(h.Pilot.ArmSwitch);
+        Assert.StartsWith("Mission started", Run(h, launch, 144));
+        Assert.Single(h.Recorder.Events, e => e.Message.StartsWith("ARMED by"));
+        Assert.DoesNotContain(h.Recorder.Events, e => e.Message.StartsWith("DISARMED"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TakeoffWaitsForArmedTelemetryThenHoldBeforeShot(bool flyPlan)
+    {
+        var h = new SimulationHost(new HostConfig
+        {
+            Downlink = new() { LatencyS = .45, JitterS = 0, LossProbability = 0 },
+            Uplink = new() { LossProbability = 0 }
+        });
+        h.Advance(37.5);
+        var launch = flyPlan ? Plan(h) : new MissionLaunch(h, null, 12);
+        double? confirmed = null;
+        bool sawHold = false;
+        string? result = null;
+        for (int i = 0; i < 2000 && result == null; i++)
+        {
+            if (h.Laptop.LastTelemetry is { Armed: true, Mode: FlightMode.Idle, Landed: true })
+                confirmed ??= h.Time;
+            if (h.Airborne && h.Fbw.Mode == FlightMode.Hold) sawHold = true;
+            if (!sawHold) Assert.Null(h.Laptop.Shot);
+            result = launch.Update();
+            h.Advance(.016);
+            if (confirmed is null) Assert.Equal(FlightMode.Idle, h.Fbw.Mode);
+        }
+        Assert.StartsWith(flyPlan ? "Mission started" : "Take-off complete", result);
+        Assert.NotNull(confirmed);
+        Assert.True(sawHold);
+        Assert.Equal(flyPlan, h.Laptop.Shot is not null);
+        var arm = Assert.Single(h.Recorder.Events, e => e.Message.StartsWith("ARMED by"));
+        var sent = Assert.Single(h.Recorder.RecentDecisions.Select(d => d.Request).OfType<CommandMessage>(),
+            c => c.Command.Type == CommandType.Takeoff);
+        Assert.True(arm.Time < confirmed && confirmed <= sent.Header.SentTime);
+        Assert.DoesNotContain(h.Recorder.Events, e => e.Message.StartsWith("DISARMED"));
+    }
+
+    [Fact]
+    public void MissingArmConfirmationStopsWithoutTakeoffOrRearming()
+    {
+        var h = new SimulationHost();
+        h.Advance(3);
+        h.Downlink.Cut = true;
+        var launch = Plan(h);
+        Assert.Contains("confirmation", Run(h, launch));
+        launch.Cancel();
+        h.Advance(11);
+        Assert.True(h.World.OnGround && !h.Fbw.Armed);
+        Assert.Single(h.Recorder.Events, e => e.Message.StartsWith("ARMED by"));
+        Assert.DoesNotContain(h.Recorder.RecentDecisions, d => d.Request is CommandMessage { Command.Type: CommandType.Takeoff });
+    }
+
+    [Fact]
+    public void CancellingQueuedTakeoffPreservesPilotArmAndOtherMessages()
+    {
+        var h = new SimulationHost(new HostConfig { Uplink = new() { LatencyS = .12, JitterS = 0, LossProbability = 0 } });
+        h.Advance(3);
+        h.Pilot.ArmSwitch = true;
+        h.Advance(.5);
+        var launch = Plan(h);
+        long sent = h.Uplink.Sent;
+        for (int i = 0; i < 60; i++)
+        {
+            sent = h.Uplink.Sent;
+            Assert.Null(launch.Update());
+            if (h.Uplink.Sent > sent) break;
+            h.Advance(.016);
+        }
+        Assert.True(h.Uplink.Sent > sent);
+        h.Advance(.016);
+        launch.Cancel();
+        h.Laptop.StopShot();
+        h.Advance(4);
+        Assert.True(h.World.OnGround && h.Fbw.Armed && h.Pilot.ArmSwitch);
+        Assert.Equal(1, h.Uplink.Cancelled);
+        Assert.DoesNotContain(h.Recorder.RecentDecisions, d => d.Request is CommandMessage { Command.Type: CommandType.Takeoff });
+        Assert.Contains(h.Recorder.RecentDecisions, d => d.Request is CommandMessage { Command.Type: CommandType.StopShot });
+    }
+
+    [Fact]
+    public void HeadlessMissionDoesNotAttemptTakeoffIfArmingIsBlocked()
+    {
+        var scene = Kite.Simulation.WorldScene.CreateDefault();
+        scene.SuggestedSite = scene.SuggestedSite with
+        {
+            Geofence = scene.SuggestedSite.Geofence with { MaxAltitudeAgl = 1 }
+        };
+        var progress = new List<string>();
+        var report = MissionFlight.Fly(scene, ShotLibrary.Follow("red-car"), progress: progress.Add);
+        Assert.False(report.Started);
+        Assert.DoesNotContain("taking off", progress);
+        Assert.Contains(report.Events, e => e.Contains("Take-off withheld"));
+        Assert.Equal(FlightMode.Idle, report.FinalMode);
     }
 }

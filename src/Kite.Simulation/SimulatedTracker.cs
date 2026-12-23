@@ -112,7 +112,7 @@ public sealed record LinkSpec
 public sealed class SimulatedLink<T>
 {
     private readonly Random _rng;
-    private readonly Queue<(double Due, T Message)> _queue = new();
+    private readonly Queue<(double Due, T Message, CancellationToken Cancellation)> _queue = new();
     private double _lastDue;
 
     public SimulatedLink(LinkSpec spec, int seed)
@@ -125,15 +125,17 @@ public sealed class SimulatedLink<T>
     public bool Cut { get; set; }
     public long Sent { get; private set; }
     public long Dropped { get; private set; }
+    public long Cancelled { get; private set; }
 
-    public void Send(T message, double now)
+    /// <summary>Simulator-only withdrawal before delivery. Nothing can recall a delivered command.</summary>
+    public void Send(T message, double now, CancellationToken cancellation = default)
     {
         Sent++;
         if (Cut || _rng.NextDouble() < Spec.LossProbability) { Dropped++; return; }
         double due = now + Spec.LatencyS + Spec.JitterS * _rng.NextDouble();
         due = System.Math.Max(due, _lastDue);
         _lastDue = due;
-        _queue.Enqueue((due, message));
+        _queue.Enqueue((due, message, cancellation));
     }
 
     /// <summary>Moves messages due at or before <paramref name="now"/> into <paramref name="sink"/>. Messages in flight when the link is cut are lost.</summary>
@@ -143,7 +145,9 @@ public sealed class SimulatedLink<T>
         if (Cut) { Dropped += _queue.Count; _queue.Clear(); return 0; }
         while (_queue.Count > 0 && _queue.Peek().Due <= now + 1e-12)
         {
-            sink.Add(_queue.Dequeue().Message);
+            var packet = _queue.Dequeue();
+            if (packet.Cancellation.IsCancellationRequested) { Cancelled++; continue; }
+            sink.Add(packet.Message);
             n++;
         }
         return n;

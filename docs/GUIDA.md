@@ -160,12 +160,19 @@ persona filmata è d'accordo, o che la piazza è vuota. Spunta le caselle: finch
 
 ## 6. Volare
 
-Premi **FLY THE PLAN** (o Invio). Il programma fa da solo i passi del pilota: arma i motori, decolla, passa il comando
-all'AI e inizia il piano. Nella parte bassa del pannello vedi cosa sta facendo, per esempio *flying: to WP 2/7*.
+Premi **FLY THE PLAN** (o Invio nella mappa) una sola volta. Segui le fasi in basso nel pannello.
+
+1. **ARM** richiede l'armamento via radiocomando e attende la conferma in telemetria.
+2. **TAKEOFF** parte solo dopo la conferma, anche usando **T** o il pulsante di decollo dalla vista 3D.
+3. Raggiunta la modalità **HOLD** in volo, il planner abilita **SHOT** e avvia il piano. Il decollo con **T** termina in **HOLD**.
+
+Se la conferma di ARM manca per 3 secondi dopo l'armamento, il lancio si ferma.
+Controlla collegamento e avvisi prima di riprovare. In vista 3D Invio cambia manualmente lo stato di ARM.
 
 - **Tab** passa alla vista 3D e torna alla mappa. Nella vista 3D vedi anche il riquadro con quello che riprende la
   camera.
-- **STOP (hold)** ferma il piano e il drone resta in volo dov'è.
+- **STOP (hold)** ferma la ripresa. Nel simulatore annulla anche un decollo ancora in coda.
+  Se il controllore ha già iniziato la salita, il drone la completa e passa in **HOLD**.
 - **FORCE LAND** fa scendere il drone sul posto.
 - **KILL MOTORS** (tieni premuto 1 secondo) spegne i motori: è l'emergenza estrema, il drone cade.
 - Toccare una levetta (frecce o W/A/S/D nella vista 3D) restituisce subito il comando al "pilota".
